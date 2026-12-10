@@ -100,10 +100,15 @@ impl<'a> P<'a> {
         } else {
             TypeExpr::Name(n)
         };
-        while self.eat_op("?") {
-            t = TypeExpr::Option(Box::new(t));
+        loop {
+            if self.eat_op("?") {
+                t = TypeExpr::Option(Box::new(t));
+            } else if self.eat_op("!") {
+                t = TypeExpr::Result(Box::new(t));
+            } else {
+                return Ok(t);
+            }
         }
-        Ok(t)
     }
 
     fn struct_decl(&mut self) -> R<StructDecl> {
@@ -168,7 +173,13 @@ impl<'a> P<'a> {
             if !self.eat_op(",") { break; }
         }
         self.expect_op(")")?;
-        let ret = if self.eat_op("->") { Some(self.type_expr()?) } else { None };
+        let ret = if !self.eat_op("->") {
+            None
+        } else if self.eat_op("!") {
+            Some(TypeExpr::Result(Box::new(TypeExpr::Void)))
+        } else {
+            Some(self.type_expr()?)
+        };
         let body = self.block()?;
         Ok(FnDecl { name, params, ret, body, line, col })
     }
@@ -263,6 +274,10 @@ impl<'a> P<'a> {
                         Pattern::Some(self.ident()?)
                     } else if self.eat_kw("none") {
                         Pattern::None
+                    } else if self.eat_kw("ok") {
+                        Pattern::Ok(if self.is_op(":") { None } else { Some(self.ident()?) })
+                    } else if self.eat_kw("err") {
+                        Pattern::Err(self.ident()?)
                     } else {
                         let name = self.ident()?;
                         self.variant_pattern(name)?
@@ -420,6 +435,10 @@ impl<'a> P<'a> {
             }
             let e = self.unary()?;
             return Ok(mk(ExprKind::Unary(UnOp::Neg, Box::new(e)), line, col));
+        }
+        if self.eat_kw("try") {
+            let e = self.unary()?;
+            return Ok(mk(ExprKind::Try(Box::new(e)), line, col));
         }
         self.postfix()
     }

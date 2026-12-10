@@ -23,12 +23,12 @@ pub struct Token {
 
 const KEYWORDS: &[&str] = &[
     "fn", "struct", "let", "var", "if", "elif", "else", "while", "for", "in", "return", "break",
-    "continue", "and", "or", "not", "true", "false", "enum", "match", "none", "some",
+    "continue", "and", "or", "not", "true", "false", "enum", "match", "none", "some", "try", "ok", "err",
 ];
 // Longest first, so `..` beats `.`, `->` beats `-`, `==` beats `=`.
 const OPS: &[&str] = &[
     "..", "->", "+=", "-=", "==", "!=", "<=", ">=", "(", ")", "[", "]", ",", ":", ".", "+", "-",
-    "*", "/", "%", "=", "<", ">", "?",
+    "*", "/", "%", "=", "<", ">", "?", "!",
 ];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
@@ -248,7 +248,8 @@ mod tests {
                  Op("=="), Ident("d".into()), Op("!="), Ident("e".into()), Op("<="),
                  Ident("f".into()), Op("+="), Int(1), Newline, Eof]
         );
-        assert_eq!(lex("!").unwrap_err().msg, "unexpected character '!'");
+        assert_eq!(toks("int!")[1], Op("!"));
+        assert_eq!(lex("$").unwrap_err().msg, "unexpected character '$'");
         assert_eq!(toks("18446744073709551615")[0], Int(u64::MAX));
         assert_eq!(lex("18446744073709551616").unwrap_err().msg, "integer literal too large");
     }

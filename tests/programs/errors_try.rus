@@ -1,0 +1,119 @@
+enum Shape:
+    Circle(r: float?)
+    Box(items: list[int]?)
+
+struct Pair:
+    a: str
+    b: str
+
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd")
+    return n / 2
+
+fn twice(n: int) -> int!:
+    let h = try half(n)
+    return h * 2
+
+fn label(n: int) -> str!:
+    if n < 0:
+        return error("negative " + n.to_str())
+    return "n=" + n.to_str()
+
+# try inside a loop with live owned locals; propagates the first error.
+fn sum_labels(xs: list[int]) -> int!:
+    let prefix = "sum" + ":"
+    var parts: list[str] = []
+    var total = 0
+    for x in xs:
+        let s = try label(x)
+        parts.push(s)
+        total += try half(x) + 1
+    print(prefix + parts.len().to_str())
+    return total
+
+fn check(n: int) -> !:
+    if n > 10:
+        return error("too big")
+    if n == 0:
+        return
+    print("checked " + n.to_str())
+
+fn run(n: int) -> !:
+    try check(n)
+    try check(n * 2)
+
+fn join(a: str, b: str) -> str:
+    return a + b
+
+# owned temporaries live while try runs: released on the error path.
+fn temps(n: int) -> str!:
+    let s = "pre" + "fix"
+    let t = s + try label(n)
+    let u = join(s, try label(n - 1))
+    let p = Pair(a: s, b: try label(n - 2))
+    let xs = [s, try label(n - 3)]
+    return t + u + p.b + xs[1]
+
+fn empty_strs() -> list[str]!:
+    return []
+
+fn opt_list() -> list[int?]?:
+    return [1, none]
+
+fn ratio(a: float, b: float) -> float!:
+    if b == 0.0:
+        return error("zero")
+    return a / b
+
+fn flag(n: int) -> bool!:
+    return n > 0
+
+fn show(r: int!):
+    match r:
+        ok v: print(v)
+        err e: print("error: " + e.message)
+
+fn main():
+    show(half(4))
+    show(half(3))
+    show(twice(10))
+    show(twice(7))
+    show(sum_labels([2, 4, 6]))
+    show(sum_labels([2, -4, 6]))
+    show(sum_labels([2, 3, 6]))
+    for n in [5, 0, 6, 20]:
+        match run(n):
+            ok: print("ok")
+            err e: print(e.message)
+    for n in [3, -1, 0, 1, 2]:
+        match temps(n):
+            ok s: print(s)
+            err e: print(e.message)
+    print(half(8).unwrap())
+    print(label(3).unwrap())
+    let e: error = error("by " + "hand")
+    print(e.message)
+    let x: list[int]? = []
+    print(x.unwrap().len())
+    print(opt_list().unwrap().len())
+    print(empty_strs().unwrap().len())
+    print(ratio(1.0, 4.0).unwrap())
+    match ratio(1.0, 0.0):
+        ok v: print(v)
+        err e: print(e.message)
+    print(flag(3).unwrap())
+    let f: float? = 2.5
+    let b: bool? = false
+    print(f.unwrap())
+    print(b.unwrap())
+    let c = Shape.Circle(r: 1.5)
+    let bx = Shape.Box(items: [1, 2, 3])
+    match c:
+        Circle(r): print(r.unwrap())
+        _: print("no")
+    match bx:
+        Box(items):
+            if let ys = items:
+                print(ys.len())
+        _: print("no")

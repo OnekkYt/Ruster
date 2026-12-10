@@ -1,5 +1,5 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
-use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Pattern, Program, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Pattern, Program, Stmt, StmtKind, TypeExpr, UnOp};
 use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Inst::*, Module, V};
 use crate::runtime::lp;
 use crate::types::Type;
@@ -129,6 +129,8 @@ struct Cx<'a> {
     loops: Vec<(BlockId, BlockId, usize)>,
     /// Distinct string literals of the module; index i is rodata `strlit_<i>`.
     lits: &'a mut Vec<String>,
+    /// A `-> !` function: returning no value returns the immortal `res_ok_void`.
+    ok_void: bool,
 }
 
 #[derive(Default)]
@@ -159,14 +161,28 @@ impl<'a> Cx<'a> {
                 params.owned.push(f.param(i as u32));
             }
         }
-        Cx { prog, f, cur: 0, scopes: vec![params], loops: vec![], lits }
+        let ok_void = matches!(&d.ret, Some(TypeExpr::Result(t)) if **t == TypeExpr::Void);
+        Cx { prog, f, cur: 0, scopes: vec![params], loops: vec![], lits, ok_void }
     }
 
     fn func(mut self, d: &FnDecl) -> crate::ir::Func {
         self.block(&d.body);
-        self.release_scopes(0); // the params
-        self.f.push(Ret(None)); // void fall-off; non-void bodies end in `return` per the checker
+        self.ret(None); // void or `!` fall-off; other bodies end in `return` per the checker
         self.f.finish()
+    }
+
+    /// Release every scope's owned locals and return owned `v` (nothing: `ok` in a `-> !` function).
+    fn ret(&mut self, v: Option<V>) {
+        self.release_scopes(0);
+        let v = match v {
+            None if self.ok_void => {
+                let o = self.f.vreg(); // immortal: owning it needs no inc
+                self.push(AddrData(o, "res_ok_void".into()));
+                Some(o)
+            }
+            v => v,
+        };
+        self.push(Ret(v));
     }
 
     // ---- emit helpers ----
@@ -178,6 +194,27 @@ impl<'a> Cx<'a> {
     fn call(&mut self, name: &str, args: Vec<V>) -> V { let v = self.f.vreg(); self.push(Call(Some(v), name.into(), args)); v }
     fn inc(&mut self, v: V) { self.push(Call(None, "rt_inc".into(), vec![v])) }
     fn dec(&mut self, v: V) { self.push(Call(None, "rt_dec".into(), vec![v])) }
+
+    /// Owned temporaries of an expression sit in the current scope's owned list from `hold` until
+    /// `unhold(mark)`, so a `try` that returns while a later part is lowered releases them too.
+    fn mark(&self) -> usize { self.scopes.last().unwrap().owned.len() }
+    fn hold(&mut self, v: V) { self.scopes.last_mut().unwrap().owned.push(v) }
+    fn unhold(&mut self, mark: usize) { self.scopes.last_mut().unwrap().owned.truncate(mark) }
+
+    /// Lower `e`, holding the result if it is an owned ref.
+    fn val_held(&mut self, e: &Expr) -> V {
+        let v = self.val(e);
+        if vty(e).is_ref() { self.hold(v); }
+        v
+    }
+
+    /// Lower `es` left to right, each held until all are done.
+    fn vals(&mut self, es: &[&Expr]) -> Vec<V> {
+        let mark = self.mark();
+        let vs = es.iter().map(|e| self.val_held(e)).collect();
+        self.unhold(mark);
+        vs
+    }
 
     /// Call a runtime helper with borrowed args: the owned temps are released right after.
     fn call_rt(&mut self, name: &str, args: Vec<V>) -> V {
@@ -253,9 +290,10 @@ impl<'a> Cx<'a> {
                         self.store(dst, v, t.is_ref());
                     }
                     ExprKind::Field(x, f) => {
-                        let off = field_off(self.prog, struct_index(x), f);
-                        let pv = if op.is_none() { Some(self.val(value)) } else { None }; // plain `=`: value first
-                        let o = self.val(x); // base evaluated once
+                        let off = self.field_of(x, f);
+                        let mark = self.mark();
+                        let pv = if op.is_none() { Some(self.val_held(value)) } else { None }; // plain `=`: value first
+                        let o = self.val_held(x); // base evaluated once
                         let v = match op {
                             None => pv.unwrap(),
                             Some(op) => {
@@ -264,6 +302,7 @@ impl<'a> Cx<'a> {
                                 self.compound(*op, cur, value, &t, s.line)
                             }
                         };
+                        self.unhold(mark);
                         let old = self.f.vreg(); // what the field holds now: `value` may have replaced it
                         self.push(Load(old, o, off));
                         self.push(Store(o, off, v));
@@ -271,8 +310,9 @@ impl<'a> Cx<'a> {
                         self.dec(o);
                     }
                     ExprKind::Index(x, i) => {
-                        let pv = if op.is_none() { Some(self.val(value)) } else { None }; // plain `=`: value first
-                        let (l, iv) = (self.val(x), self.val(i)); // base and index evaluated once
+                        let mark = self.mark();
+                        let pv = if op.is_none() { Some(self.val_held(value)) } else { None }; // plain `=`: value first
+                        let (l, iv) = (self.val_held(x), self.val(i)); // base and index evaluated once
                         let line = self.konst(s.line as i64);
                         let v = match op {
                             None => pv.unwrap(),
@@ -281,6 +321,7 @@ impl<'a> Cx<'a> {
                                 self.compound(*op, cur, value, &t, s.line)
                             }
                         };
+                        self.unhold(mark);
                         let old = self.call("rt_list_set", vec![l, iv, v, line]);
                         if t.is_ref() { self.dec(old); }
                         self.dec(l);
@@ -381,8 +422,7 @@ impl<'a> Cx<'a> {
             }
             StmtKind::Return(v) => {
                 let v = v.as_ref().and_then(|e| self.expr(e)); // owned (none for a void call); evaluated before the locals go
-                self.release_scopes(0);
-                self.push(Ret(v));
+                self.ret(v);
                 self.dead_block();
             }
             StmtKind::Break | StmtKind::Continue => {
@@ -399,7 +439,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Works on any object with a tag at `[16]` and payload slots at `[24 + 8i]`: enums and optionals.
+    /// Works on any object with a tag at `[16]` and payload slots at `[24 + 8i]`: enums, optionals and results.
     fn match_stmt(&mut self, subject: &Expr, arms: &[(&Pattern, &[Stmt])]) {
         let st = ty(subject);
         let s = self.val(subject); // evaluated once; the hidden scope owns it until the match ends
@@ -426,7 +466,9 @@ impl<'a> Cx<'a> {
                     }
                     Type::Option(t) if name == "some" => (1, vec![t.is_ref()]),
                     Type::Option(_) => (0, vec![]),
-                    t => unreachable!("checker allows matching only enums and optionals, found {t:?}"),
+                    Type::Result(t) if name == "ok" => (0, if **t == Type::Void { vec![] } else { vec![t.is_ref()] }),
+                    Type::Result(_) => (1, vec![true]),
+                    t => unreachable!("checker allows matching only enums, optionals and results, found {t:?}"),
                 };
                 let k = self.konst(vi as i64);
                 let c = self.cmp(Cond::E, tag, k);
@@ -499,8 +541,13 @@ impl<'a> Cx<'a> {
     /// `cur op value` with `cur` (borrowed) read before `value` runs (Python order); a ref is held meanwhile,
     /// since `value` may replace it in its slot.
     fn compound(&mut self, op: B, cur: V, value: &Expr, t: &Type, line: u32) -> V {
-        if t.is_ref() { self.inc(cur); }
+        let mark = self.mark();
+        if t.is_ref() {
+            self.inc(cur);
+            self.hold(cur);
+        }
         let v = self.val(value);
+        self.unhold(mark);
         let r = self.combine(Some(op), cur, v, t, line);
         if t.is_ref() { self.dec(cur); }
         r
@@ -522,27 +569,76 @@ impl<'a> Cx<'a> {
         r
     }
 
-    /// Lower `e`, then wrap it if the checker marked it (a `T` where `T?` is expected).
+    /// Lower `e`, then wrap it if the checker marked it (a `T` where `T?` or `T!` is expected, or an
+    /// `error` where `T!` is).
     fn expr(&mut self, e: &Expr) -> Option<V> {
         let v = self.expr_unwrapped(e);
-        match e.wrap.borrow().as_ref() {
-            None => v,
-            Some(Type::Option(t)) => {
-                let v = v.expect("only values are wrapped");
-                let (size, drop) = (self.konst(payload_off(1) as i64), self.f.vreg());
-                if t.is_ref() {
-                    self.push(AddrFunc(drop, "rt_opt_drop_ref".into()));
-                } else {
-                    self.push(Const(drop, 0));
-                }
-                let o = self.call("rt_alloc", vec![size, drop]);
-                let tag = self.konst(1);
-                self.push(Store(o, 16, tag));
-                self.push(Store(o, payload_off(0), v)); // moved into the payload
-                Some(o)
-            }
-            Some(t) => unreachable!("checker wraps only into optionals, found {t:?}"),
+        let Some(w) = e.wrap.borrow().clone() else { return v };
+        let v = v.expect("only values are wrapped");
+        let (tag, payload_ref) = match &w {
+            Type::Option(t) => (1, t.is_ref()), // some
+            Type::Result(t) if **t != ty(e) => (1, true), // err: the checker wraps a non-T only when it is an error
+            Type::Result(t) => (0, t.is_ref()), // ok
+            t => unreachable!("checker wraps only into optionals and results, found {t:?}"),
+        };
+        let (size, drop) = (self.konst(payload_off(1) as i64), self.f.vreg());
+        if payload_ref {
+            self.push(AddrFunc(drop, "rt_drop_payload".into()));
+        } else {
+            self.push(Const(drop, 0));
         }
+        let o = self.call("rt_alloc", vec![size, drop]);
+        let tag = self.konst(tag);
+        self.push(Store(o, 16, tag));
+        self.push(Store(o, payload_off(0), v)); // moved into the payload
+        Some(o)
+    }
+
+    /// Move the payload of owned `some`/`ok` object `o` out (none for `!`), releasing `o`.
+    fn take_payload(&mut self, o: V, t: &Type) -> Option<V> {
+        if *t == Type::Void {
+            self.dec(o);
+            return None;
+        }
+        let v = self.f.vreg();
+        self.push(Load(v, o, payload_off(0)));
+        if t.is_ref() { self.inc(v); } // before the wrapper may go
+        self.dec(o);
+        Some(v)
+    }
+
+    /// Offset of field `name` of the struct or `error` that `x` evaluates to.
+    fn field_of(&self, x: &Expr, name: &str) -> i32 {
+        if ty(x) == Type::Error { 16 } else { field_off(self.prog, struct_index(x), name) }
+    }
+
+    /// The immortal string object for literal `t`.
+    fn strlit(&mut self, t: &str) -> V {
+        // shortcut: linear dedup; use a HashMap if programs grow thousands of literals.
+        let i = self.lits.iter().position(|l| l == t).unwrap_or_else(|| {
+            self.lits.push(t.to_string());
+            self.lits.len() - 1
+        });
+        let v = self.f.vreg(); // immortal: owning it needs no inc
+        self.push(AddrData(v, format!("strlit_{i}")));
+        v
+    }
+
+    /// New block that panics `called unwrap on an error: <message>` for the err object `o` at `line`.
+    fn unwrap_err_block(&mut self, o: V, line: u32) -> BlockId {
+        let (saved, b) = (self.cur, self.f.block());
+        self.goto(b);
+        let (er, m) = (self.f.vreg(), self.f.vreg());
+        self.push(Load(er, o, payload_off(0)));
+        self.push(Load(m, er, 16));
+        let pre = self.strlit("called unwrap on an error: ");
+        let s = self.call("rt_str_concat", vec![pre, m]);
+        let (c16, l) = (self.konst(16), self.konst(line as i64));
+        let msg = self.bin(BinOp::Add, s, c16); // rt_panic takes the length-prefixed bytes
+        self.push(Call(None, "rt_panic".into(), vec![msg, l]));
+        self.push(Jump(b)); // rt_panic never returns
+        self.goto(saved);
+        b
     }
 
     fn expr_unwrapped(&mut self, e: &Expr) -> Option<V> {
@@ -590,7 +686,8 @@ impl<'a> Cx<'a> {
                 r
             }
             ExprKind::Binary(op, a, b) if ty(a) == Type::Str => {
-                let (x, y) = (self.val(a), self.val(b));
+                let v = self.vals(&[a, b]);
+                let (x, y) = (v[0], v[1]);
                 match op {
                     B::Add => self.call_rt("rt_str_concat", vec![x, y]),
                     B::Eq => self.call_rt("rt_str_eq", vec![x, y]),
@@ -639,22 +736,21 @@ impl<'a> Cx<'a> {
                 if rt == "rt_print_str" { self.dec(a); }
                 return None;
             }
+            ExprKind::Call { name, args } if name == "error" => {
+                let m = self.val(&args[0]); // moved into the error
+                let (size, drop) = (self.konst(24), self.f.vreg());
+                self.push(AddrFunc(drop, "rt_error_drop".into()));
+                let o = self.call("rt_alloc", vec![size, drop]);
+                self.push(Store(o, 16, m));
+                o
+            }
             ExprKind::Call { name, args } => {
-                let vs: Vec<V> = args.iter().map(|a| self.val(a)).collect();
+                let vs = self.vals(&args.iter().collect::<Vec<_>>());
                 let dst = (ty(e) != Type::Void).then(|| self.f.vreg());
                 self.push(Call(dst, format!("u_{name}"), vs));
                 return dst;
             }
-            ExprKind::Str(t) => {
-                // shortcut: linear dedup; use a HashMap if programs grow thousands of literals.
-                let i = self.lits.iter().position(|l| l == t).unwrap_or_else(|| {
-                    self.lits.push(t.clone());
-                    self.lits.len() - 1
-                });
-                let v = self.f.vreg(); // immortal: owning it needs no inc
-                self.push(AddrData(v, format!("strlit_{i}")));
-                v
-            }
+            ExprKind::Str(t) => self.strlit(t),
             ExprKind::Method { recv, name, .. } if ty(recv) == Type::Str && name == "len" => {
                 let s = self.val(recv);
                 self.call_rt("rt_str_len", vec![s])
@@ -678,19 +774,32 @@ impl<'a> Cx<'a> {
                 self.call("rt_int_to_str", vec![n])
             }
             ExprKind::Method { recv, name, .. } if name == "unwrap" => {
-                let (o, ok, bad) = (self.val(recv), self.f.block(), self.panic_block("msg_unwrap_none", e.line));
-                let tag = self.f.vreg();
+                let (o, ok, tag) = (self.val(recv), self.f.block(), self.f.vreg());
                 self.push(Load(tag, o, 16));
-                self.push(Branch(tag, ok, bad));
+                if let Type::Option(_) = ty(recv) {
+                    let bad = self.panic_block("msg_unwrap_none", e.line);
+                    self.push(Branch(tag, ok, bad)); // some = 1
+                } else {
+                    let bad = self.unwrap_err_block(o, e.line);
+                    self.push(Branch(tag, bad, ok)); // ok = 0
+                }
                 self.goto(ok);
-                let v = self.f.vreg();
-                self.push(Load(v, o, payload_off(0)));
-                if ty(e).is_ref() { self.inc(v); } // before the optional may go
-                self.dec(o);
-                v
+                return self.take_payload(o, &ty(e));
+            }
+            ExprKind::Try(x) => {
+                let (r, ok, bad, tag) = (self.val(x), self.f.block(), self.f.block(), self.f.vreg());
+                self.push(Load(tag, r, 16));
+                self.push(Branch(tag, bad, ok));
+                self.goto(bad);
+                self.ret(Some(r)); // an err object is laid out alike for every `T!`: it becomes ours as is
+                self.goto(ok);
+                return self.take_payload(r, &ty(e));
             }
             ExprKind::Method { recv, name, args } => {
-                let l = self.val(recv); // a list: str/int/optional methods are matched above
+                let mut parts = vec![&**recv];
+                parts.extend(args);
+                let vs = self.vals(&parts);
+                let l = vs[0]; // a list: str/int/optional methods are matched above
                 let r = match name.as_str() {
                     "len" => Some(self.call("rt_list_len", vec![l])),
                     "pop" => {
@@ -698,8 +807,7 @@ impl<'a> Cx<'a> {
                         Some(self.call("rt_list_pop", vec![l, line])) // the element moves out to us
                     }
                     "push" => {
-                        let v = self.val(&args[0]); // moved into the list
-                        self.push(Call(None, "rt_list_push".into(), vec![l, v]));
+                        self.push(Call(None, "rt_list_push".into(), vec![l, vs[1]])); // the element moves in
                         None
                     }
                     _ => unreachable!("checker rejects other list methods"),
@@ -711,14 +819,18 @@ impl<'a> Cx<'a> {
                 let Type::List(et) = ty(e) else { unreachable!() };
                 let (n, refs) = (self.konst(items.len() as i64), self.konst(et.is_ref() as i64));
                 let l = self.call("rt_list_new", vec![n, refs]);
+                let mark = self.mark();
+                self.hold(l);
                 for it in items {
                     let v = self.val(it);
                     self.push(Call(None, "rt_list_push".into(), vec![l, v]));
                 }
+                self.unhold(mark);
                 l
             }
             ExprKind::Index(x, i) => {
-                let (l, iv, line) = (self.val(x), self.val(i), self.konst(e.line as i64));
+                let (v, line) = (self.vals(&[x, i]), self.konst(e.line as i64));
+                let (l, iv) = (v[0], v[1]);
                 let v = self.call("rt_list_get", vec![l, iv, line]);
                 if ty(e).is_ref() { self.inc(v); } // before the list may go
                 self.dec(l);
@@ -726,6 +838,7 @@ impl<'a> Cx<'a> {
             }
             ExprKind::StructLit { fields, .. } => {
                 let si = struct_index(e);
+                let vs = self.vals(&fields.iter().map(|(_, v)| v).collect::<Vec<_>>()); // before the object exists
                 let (size, drop) = (self.konst(16 + 8 * self.prog.structs[si].fields.len() as i64), self.f.vreg());
                 if ref_fields(self.prog, si).is_empty() {
                     self.push(Const(drop, 0));
@@ -733,10 +846,8 @@ impl<'a> Cx<'a> {
                     self.push(AddrFunc(drop, format!("drop_{}", self.prog.structs[si].name)));
                 }
                 let o = self.call("rt_alloc", vec![size, drop]);
-                for (name, v) in fields {
-                    let off = field_off(self.prog, si, name);
-                    let x = self.val(v); // moved into the field
-                    self.push(Store(o, off, x));
+                for ((name, _), x) in fields.iter().zip(vs) {
+                    self.push(Store(o, field_off(self.prog, si, name), x)); // moved into the field
                 }
                 o
             }
@@ -749,6 +860,7 @@ impl<'a> Cx<'a> {
                     self.push(AddrData(v, format!("enum_{enum_name}_{variant}")));
                     return Some(v);
                 }
+                let vs = self.vals(&fields.iter().map(|(_, v)| v).collect::<Vec<_>>()); // before the object exists
                 let (size, drop) = (self.konst(payload_off(decl.len()) as i64), self.f.vreg());
                 if enum_has_refs(self.prog, ei) {
                     self.push(AddrFunc(drop, format!("drop_enum_{enum_name}")));
@@ -758,15 +870,14 @@ impl<'a> Cx<'a> {
                 let o = self.call("rt_alloc", vec![size, drop]);
                 let tag = self.konst(vi as i64);
                 self.push(Store(o, 16, tag));
-                for (name, val) in fields {
+                for ((name, _), x) in fields.iter().zip(vs) {
                     let i = decl.iter().position(|(n, _)| n == name).expect("checker resolved field");
-                    let x = self.val(val); // moved into the payload slot
-                    self.push(Store(o, payload_off(i), x));
+                    self.push(Store(o, payload_off(i), x)); // moved into the payload slot
                 }
                 o
             }
             ExprKind::Field(x, name) => {
-                let off = field_off(self.prog, struct_index(x), name);
+                let off = self.field_of(x, name);
                 let o = self.val(x);
                 let v = self.f.vreg();
                 self.push(Load(v, o, off));

@@ -39,6 +39,9 @@ pub enum Pattern {
     /// `some x` / `none` on a `T?`.
     Some(String),
     None,
+    /// `ok v` / `ok` (for `!`) and `err e` on a `T!`.
+    Ok(Option<String>),
+    Err(String),
     Wildcard,
 }
 
@@ -58,6 +61,10 @@ pub enum TypeExpr {
     List(Box<TypeExpr>),
     /// `T?`
     Option(Box<TypeExpr>),
+    /// `T!`; `-> !` is `Result(Void)`.
+    Result(Box<TypeExpr>),
+    /// Only inside `-> !`.
+    Void,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -119,4 +126,6 @@ pub enum ExprKind {
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Method { recv: Box<Expr>, name: String, args: Vec<Expr> },
+    /// `try e` on a `T!`: the ok value, or return the error from the enclosing function.
+    Try(Box<Expr>),
 }

@@ -1,7 +1,7 @@
 struct Point:
     x: int
     y: int
-    ok: bool
+    on: bool
 
 struct Person:
     name: str
@@ -14,19 +14,19 @@ fn older(p: Person) -> Person:
     return p
 
 fn make(n: str) -> Person:
-    return Person(age: 30, tags: [], name: n, home: Point(y: 2, x: 1, ok: true))
+    return Person(age: 30, tags: [], name: n, home: Point(y: 2, x: 1, on: true))
 
 fn main():
-    let p = Point(x: 3, y: 4, ok: false)
+    let p = Point(x: 3, y: 4, on: false)
     print(p.x)
     print(p.y)
-    print(p.ok)
+    print(p.on)
     p.x = 10
     p.y += 5
-    p.ok = not p.ok
+    p.on = not p.on
     print(p.x)
     print(p.y)
-    print(p.ok)
+    print(p.on)
     let a = make("ann" + "!")
     a.tags.push("t1")
     a.tags.push("t" + "2")
@@ -39,11 +39,11 @@ fn main():
     a.home.x = 99
     print(b.home.x)
     print(a.home.y)
-    a.home = Point(x: 0, y: 0, ok: false)
+    a.home = Point(x: 0, y: 0, on: false)
     print(a.home.x)
     a.name = "bob"
     print(b.name)
-    let ps = [Point(x: 1, y: 1, ok: true), Point(x: 2, y: 2, ok: true)]
+    let ps = [Point(x: 1, y: 1, on: true), Point(x: 2, y: 2, on: true)]
     ps[1].x = 20
     ps[0].y -= 1
     var sum = 0

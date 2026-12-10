@@ -1,0 +1,33 @@
+2
+error: odd
+10
+error: odd
+sum:3
+9
+error: negative -4
+error: odd
+checked 5
+checked 10
+ok
+ok
+checked 6
+too big
+too big
+prefixn=3prefixn=2n=1n=0
+negative -1
+negative -1
+negative -1
+negative -1
+4
+n=3
+by hand
+0
+2
+0
+0.25
+zero
+true
+2.5
+false
+1.5
+3

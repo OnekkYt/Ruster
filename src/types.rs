@@ -10,12 +10,17 @@ pub enum Type {
     Enum(usize),
     /// `T?`: a built-in enum, tag 0 = none, tag 1 = some (payload at `[24]`).
     Option(Box<Type>),
+    /// `T!` (`!` when T is Void): a built-in enum, tag 0 = ok (payload at `[24]`, none for `!`),
+    /// tag 1 = err (an `Error` at `[24]`).
+    Result(Box<Type>),
+    /// Built-in object made by `error(msg)`: `[16] message: str`.
+    Error,
 }
 
 impl Type {
     /// Heap (reference-counted) types.
     pub fn is_ref(&self) -> bool {
-        matches!(self, Type::Str | Type::List(_) | Type::Struct(_) | Type::Enum(_) | Type::Option(_))
+        matches!(self, Type::Str | Type::List(_) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error)
     }
 }
 
@@ -105,8 +110,8 @@ pub fn check(prog: &Program) -> R<()> {
         }
     }
     for f in &prog.fns {
-        if f.name == "print" {
-            return err(f.line, f.col, "'print' is a built-in function");
+        if f.name == "print" || f.name == "error" {
+            return err(f.line, f.col, format!("'{}' is a built-in function", f.name));
         }
         if c.fns.contains_key(f.name.as_str()) {
             return err(f.line, f.col, format!("duplicate function '{}'", f.name));
@@ -139,11 +144,14 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             Type::Option(_) => Err("nested optional".into()),
             t => Ok(Type::Option(Box::new(t))),
         },
+        TypeExpr::Result(e) => Ok(Type::Result(Box::new(resolve(prog, e)?))),
+        TypeExpr::Void => Ok(Type::Void),
         TypeExpr::Name(n) => match n.as_str() {
             "int" => Ok(Type::Int),
             "float" => Ok(Type::Float),
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
+            "error" => Ok(Type::Error),
             _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct)
                 .or_else(|| prog.enums.iter().position(|e| &e.name == n).map(Type::Enum))
                 .ok_or_else(|| format!("unknown type '{}'", n)),
@@ -151,14 +159,25 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
     }
 }
 
-/// Variant name and binds of a non-wildcard pattern; `some x` / `none` name the optional's variants.
+/// Variant name and binds of a non-wildcard pattern; `some x` / `none` name the optional's variants,
+/// `ok v` / `err e` the result's.
 pub fn pattern_parts(p: &Pattern) -> (&str, &[String]) {
     match p {
         Pattern::Variant { name, binds } => (name, binds),
         Pattern::Some(b) => ("some", std::slice::from_ref(b)),
         Pattern::None => ("none", &[]),
+        Pattern::Ok(b) => ("ok", b.as_slice()),
+        Pattern::Err(b) => ("err", std::slice::from_ref(b)),
         Pattern::Wildcard => unreachable!("wildcard has no variant"),
     }
+}
+
+/// The type of a `-> !` function's result.
+fn ok_void() -> Type { Type::Result(Box::new(Type::Void)) }
+
+/// What a `T?` or `T!` wraps; any other type as is.
+fn payload(t: &Type) -> &Type {
+    match t { Type::Option(t) | Type::Result(t) => t, t => t }
 }
 
 fn terminates(b: &[Stmt]) -> bool {
@@ -188,6 +207,9 @@ impl<'a> C<'a> {
             Type::Struct(i) => self.prog.structs[*i].name.clone(),
             Type::Enum(i) => self.prog.enums[*i].name.clone(),
             Type::Option(t) => format!("{}?", self.show(t)),
+            Type::Result(t) if **t == Type::Void => "!".into(),
+            Type::Result(t) => format!("{}!", self.show(t)),
+            Type::Error => "error".into(),
         }
     }
 
@@ -195,10 +217,15 @@ impl<'a> C<'a> {
         if want == got { Ok(()) } else { err(line, col, format!("expected {}, found {}", self.show(want), self.show(got))) }
     }
 
-    /// Check `e` where a `want` is expected; a `T` given for a wrapper of `T` (`T?`) is marked for wrapping.
+    /// Check `e` where a `want` is expected; a `T` given for a wrapper of `T` (`T?`, `T!`) and an `error`
+    /// given for a `T!` (err) are marked for wrapping.
     fn coerce(&self, want: &Type, e: &Expr) -> R<()> {
         let t = self.expr(e, Some(want))?;
-        let wraps = matches!(want, Type::Option(inner) if **inner == t);
+        let wraps = t != Type::Void && match want {
+            Type::Option(inner) | Type::Result(inner) if **inner == t => true,
+            Type::Result(_) => t == Type::Error,
+            _ => false,
+        };
         *e.wrap.borrow_mut() = wraps.then(|| want.clone());
         if wraps { Ok(()) } else { self.want(want, &t, e.line, e.col) }
     }
@@ -214,7 +241,7 @@ impl<'a> C<'a> {
         }
         self.scopes = vec![scope];
         self.block(&f.body)?;
-        if ret != Type::Void && !terminates(&f.body) {
+        if ret != Type::Void && ret != ok_void() && !terminates(&f.body) {
             return err(f.line, f.col, "missing return");
         }
         Ok(())
@@ -323,6 +350,7 @@ impl<'a> C<'a> {
                 let ret = self.ret.clone();
                 match v {
                     Some(e) => self.coerce(&ret, e)?,
+                    None if ret == ok_void() => {}
                     None => self.want(&ret, &Type::Void, s.line, s.col)?,
                 }
             }
@@ -331,7 +359,11 @@ impl<'a> C<'a> {
                 return err(s.line, s.col, format!("{} outside loop", w));
             }
             StmtKind::Break | StmtKind::Continue => {}
-            StmtKind::Expr(e) => { self.expr(e, None)?; }
+            StmtKind::Expr(e) => {
+                if let Type::Result(_) = self.expr(e, None)? {
+                    return err(e.line, e.col, "result is ignored (use try, match or unwrap)");
+                }
+            }
         }
         Ok(())
     }
@@ -342,6 +374,10 @@ impl<'a> C<'a> {
         let (what, variants) = match &st {
             Type::Enum(ei) => (format!("enum '{}'", self.prog.enums[*ei].name), self.enums[*ei].clone()),
             Type::Option(t) => (self.show(&st), vec![("none".into(), vec![]), ("some".into(), vec![("value".into(), (**t).clone())])]),
+            Type::Result(t) => {
+                let ok = if **t == Type::Void { vec![] } else { vec![("value".into(), (**t).clone())] };
+                (self.show(&st), vec![("ok".into(), ok), ("err".into(), vec![("error".into(), Type::Error)])])
+            }
             _ => return err(subject.line, subject.col, format!("cannot match on {}", self.show(&st))),
         };
         let mut covered: Vec<&str> = vec![];
@@ -426,6 +462,7 @@ impl<'a> C<'a> {
             ExprKind::Str(_) => Type::Str,
             ExprKind::None => match expect {
                 Some(t @ Type::Option(_)) => t.clone(),
+                Some(Type::Result(t)) if matches!(**t, Type::Option(_)) => (**t).clone(),
                 Some(t) => return err(l, c, format!("expected {}, found none", self.show(t))),
                 None => return err(l, c, "cannot infer the type of none"),
             },
@@ -434,7 +471,8 @@ impl<'a> C<'a> {
                 None => return err(l, c, format!("unknown name '{}'", n)),
             },
             ExprKind::List(items) => {
-                let want_elem = match expect { Some(Type::List(t)) => Some((**t).clone()), _ => None };
+                // The expected type passes through a wrap: `[]` where `list[int]?` is expected.
+                let want_elem = match expect.map(payload).map(payload) { Some(Type::List(t)) => Some((**t).clone()), _ => None };
                 let elem = match (items.first(), want_elem) {
                     (None, Some(t)) => t,
                     (None, None) => return err(l, c, "cannot infer type of empty list"),
@@ -501,6 +539,9 @@ impl<'a> C<'a> {
                         return err(args[0].line, args[0].col, format!("cannot print {}", self.show(&t)));
                     }
                     Type::Void
+                } else if name == "error" {
+                    self.args(&[Type::Str], args, l, c)?;
+                    Type::Error
                 } else {
                     let Some((ps, ret)) = self.fns.get(name.as_str()) else {
                         return err(l, c, format!("unknown function '{}'", name));
@@ -531,6 +572,8 @@ impl<'a> C<'a> {
                     Some((_, t)) => t.clone(),
                     None => return err(l, c, format!("struct '{}' has no field '{}'", self.prog.structs[i].name, f)),
                 },
+                Type::Error if f == "message" => Type::Str,
+                Type::Error => return err(l, c, format!("error has no field '{}'", f)),
                 t => return err(l, c, format!("{} has no fields", self.show(&t))),
             },
             ExprKind::Index(x, i) => {
@@ -553,8 +596,17 @@ impl<'a> C<'a> {
                     (Type::Float | Type::Int, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
-                    (Type::Option(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
+                    (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => return err(l, c, format!("no method '{}' on {}", name, self.show(&tr))),
+                }
+            }
+            ExprKind::Try(x) => {
+                if !matches!(self.ret, Type::Result(_)) {
+                    return err(l, c, "try needs a function that returns '!'");
+                }
+                match self.expr(x, None)? {
+                    Type::Result(t) => *t,
+                    t => return err(x.line, x.col, format!("expected a result, found {}", self.show(&t))),
                 }
             }
         };

@@ -1,0 +1,6 @@
+# error: :6:13: error: try needs a function that returns '!'
+fn half(n: int) -> int!:
+    return n / 2
+
+fn main():
+    let h = try half(4)

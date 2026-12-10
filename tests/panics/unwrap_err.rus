@@ -1,0 +1,8 @@
+# panic: :8: called unwrap on an error: odd
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd")
+    return n / 2
+
+fn main():
+    print(half(3).unwrap())
