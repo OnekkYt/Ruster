@@ -173,8 +173,8 @@ fn rt_panic() -> Func {
 // bigger blocks are their own mmap, rounded to pages.
 const SMALL_MAX: i64 = 4096;
 const CHUNK: i64 = 65536;
-/// Written into the rc of a freed object.
-const FREED: i64 = 0x0BAD;
+/// Written into the rc of a freed object: no live count (> 0) or immortal mark (-1) can equal it.
+const FREED: i64 = i64::MIN;
 
 fn mmap(f: &mut FnBuilder, len: V) -> V {
     let (nr, z, prot, flags, fd, r) = (k(f, 9), k(f, 0), k(f, 3), k(f, 0x22), k(f, -1), f.vreg());
@@ -305,14 +305,14 @@ fn rc_guard(f: &mut FnBuilder, p: V, ret: crate::ir::BlockId) -> V {
     let (live, chk, uaf, ok) = (f.block(), f.block(), f.block(), f.block());
     f.push(Branch(p, live, ret));
     f.switch_to(live);
-    let zero = k(f, 0);
     let rc = load(f, p, 0);
-    let imm = cmp(f, Cond::L, rc, zero);
-    f.push(Branch(imm, ret, chk));
-    f.switch_to(chk);
-    let freed = k(f, FREED);
+    let freed = k(f, FREED); // checked first: the poison is negative too
     let is_freed = cmp(f, Cond::E, rc, freed);
-    f.push(Branch(is_freed, uaf, ok));
+    f.push(Branch(is_freed, uaf, chk));
+    f.switch_to(chk);
+    let zero = k(f, 0);
+    let imm = cmp(f, Cond::L, rc, zero);
+    f.push(Branch(imm, ret, ok));
     f.switch_to(uaf);
     let (msg, line) = (data(f, "msg_uaf"), k(f, 0));
     f.push(Call(None, "rt_panic".into(), vec![msg, line]));

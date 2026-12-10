@@ -16,7 +16,14 @@ fn ignore(s: str, k: int) -> int:
 fn show(s: str):
     print(s)
 
+# Every frame owns a reference: the rc climbs past 3000.
+fn depth(s: str, n: int) -> int:
+    if n == 0:
+        return s.len()
+    return depth(s, n - 1)
+
 fn main():
+    print(depth("deep" + "!", 3000))
     show("a" + "b")
     var total = 0
     for i in 0..100:

@@ -92,6 +92,19 @@ pub fn check(prog: &Program) -> R<()> {
     Ok(())
 }
 
+/// The type an annotation names; Err(name) for an unknown struct name.
+pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
+    match t {
+        TypeExpr::List(e) => Ok(Type::List(Box::new(resolve(prog, e)?))),
+        TypeExpr::Name(n) => match n.as_str() {
+            "int" => Ok(Type::Int),
+            "bool" => Ok(Type::Bool),
+            "str" => Ok(Type::Str),
+            _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct).ok_or_else(|| n.clone()),
+        },
+    }
+}
+
 fn terminates(b: &[Stmt]) -> bool {
     b.iter().any(|s| match &s.kind {
         StmtKind::Return(_) => true,
@@ -102,18 +115,7 @@ fn terminates(b: &[Stmt]) -> bool {
 
 impl<'a> C<'a> {
     fn resolve(&self, t: &TypeExpr, line: u32, col: u32) -> R<Type> {
-        match t {
-            TypeExpr::List(e) => Ok(Type::List(Box::new(self.resolve(e, line, col)?))),
-            TypeExpr::Name(n) => match n.as_str() {
-                "int" => Ok(Type::Int),
-                "bool" => Ok(Type::Bool),
-                "str" => Ok(Type::Str),
-                _ => match self.prog.structs.iter().position(|s| &s.name == n) {
-                    Some(i) => Ok(Type::Struct(i)),
-                    None => err(line, col, format!("unknown type '{}'", n)),
-                },
-            },
-        }
+        resolve(self.prog, t).or_else(|n| err(line, col, format!("unknown type '{}'", n)))
     }
 
     fn show(&self, t: &Type) -> String {

@@ -1,5 +1,5 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
-use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Program, Stmt, StmtKind, TypeExpr, UnOp};
+use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Program, Stmt, StmtKind, UnOp};
 use crate::ir::{BinOp, BlockId, FnBuilder, Inst::*, Module, V};
 use crate::runtime::lp;
 use crate::types::Type;
@@ -19,7 +19,7 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
     }
     let mut lits = vec![];
     for f in &prog.fns {
-        let func = Cx::new(f, &mut lits).func(f);
+        let func = Cx::new(prog, f, &mut lits).func(f);
         m.funcs.push(func);
     }
     // Immortal string objects: rc = -1, drop = 0, len, bytes.
@@ -56,19 +56,16 @@ fn ty(e: &Expr) -> Type {
     e.ty.borrow().clone().expect("type checker fills Expr.ty")
 }
 
-/// Whether a (checked) param type annotation names a ref type: anything but int and bool.
-fn is_ref_type(t: &TypeExpr) -> bool {
-    !matches!(t, TypeExpr::Name(n) if n == "int" || n == "bool")
-}
-
 impl<'a> Cx<'a> {
-    fn new(d: &FnDecl, lits: &'a mut Vec<String>) -> Cx<'a> {
+    fn new(prog: &Program, d: &FnDecl, lits: &'a mut Vec<String>) -> Cx<'a> {
         let f = FnBuilder::new(&format!("u_{}", d.name), d.params.len() as u32);
         let mut params = Scope::default();
         for (i, (n, t)) in d.params.iter().enumerate() {
             params.names.insert(n.clone(), f.param(i as u32));
             // Args are moved in: the callee owns its ref params.
-            if is_ref_type(t) { params.owned.push(f.param(i as u32)); }
+            if crate::types::resolve(prog, t).expect("checker resolved param types").is_ref() {
+                params.owned.push(f.param(i as u32));
+            }
         }
         Cx { f, cur: 0, scopes: vec![params], loops: vec![], lits }
     }
@@ -336,7 +333,8 @@ impl<'a> Cx<'a> {
                 let rt = match ty(&args[0]) {
                     Type::Int => "rt_print_int",
                     Type::Bool => "rt_print_bool",
-                    _ => "rt_print_str",
+                    Type::Str => "rt_print_str",
+                    _ => todo!("task 8"),
                 };
                 let a = self.val(&args[0]);
                 self.push(Call(None, rt.into(), vec![a]));

@@ -283,4 +283,35 @@ mod ir_tests {
         let (code, _, err) = run_elf(codegen::compile(&heap_program(false, &["rt_dec", "rt_inc"]), "_start"));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (101, "panic at t.rus:0: use after free (compiler bug)\n"));
     }
+
+    /// A -> B -> C, each parent's drop decs the child at [p+16]; one dec of A must free all three
+    /// (B and C are queued on `pending` by the re-entrant rt_dec calls, not freed recursively).
+    #[test]
+    fn drop_chain_frees_children() {
+        let mut d = FnBuilder::new("drop_child", 1);
+        let c = d.vreg();
+        d.push(Load(c, d.param(0), 16));
+        d.push(Call(None, "rt_dec".into(), vec![c]));
+        d.push(Ret(None));
+        let mut f = FnBuilder::new("u_main", 0);
+        let (size, zero, drop) = (f.vreg(), f.vreg(), f.vreg());
+        f.push(Const(size, 24));
+        f.push(Const(zero, 0));
+        f.push(AddrFunc(drop, "drop_child".into()));
+        let mut child = f.vreg();
+        f.push(Call(Some(child), "rt_alloc".into(), vec![size, zero]));
+        for _ in 0..2 {
+            let p = f.vreg();
+            f.push(Call(Some(p), "rt_alloc".into(), vec![size, drop]));
+            f.push(Store(p, 16, child));
+            child = p;
+        }
+        f.push(Call(None, "rt_dec".into(), vec![child]));
+        f.push(Ret(None));
+        let mut m = module(vec![f.finish(), d.finish()]);
+        m.rodata.push(("file_name".into(), ruster::runtime::lp(b"t.rus")));
+        ruster::runtime::add_runtime(&mut m, true);
+        let (code, _, err) = run_elf(codegen::compile(&m, "_start"));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+    }
 }
