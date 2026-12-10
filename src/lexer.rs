@@ -1,0 +1,248 @@
+use crate::error::{err, CompileError};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tok {
+    Int(u64),
+    Str(String),
+    Ident(String),
+    Kw(&'static str),
+    Op(&'static str),
+    Newline,
+    Indent,
+    Dedent,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub tok: Tok,
+    pub line: u32,
+    pub col: u32,
+}
+
+const KEYWORDS: &[&str] = &[
+    "fn", "struct", "let", "var", "if", "elif", "else", "while", "for", "in", "return", "break",
+    "continue", "and", "or", "not", "true", "false",
+];
+// Longest first, so `..` beats `.`, `->` beats `-`, `==` beats `=`.
+const OPS: &[&str] = &[
+    "..", "->", "+=", "-=", "==", "!=", "<=", ">=", "(", ")", "[", "]", ",", ":", ".", "+", "-",
+    "*", "/", "%", "=", "<", ">",
+];
+
+pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
+    let c: Vec<char> = src.chars().collect();
+    let mut out: Vec<Token> = Vec::new();
+    let (mut i, mut line, mut ls) = (0usize, 1u32, 0usize); // ls = index where the line starts
+    let mut depth = 0u32;
+    let mut indents = vec![0usize];
+    let mut bol = true;
+    while i < c.len() {
+        let col = (i - ls + 1) as u32;
+        if bol && depth == 0 {
+            let mut n = 0;
+            while i + n < c.len() && (c[i + n] == ' ' || c[i + n] == '\t') {
+                if c[i + n] == '\t' {
+                    return err(line, (i + n - ls + 1) as u32, "tabs are not allowed for indentation");
+                }
+                n += 1;
+            }
+            i += n;
+            if i >= c.len() {
+                break;
+            }
+            if c[i] == '\n' || c[i] == '\r' || c[i] == '#' {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                if i < c.len() {
+                    i += 1;
+                    line += 1;
+                    ls = i;
+                }
+                continue;
+            }
+            let top = *indents.last().unwrap();
+            if n > top {
+                indents.push(n);
+                out.push(Token { tok: Tok::Indent, line, col: 1 });
+            } else {
+                while n < *indents.last().unwrap() {
+                    indents.pop();
+                    out.push(Token { tok: Tok::Dedent, line, col: 1 });
+                }
+                if n != *indents.last().unwrap() {
+                    return err(line, 1, "inconsistent indentation");
+                }
+            }
+            bol = false;
+            continue;
+        }
+        let ch = c[i];
+        match ch {
+            '\n' => {
+                if depth == 0 {
+                    out.push(Token { tok: Tok::Newline, line, col });
+                    bol = true;
+                }
+                i += 1;
+                line += 1;
+                ls = i;
+            }
+            ' ' | '\t' | '\r' => i += 1,
+            '#' => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '0'..='9' => {
+                let mut v: u64 = 0;
+                while i < c.len() && c[i].is_ascii_digit() {
+                    v = match v.checked_mul(10).and_then(|v| v.checked_add(c[i] as u64 - '0' as u64)) {
+                        Some(v) => v,
+                        None => return err(line, col, "integer literal too large"),
+                    };
+                    i += 1;
+                }
+                out.push(Token { tok: Tok::Int(v), line, col });
+            }
+            '"' => {
+                i += 1;
+                let mut s = String::new();
+                loop {
+                    if i >= c.len() || c[i] == '\n' {
+                        return err(line, col, "unterminated string");
+                    }
+                    match c[i] {
+                        '"' => break,
+                        '\\' => {
+                            i += 1;
+                            s.push(match c.get(i) {
+                                Some('n') => '\n',
+                                Some('t') => '\t',
+                                Some('\\') => '\\',
+                                Some('"') => '"',
+                                Some(&e) if e != '\n' => {
+                                    return err(line, (i - ls + 1) as u32, format!("unknown escape '\\{e}'"))
+                                }
+                                _ => return err(line, col, "unterminated string"),
+                            });
+                        }
+                        x => s.push(x),
+                    }
+                    i += 1;
+                }
+                i += 1;
+                out.push(Token { tok: Tok::Str(s), line, col });
+            }
+            _ if ch.is_ascii_alphabetic() || ch == '_' => {
+                let st = i;
+                while i < c.len() && (c[i].is_ascii_alphanumeric() || c[i] == '_') {
+                    i += 1;
+                }
+                let w: String = c[st..i].iter().collect();
+                let tok = match KEYWORDS.iter().find(|k| **k == w) {
+                    Some(k) => Tok::Kw(*k),
+                    None => Tok::Ident(w),
+                };
+                out.push(Token { tok, line, col });
+            }
+            _ => {
+                let op = OPS.iter()
+                    .find(|o| o.chars().enumerate().all(|(k, oc)| c.get(i + k) == Some(&oc)));
+                let Some(op) = op else {
+                    return err(line, col, format!("unexpected character '{ch}'"));
+                };
+                match *op {
+                    "(" | "[" => depth += 1,
+                    ")" | "]" => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                i += op.len();
+                out.push(Token { tok: Tok::Op(op), line, col });
+            }
+        }
+    }
+    let col = (i.saturating_sub(ls) + 1) as u32;
+    if !out.is_empty() && out.last().unwrap().tok != Tok::Newline {
+        out.push(Token { tok: Tok::Newline, line, col });
+    }
+    for _ in 1..indents.len() {
+        out.push(Token { tok: Tok::Dedent, line, col });
+    }
+    out.push(Token { tok: Tok::Eof, line, col });
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(s: &str) -> Vec<Tok> {
+        lex(s).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    #[test]
+    fn fn_block() {
+        use Tok::*;
+        assert_eq!(
+            toks("fn main():\n    print(1)\n"),
+            vec![Kw("fn"), Ident("main".into()), Op("("), Op(")"), Op(":"), Newline, Indent,
+                 Ident("print".into()), Op("("), Int(1), Op(")"), Newline, Dedent, Eof]
+        );
+    }
+
+    #[test]
+    fn brackets_ignore_newlines() {
+        use Tok::*;
+        assert_eq!(
+            toks("x = [1,\n  2]\n"),
+            vec![Ident("x".into()), Op("="), Op("["), Int(1), Op(","), Int(2), Op("]"), Newline, Eof]
+        );
+    }
+
+    #[test]
+    fn tab_error() {
+        assert!(lex("if a:\n\tb\n").unwrap_err().msg.contains("tabs are not allowed"));
+    }
+
+    #[test]
+    fn inconsistent_dedent() {
+        let e = lex("if a:\n    b\n  c\n").unwrap_err();
+        assert!(e.msg.contains("inconsistent indentation"));
+        assert_eq!(e.line, 3);
+    }
+
+    #[test]
+    fn strings_and_comments() {
+        use Tok::*;
+        assert_eq!(toks("\"a\\nb\""), vec![Str("a\nb".into()), Newline, Eof]);
+        assert_eq!(toks("# c\n\nx\n"), vec![Ident("x".into()), Newline, Eof]);
+        assert!(lex("\"a\\q\"").is_err());
+        assert_eq!(lex("\"abc").unwrap_err().msg, "unterminated string");
+    }
+
+    #[test]
+    fn ops_and_ints() {
+        use Tok::*;
+        assert_eq!(
+            toks("a..b->c==d!=e<=f+=1"),
+            vec![Ident("a".into()), Op(".."), Ident("b".into()), Op("->"), Ident("c".into()),
+                 Op("=="), Ident("d".into()), Op("!="), Ident("e".into()), Op("<="),
+                 Ident("f".into()), Op("+="), Int(1), Newline, Eof]
+        );
+        assert_eq!(lex("!").unwrap_err().msg, "unexpected character '!'");
+        assert_eq!(toks("18446744073709551615")[0], Int(u64::MAX));
+        assert_eq!(lex("18446744073709551616").unwrap_err().msg, "integer literal too large");
+    }
+
+    #[test]
+    fn multi_dedent_and_eof_without_newline() {
+        use Tok::*;
+        assert_eq!(
+            toks("a:\n  b:\n    c"),
+            vec![Ident("a".into()), Op(":"), Newline, Indent, Ident("b".into()), Op(":"), Newline,
+                 Indent, Ident("c".into()), Newline, Dedent, Dedent, Eof]
+        );
+    }
+}
