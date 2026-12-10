@@ -194,23 +194,28 @@ impl<'a> Cx<'a> {
                     ExprKind::Field(x, f) => {
                         let off = field_off(self.prog, struct_index(x), f);
                         let o = self.val(x); // base evaluated once
-                        let v = self.val(value);
-                        let old = self.f.vreg();
+                        let v = match op {
+                            None => self.val(value),
+                            Some(op) => {
+                                let cur = self.f.vreg();
+                                self.push(Load(cur, o, off));
+                                self.compound(*op, cur, value, &t, s.line)
+                            }
+                        };
+                        let old = self.f.vreg(); // what the field holds now: `value` may have replaced it
                         self.push(Load(old, o, off));
-                        let v = self.combine(*op, old, v, &t, s.line);
                         self.push(Store(o, off, v));
                         if t.is_ref() { self.dec(old); }
                         self.dec(o);
                     }
                     ExprKind::Index(x, i) => {
                         let (l, iv) = (self.val(x), self.val(i)); // base and index evaluated once
-                        let v = self.val(value);
                         let line = self.konst(s.line as i64);
                         let v = match op {
-                            None => v,
-                            Some(_) => {
+                            None => self.val(value),
+                            Some(op) => {
                                 let cur = self.call("rt_list_get", vec![l, iv, line]);
-                                self.combine(*op, cur, v, &t, s.line)
+                                self.compound(*op, cur, value, &t, s.line)
                             }
                         };
                         let old = self.call("rt_list_set", vec![l, iv, v, line]);
@@ -349,6 +354,16 @@ impl<'a> Cx<'a> {
             }
             Some(op) => self.arith(op, cur, v, line),
         }
+    }
+
+    /// `cur op value` with `cur` (borrowed) read before `value` runs (Python order); a ref is held meanwhile,
+    /// since `value` may replace it in its slot.
+    fn compound(&mut self, op: B, cur: V, value: &Expr, t: &Type, line: u32) -> V {
+        if t.is_ref() { self.inc(cur); }
+        let v = self.val(value);
+        let r = self.combine(Some(op), cur, v, t, line);
+        if t.is_ref() { self.dec(cur); }
+        r
     }
 
     fn divide(&mut self, op: B, a: V, b: V, line: u32) -> V {

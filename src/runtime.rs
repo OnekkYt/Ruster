@@ -183,9 +183,10 @@ fn mmap(f: &mut FnBuilder, len: V) -> V {
 }
 
 /// shortcut: mmap failure (out of memory) is not checked; add an `out of memory` panic when it matters.
-fn rt_mem_alloc() -> Func {
+fn rt_mem_alloc(leak_check: bool) -> Func {
     let mut f = FnBuilder::new("rt_mem_alloc", 1);
     let n = f.param(0);
+    count_live(&mut f, leak_check, 1); // every block, objects and list buffers alike
     let (big, small, reuse, zero_loop, fresh, refill, bump) =
         (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let (c23, m16, max, eight) = (k(&mut f, 23), k(&mut f, -16), k(&mut f, SMALL_MAX), k(&mut f, 8));
@@ -253,8 +254,9 @@ fn rt_mem_alloc() -> Func {
     f.finish()
 }
 
-fn rt_mem_free() -> Func {
+fn rt_mem_free(leak_check: bool) -> Func {
     let mut f = FnBuilder::new("rt_mem_free", 1);
+    count_live(&mut f, leak_check, -1);
     let (big, small) = (f.block(), f.block());
     let (eight, max, one) = (k(&mut f, 8), k(&mut f, SMALL_MAX), k(&mut f, 1));
     let p = f.param(0);
@@ -277,7 +279,7 @@ fn rt_mem_free() -> Func {
     f.finish()
 }
 
-/// `live_objects += d` when leak checking.
+/// `live_objects += d` when leak checking; counts live allocator blocks (objects and list buffers).
 fn count_live(f: &mut FnBuilder, leak_check: bool, d: i64) {
     if leak_check {
         let (lo, dv) = (data(f, "live_objects"), k(f, d));
@@ -287,14 +289,13 @@ fn count_live(f: &mut FnBuilder, leak_check: bool, d: i64) {
     }
 }
 
-fn rt_alloc(leak_check: bool) -> Func {
+fn rt_alloc() -> Func {
     let mut f = FnBuilder::new("rt_alloc", 2);
     let size = f.param(0);
     let p = call(&mut f, "rt_mem_alloc", vec![size]);
     let one = k(&mut f, 1);
     f.push(Store(p, 0, one));
     f.push(Store(p, 8, f.param(1)));
-    count_live(&mut f, leak_check, 1);
     f.push(Ret(Some(p)));
     f.finish()
 }
@@ -336,7 +337,7 @@ fn rt_inc() -> Func {
 
 /// Iterative release: dead objects are pushed on `pending` (linked through their rc field) and only
 /// the outermost rt_dec drains it, so drop functions that dec children never recurse.
-fn rt_dec(leak_check: bool) -> Func {
+fn rt_dec() -> Func {
     let mut f = FnBuilder::new("rt_dec", 1);
     let (p, ret) = (f.param(0), f.block());
     let (dead, start, head, body, drop, free, done) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
@@ -371,7 +372,6 @@ fn rt_dec(leak_check: bool) -> Func {
     f.push(CallInd(None, d, vec![q])); // decs children: may push more onto pending
     f.push(Jump(free));
     f.switch_to(free);
-    count_live(&mut f, leak_check, -1);
     f.push(Call(None, "rt_mem_free".into(), vec![q]));
     f.push(Jump(head));
     f.switch_to(done);
@@ -683,7 +683,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     s.push(Ret(None)); // unreachable: exit_group never returns
     m.funcs.extend([
         s.finish(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
-        rt_mem_alloc(), rt_mem_free(), rt_alloc(leak_check), rt_inc(), rt_dec(leak_check),
+        rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(),

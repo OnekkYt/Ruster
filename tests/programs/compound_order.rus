@@ -1,0 +1,33 @@
+# `t op= e` reads t before evaluating e, even when e changes t
+struct P:
+    x: int
+    s: str
+
+fn bump(p: P) -> int:
+    p.x = 100
+    return 1
+
+fn swap_s(p: P) -> str:
+    p.s = "zz"
+    return "c"
+
+fn bump_l(xs: list[int]) -> int:
+    xs[0] = 100
+    return 1
+
+fn swap_l(xs: list[str]) -> str:
+    xs[0] = "zz"
+    return "c"
+
+fn main():
+    let p = P(x: 5, s: "a" + "b")
+    p.x += bump(p)
+    print(p.x)
+    p.s += swap_s(p)
+    print(p.s)
+    let xs = [5]
+    xs[0] += bump_l(xs)
+    print(xs[0])
+    let ss = ["a" + "b"]
+    ss[0] += swap_l(ss)
+    print(ss[0])
