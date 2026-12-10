@@ -1,0 +1,15 @@
+use fs
+use io
+
+fn main():
+    match io.read_line():
+        some p:
+            print(p.len())
+            print(fs.exists(p))
+            match fs.read(p):
+                ok t: print(t)
+                err e: print(e.message.slice(e.message.len() - 13, e.message.len()))
+            match fs.write(p, "x"):
+                ok: print("written")
+                err e: print(e.message.slice(e.message.len() - 13, e.message.len()))
+        none: print("no input")

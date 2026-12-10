@@ -1,6 +1,5 @@
 //! `fs` and `io` std modules: the checker signatures and the runtime (IR) behind them.
 //! shortcut: file contents are not UTF-8 validated, add validation if strings gain character-level operations.
-//! shortcut: paths are copied into one static 4 KiB buffer (longer ones are cut), fine until threads (M6).
 use crate::ir::{BinOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::{bin, bytes, call, cmp, data, k, load, lp, str_new};
 use crate::types::Type;
@@ -18,15 +17,7 @@ pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
     })
 }
 
-const PATH_MAX: i64 = 4096;
 const IO_BUF: i64 = 4096;
-
-fn syscall(f: &mut FnBuilder, args: &[i64]) -> V {
-    let vs: Vec<V> = args.iter().map(|&a| k(f, a)).collect();
-    let r = f.vreg();
-    f.push(Syscall(r, vs));
-    r
-}
 
 fn syscall_v(f: &mut FnBuilder, nr: i64, args: &[V]) -> V {
     let mut vs = vec![k(f, nr)];
@@ -50,23 +41,33 @@ fn result(f: &mut FnBuilder, tag: i64, payload: V) -> V {
     o
 }
 
-/// rt_fs_cpath(path) -> address of the NUL-terminated copy in `fs_pathbuf`.
+/// rt_fs_cpath(path) -> new NUL-terminated copy (rt_mem_alloc block, caller frees), or 0 if the path holds a NUL.
 fn rt_fs_cpath() -> Func {
     let mut f = FnBuilder::new("rt_fs_cpath", 1);
     let s = f.param(0);
-    let (len, max, buf) = (load(&mut f, s, 16), k(&mut f, PATH_MAX - 1), data(&mut f, "fs_pathbuf"));
-    let long = cmp(&mut f, Cond::G, len, max);
-    let (cut, go) = (f.block(), f.block());
-    let n = f.vreg();
-    f.push(Copy(n, len));
-    f.push(Branch(long, cut, go));
-    f.switch_to(cut);
-    f.push(Copy(n, max));
-    f.push(Jump(go));
-    f.switch_to(go);
+    let (len, zero, one) = (load(&mut f, s, 16), k(&mut f, 0), k(&mut f, 1));
     let src = bytes(&mut f, s);
-    f.push(Call(None, "rt_memcpy".into(), vec![buf, src, n]));
-    let (end, zero) = (bin(&mut f, BinOp::Add, buf, n), k(&mut f, 0));
+    let (head, body, step, bad, ok) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    let i = f.vreg();
+    f.push(Copy(i, zero));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, i, len);
+    f.push(Branch(more, body, ok));
+    f.switch_to(body);
+    let (a, c) = (bin(&mut f, BinOp::Add, src, i), f.vreg());
+    f.push(Load8(c, a, 0));
+    f.push(Branch(c, step, bad));
+    f.switch_to(step);
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(bad);
+    f.push(Ret(Some(zero)));
+    f.switch_to(ok);
+    let n1 = bin(&mut f, BinOp::Add, len, one);
+    let buf = call(&mut f, "rt_mem_alloc", vec![n1]);
+    f.push(Call(None, "rt_memcpy".into(), vec![buf, src, len]));
+    let end = bin(&mut f, BinOp::Add, buf, len);
     f.push(Store8(end, 0, zero));
     f.push(Ret(Some(buf)));
     f.finish()
@@ -77,7 +78,7 @@ fn rt_fs_fail() -> Func {
     let mut f = FnBuilder::new("rt_fs_fail", 2);
     let (path, e) = (f.param(0), f.param(1));
     let msg = f.vreg();
-    let known = [(2, "fs_msg_noent"), (13, "fs_msg_acces"), (21, "fs_msg_isdir")];
+    let known = [(2, "fs_msg_noent"), (13, "fs_msg_acces"), (21, "fs_msg_isdir"), (22, "fs_msg_invalid"), (36, "fs_msg_long")];
     let (other, done) = (f.block(), f.block());
     for (no, sym) in known {
         let (hit, next, c) = (f.block(), f.block(), k(&mut f, no));
@@ -115,8 +116,16 @@ fn rt_fs_read() -> Func {
     let path = f.param(0);
     let (open_ok, open_bad, head, grow, rd, fail, eof) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let p = call(&mut f, "rt_fs_cpath", vec![path]);
+    let (has_path, no_path) = (f.block(), f.block());
+    f.push(Branch(p, has_path, no_path));
+    f.switch_to(no_path);
+    let einval = k(&mut f, 22);
+    let r = call(&mut f, "rt_fs_fail", vec![path, einval]);
+    f.push(Ret(Some(r)));
+    f.switch_to(has_path);
     let (flags, mode) = (k(&mut f, 0), k(&mut f, 0));
     let fd = syscall_v(&mut f, 2, &[p, flags, mode]);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
     let zero = k(&mut f, 0);
     let neg = cmp(&mut f, Cond::L, fd, zero);
     f.push(Branch(neg, open_bad, open_ok));
@@ -189,8 +198,16 @@ fn rt_fs_write() -> Func {
     let (path, text) = (f.param(0), f.param(1));
     let (open_ok, open_bad, head, wr, fail, done) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let p = call(&mut f, "rt_fs_cpath", vec![path]);
+    let (has_path, no_path) = (f.block(), f.block());
+    f.push(Branch(p, has_path, no_path));
+    f.switch_to(no_path);
+    let einval = k(&mut f, 22);
+    let r = call(&mut f, "rt_fs_fail", vec![path, einval]);
+    f.push(Ret(Some(r)));
+    f.switch_to(has_path);
     let (flags, mode) = (k(&mut f, 0x241), k(&mut f, 0o644));
     let fd = syscall_v(&mut f, 2, &[p, flags, mode]);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
     let zero = k(&mut f, 0);
     let neg = cmp(&mut f, Cond::L, fd, zero);
     f.push(Branch(neg, open_bad, open_ok));
@@ -237,8 +254,13 @@ fn rt_fs_exists() -> Func {
     let mut f = FnBuilder::new("rt_fs_exists", 1);
     let a = f.param(0);
     let p = call(&mut f, "rt_fs_cpath", vec![a]);
-    let zero = k(&mut f, 0);
+    let (zero, has, no) = (k(&mut f, 0), f.block(), f.block());
+    f.push(Branch(p, has, no));
+    f.switch_to(no);
+    f.push(Ret(Some(zero)));
+    f.switch_to(has);
     let r = syscall_v(&mut f, 21, &[p, zero]);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
     let ok = cmp(&mut f, Cond::E, r, zero);
     f.push(Ret(Some(ok)));
     f.finish()
@@ -398,12 +420,14 @@ pub fn add_fs_runtime(m: &mut Module) {
         ("fs_msg_noent", ": file not found"),
         ("fs_msg_acces", ": permission denied"),
         ("fs_msg_isdir", ": is a directory"),
+        ("fs_msg_invalid", ": invalid path"),
+        ("fs_msg_long", ": path too long"),
         ("fs_msg_err", ": error "),
     ] {
         // an immortal str object, like a string literal
         m.rodata.push((n.into(), [(-1i64).to_le_bytes(), [0; 8]].concat().into_iter().chain(lp(t.as_bytes())).collect()));
     }
-    for (n, sz) in [("fs_pathbuf", PATH_MAX), ("io_buf", IO_BUF), ("io_pos", 8), ("io_end", 8), ("io_acc", 8), ("io_cap", 8), ("io_len", 8)] {
+    for (n, sz) in [("io_buf", IO_BUF), ("io_pos", 8), ("io_end", 8), ("io_acc", 8), ("io_cap", 8), ("io_len", 8)] {
         m.data.push((n.into(), sz as u64));
     }
 }

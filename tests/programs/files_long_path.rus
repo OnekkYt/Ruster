@@ -1,0 +1,19 @@
+use fs
+
+fn main():
+    let victim = "/tmp/ruster_files_long_path_victim"
+    match fs.write(victim, "safe"):
+        ok: print("victim written")
+        err e: print(e.message)
+    var long = ""
+    for i in 0..4061:
+        long = long + "/"
+    long = long + victim + "EXTRA"
+    print(long.len())
+    match fs.write(long, "clobbered"):
+        ok: print("long written")
+        err e: print(e.message.slice(e.message.len() - 15, e.message.len()))
+    print(fs.exists(long))
+    match fs.read(victim):
+        ok t: print(t)
+        err e: print(e.message)
