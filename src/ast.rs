@@ -104,10 +104,14 @@ pub struct Expr {
     pub col: u32,
     /// Filled in by the type checker.
     pub ty: RefCell<Option<Type>>,
-    /// Set by the type checker when this `T` is used where its wrapper type (e.g. `T?`) is expected:
-    /// the wrapper type; lowering wraps the value into it.
-    pub wrap: RefCell<Option<Type>>,
+    /// Set by the type checker when this value is used where a wrapper type is expected: how to wrap it,
+    /// and the wrapper type; lowering wraps the value into it.
+    pub wrap: RefCell<Option<(WrapKind, Type)>>,
 }
+
+/// `T` into `T?` (some) or `T!` (ok); an `error` into `T!` (err).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WrapKind { Some, Ok, Err }
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {

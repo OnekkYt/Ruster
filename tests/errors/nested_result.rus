@@ -1,0 +1,6 @@
+# error: :2:1: error: nested result
+fn f() -> int!!:
+    return 1
+
+fn main():
+    print(1)

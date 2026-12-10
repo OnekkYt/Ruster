@@ -76,11 +76,16 @@ impl<'a> P<'a> {
         if self.eat_kw(k) { Ok(()) } else { self.unexpected(&format!("`{}`", k)) }
     }
     fn ident(&mut self) -> R<String> {
-        if let Tok::Ident(s) = self.peek().clone() {
-            self.i += 1;
-            Ok(s)
-        } else {
-            self.unexpected("a name")
+        match self.peek().clone() {
+            Tok::Ident(s) => {
+                self.i += 1;
+                Ok(s)
+            }
+            Tok::Kw(k) => {
+                let (l, c) = self.pos();
+                err(l, c, format!("expected a name, found `{k}` (`{k}` is a keyword)"))
+            }
+            _ => self.unexpected("a name"),
         }
     }
     fn newline(&mut self) -> R<()> {

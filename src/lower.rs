@@ -1,5 +1,5 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
-use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Pattern, Program, Stmt, StmtKind, TypeExpr, UnOp};
+use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Pattern, Program, Stmt, StmtKind, TypeExpr, UnOp, WrapKind};
 use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Inst::*, Module, V};
 use crate::runtime::lp;
 use crate::types::Type;
@@ -147,7 +147,7 @@ fn ty(e: &Expr) -> Type {
 
 /// Type of the value `e` lowers to: its wrapper type when the checker marked it for wrapping.
 fn vty(e: &Expr) -> Type {
-    e.wrap.borrow().clone().unwrap_or_else(|| ty(e))
+    e.wrap.borrow().clone().map_or_else(|| ty(e), |(_, t)| t)
 }
 
 impl<'a> Cx<'a> {
@@ -573,13 +573,12 @@ impl<'a> Cx<'a> {
     /// `error` where `T!` is).
     fn expr(&mut self, e: &Expr) -> Option<V> {
         let v = self.expr_unwrapped(e);
-        let Some(w) = e.wrap.borrow().clone() else { return v };
+        let Some((kind, _)) = *e.wrap.borrow() else { return v };
         let v = v.expect("only values are wrapped");
-        let (tag, payload_ref) = match &w {
-            Type::Option(t) => (1, t.is_ref()), // some
-            Type::Result(t) if **t != ty(e) => (1, true), // err: the checker wraps a non-T only when it is an error
-            Type::Result(t) => (0, t.is_ref()), // ok
-            t => unreachable!("checker wraps only into optionals and results, found {t:?}"),
+        let (tag, payload_ref) = match kind {
+            WrapKind::Some => (1, ty(e).is_ref()),
+            WrapKind::Ok => (0, ty(e).is_ref()),
+            WrapKind::Err => (1, true), // the payload is the error
         };
         let (size, drop) = (self.konst(payload_off(1) as i64), self.f.vreg());
         if payload_ref {

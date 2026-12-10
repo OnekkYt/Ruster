@@ -142,9 +142,14 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
         TypeExpr::List(e) => Ok(Type::List(Box::new(resolve(prog, e)?))),
         TypeExpr::Option(e) => match resolve(prog, e)? {
             Type::Option(_) => Err("nested optional".into()),
+            Type::Result(_) => Err("nested result".into()),
             t => Ok(Type::Option(Box::new(t))),
         },
-        TypeExpr::Result(e) => Ok(Type::Result(Box::new(resolve(prog, e)?))),
+        // `T?!` stays valid.
+        TypeExpr::Result(e) => match resolve(prog, e)? {
+            Type::Result(_) => Err("nested result".into()),
+            t => Ok(Type::Result(Box::new(t))),
+        },
         TypeExpr::Void => Ok(Type::Void),
         TypeExpr::Name(n) => match n.as_str() {
             "int" => Ok(Type::Int),
@@ -221,13 +226,15 @@ impl<'a> C<'a> {
     /// given for a `T!` (err) are marked for wrapping.
     fn coerce(&self, want: &Type, e: &Expr) -> R<()> {
         let t = self.expr(e, Some(want))?;
-        let wraps = t != Type::Void && match want {
-            Type::Option(inner) | Type::Result(inner) if **inner == t => true,
-            Type::Result(_) => t == Type::Error,
-            _ => false,
+        let kind = match want {
+            _ if t == Type::Void => None,
+            Type::Option(inner) if **inner == t => Some(WrapKind::Some),
+            Type::Result(inner) if **inner == t => Some(WrapKind::Ok),
+            Type::Result(_) if t == Type::Error => Some(WrapKind::Err),
+            _ => None,
         };
-        *e.wrap.borrow_mut() = wraps.then(|| want.clone());
-        if wraps { Ok(()) } else { self.want(want, &t, e.line, e.col) }
+        *e.wrap.borrow_mut() = kind.map(|k| (k, want.clone()));
+        if kind.is_some() { Ok(()) } else { self.want(want, &t, e.line, e.col) }
     }
 
     fn func(&mut self, f: &FnDecl) -> R<()> {
