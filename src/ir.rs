@@ -34,7 +34,7 @@ pub enum Inst {
     /// call through an address held in a vreg
     CallInd(Option<V>, V, Vec<V>),
     AddrFunc(V, String),
-    /// nr, args (up to 6); result is rax
+    /// dst, [nr, arg1..arg6] (1-7 entries); dst receives rax
     Syscall(V, Vec<V>),
     /// address of a rodata or data symbol
     AddrData(V, String),

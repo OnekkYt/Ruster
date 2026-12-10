@@ -145,13 +145,12 @@ fn emit_inst(a: &mut Asm, inst: &Inst, fx: &mut Fixups, jumps: &mut Vec<(usize, 
         }
         Inst::AddrFunc(d, name) => { fx.funcs.push((a.lea_rip(Rax), name.clone())); st(a, *d, Rax) }
         Inst::AddrData(d, name) => { fx.data.push((a.lea_rip(Rax), name.clone())); st(a, *d, Rax) }
-        Inst::Syscall(nr, args) => {
-            assert!(args.len() <= 6, "syscall takes at most 6 args");
-            for (r, v) in SYS_ARGS.iter().zip(args) { ld(a, *r, *v); }
-            ld(a, Rax, *nr);
+        Inst::Syscall(d, args) => {
+            assert!((1..=7).contains(&args.len()), "syscall takes nr and at most 6 args");
+            for (r, v) in SYS_ARGS.iter().zip(&args[1..]) { ld(a, *r, *v); }
+            ld(a, Rax, args[0]);
             a.syscall();
-            // the IR has no separate dst: the result overwrites the nr vreg
-            st(a, *nr, Rax);
+            st(a, *d, Rax);
         }
         Inst::Jump(b) => jumps.push((a.jmp_rel32(), *b)),
         Inst::Branch(c, t, e) => {

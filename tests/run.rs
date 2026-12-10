@@ -156,7 +156,7 @@ mod ir_tests {
         s.push(Const(b, 2));
         s.push(Call(Some(r), "add".into(), vec![a, b]));
         s.push(Const(nr, 60));
-        s.push(Syscall(nr, vec![r]));
+        s.push(Syscall(r, vec![nr, r]));
         s.push(Jump(0));
         let m = module(vec![add.finish(), s.finish()]);
         assert_eq!(run_elf(codegen::compile(&m, "_start")).0, 42);
@@ -181,7 +181,7 @@ mod ir_tests {
         s.push(Jump(head));
         s.switch_to(done);
         s.push(Const(nr, 60));
-        s.push(Syscall(nr, vec![sum]));
+        s.push(Syscall(sum, vec![nr, sum]));
         s.push(Jump(done));
         assert_eq!(run_elf(codegen::compile(&module(vec![s.finish()]), "_start")).0, 55);
     }
@@ -194,10 +194,10 @@ mod ir_tests {
         s.push(Const(fd, 1));
         s.push(AddrData(p, "b".into()));
         s.push(Const(n, 6));
-        s.push(Syscall(nr, vec![fd, p, n]));
+        s.push(Syscall(nr, vec![nr, fd, p, n]));
         s.push(Const(ex, 60));
         s.push(Const(n, 0));
-        s.push(Syscall(ex, vec![n]));
+        s.push(Syscall(ex, vec![ex, n]));
         s.push(Jump(0));
         let m = Module {
             funcs: vec![s.finish()],
@@ -239,11 +239,11 @@ mod ir_tests {
         s.switch_to(ok);
         s.push(Const(nr, 60));
         s.push(Const(a, 99));
-        s.push(Syscall(nr, vec![a]));
+        s.push(Syscall(nr, vec![nr, a]));
         s.push(Jump(ok));
         s.switch_to(ovf);
         s.push(Const(nr, 60));
-        s.push(Syscall(nr, vec![a]));
+        s.push(Syscall(nr, vec![nr, a]));
         s.push(Jump(ovf));
         let m = Module { funcs: vec![s.finish()], rodata: vec![], data: vec![("x".into(), 16), ("y".into(), 4)] };
         assert_eq!(run_elf(codegen::compile(&m, "_start")).0, 5);
