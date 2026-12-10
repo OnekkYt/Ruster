@@ -37,6 +37,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
     let (mut i, mut line, mut ls) = (0usize, 1u32, 0usize); // ls = index where the line starts
     let mut depth = 0u32;
     let mut indents = vec![0usize];
+    // Saved (depth, indents) of the brackets around each open `fn(...):` block, innermost last.
+    let mut outer: Vec<(u32, Vec<usize>)> = vec![];
     let mut bol = true;
     while i < c.len() {
         let col = (i - ls + 1) as u32;
@@ -68,11 +70,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                 indents.push(n);
                 out.push(Token { tok: Tok::Indent, line, col: 1 });
             } else {
-                while n < *indents.last().unwrap() {
+                while indents.len() > 1 && n < *indents.last().unwrap() {
                     indents.pop();
                     out.push(Token { tok: Tok::Dedent, line, col: 1 });
                 }
-                if n != *indents.last().unwrap() {
+                if !outer.is_empty() && indents.len() == 1 && n <= indents[0] {
+                    // Back at the header line's indentation: the block ends, the brackets resume.
+                    (depth, indents) = outer.pop().unwrap();
+                } else if n != *indents.last().unwrap() {
                     return err(line, 1, "inconsistent indentation");
                 }
             }
@@ -176,6 +181,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                     _ => {}
                 }
                 i += op.len();
+                if *op == ":" && depth > 0 && rest_blank(&c, i) && ends_fn_header(&out) {
+                    // `fn(...):` ending a line inside brackets opens a block, indented from this line.
+                    let base = c[ls..].iter().take_while(|&&ch| ch == ' ').count();
+                    outer.push((depth, std::mem::replace(&mut indents, vec![base])));
+                    depth = 0;
+                }
                 out.push(Token { tok: Tok::Op(op), line, col });
             }
         }
@@ -189,6 +200,44 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
     }
     out.push(Token { tok: Tok::Eof, line, col });
     Ok(out)
+}
+
+/// Only spaces or a comment follow `c[i..]` on its line.
+fn rest_blank(c: &[char], mut i: usize) -> bool {
+    while i < c.len() && matches!(c[i], ' ' | '\t' | '\r') {
+        i += 1;
+    }
+    matches!(c.get(i), None | Some('\n') | Some('#'))
+}
+
+/// `toks` ends with `fn(...)` or `fn(...) -> T`.
+fn ends_fn_header(toks: &[Token]) -> bool {
+    let mut bal = 0i32;
+    for k in (0..toks.len()).rev() {
+        match toks[k].tok {
+            Tok::Op(")") if bal == 0 => {
+                if k + 1 < toks.len() && toks[k + 1].tok != Tok::Op("->") {
+                    return false;
+                }
+                // Find the matching `(`; it must follow `fn`.
+                let mut b = 0;
+                for j in (0..k).rev() {
+                    match toks[j].tok {
+                        Tok::Op(")" | "]" | "}") => b += 1,
+                        Tok::Op("(" | "[" | "{") if b > 0 => b -= 1,
+                        Tok::Op("(") => return j > 0 && toks[j - 1].tok == Tok::Kw("fn"),
+                        _ => {}
+                    }
+                }
+                return false;
+            }
+            Tok::Op(")" | "]" | "}") => bal += 1,
+            Tok::Op("(" | "[" | "{") if bal == 0 => return false,
+            Tok::Op("(" | "[" | "{") => bal -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -225,6 +274,20 @@ mod tests {
             toks("m = {1:\n  2}\n"),
             vec![Ident("m".into()), Op("="), Op("{"), Int(1), Op(":"), Int(2), Op("}"), Newline, Eof]
         );
+    }
+
+    #[test]
+    fn fn_block_inside_brackets() {
+        use Tok::*;
+        assert_eq!(
+            toks("f(fn(x: int) -> list[int]:\n    g(x)\n)\n"),
+            vec![Ident("f".into()), Op("("), Kw("fn"), Op("("), Ident("x".into()), Op(":"), Ident("int".into()), Op(")"),
+                 Op("->"), Ident("list".into()), Op("["), Ident("int".into()), Op("]"), Op(":"), Newline, Indent,
+                 Ident("g".into()), Op("("), Ident("x".into()), Op(")"), Newline, Dedent, Op(")"), Newline, Eof]
+        );
+        // a map literal's `:` at a line end, and a same-line closure body, stay inside the brackets
+        assert_eq!(toks("f({1:\n 2})\n").iter().filter(|t| **t == Newline).count(), 1);
+        assert_eq!(toks("f(fn(): g(),\n  1)\n").iter().filter(|t| **t == Newline).count(), 1);
     }
 
     #[test]

@@ -1,0 +1,107 @@
+struct Button:
+    label: str
+    on_click: fn(int) -> str
+
+fn apply(f: fn(int) -> int, x: int) -> int:
+    return f(x)
+
+fn double(n: int) -> int:
+    return n * 2
+
+fn each(xs: list[int], f: fn(int)):
+    for x in xs:
+        f(x)
+
+fn make_counter(start: int) -> fn() -> int:
+    var n = start                    # the captured var outlives this call
+    return fn() -> int:
+        n += 1
+        return n
+
+fn bump_param(k: int) -> int:
+    let add_k = fn(x: int) -> int: return x + k     # captures a parameter
+    return add_k(10)
+
+fn safe_div(a: int, b: int) -> int!:
+    let check = fn(d: int) -> !:
+        if d == 0:
+            return error("division by zero")
+    try check(b)
+    return a / b
+
+fn main():
+    let add = fn(a: int, b: int) -> int: return a + b
+    print(add(2, 3))
+
+    var count = 0
+    let inc = fn():
+        count += 1
+        print(count)
+    inc()
+    inc()
+    inc()
+    print(count)
+    count = 10
+    inc()
+
+    print(apply(fn(x: int) -> int: return x * x, 7))
+    print(apply(double, 21))
+    let f: fn(int) -> int = double
+    print(f(4))
+
+    let name = "wor" + "ld"
+    let items = ["a", "b"]
+    let greet = fn() -> str:
+        items.push(name)
+        return "hello " + name + " " + items.len().to_str()
+    print(greet())
+    print(greet())
+    print(items.len())
+
+    let b = Button(label: "ok", on_click: fn(n: int) -> str: return "clicked " + n.to_str())
+    let cb = b.on_click
+    print(cb(3))
+
+    var total = 0
+    each([1, 2, 3, 4], fn(x: int):
+        total += x
+        if x % 2 == 0:
+            print("even " + x.to_str())
+    )
+    print(total)
+
+    let c1 = make_counter(5)
+    let c2 = make_counter(100)
+    print(c1())
+    print(c1())
+    print(c2())
+    print(bump_param(5))
+
+    match safe_div(7, 0):
+        ok v: print(v)
+        err e: print(e.message)
+    print(safe_div(8, 2).unwrap())
+
+    # closures nested in closures capture through their parent
+    var log = ""
+    let outer = fn(tag: str) -> fn():
+        return fn():
+            log += tag
+    let say = outer("x")
+    say()
+    say()
+    let say_y = outer("y")
+    say_y()
+    print(log)
+
+    # if-let and match binds can be captured
+    let maybe: str? = "opt"
+    if let s = maybe:
+        let show = fn() -> str: return s + "!"
+        print(show())
+    let r: int! = 41
+    match r:
+        ok v:
+            let next = fn() -> int: return v + 1
+            print(next())
+        err e: print(e.message)

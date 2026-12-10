@@ -69,6 +69,8 @@ pub struct Func {
 pub struct Module {
     pub funcs: Vec<Func>,
     pub rodata: Vec<(String, Vec<u8>)>,
+    /// (rodata symbol, byte offset, function): the function's absolute address is written there.
+    pub rodata_funcs: Vec<(String, usize, String)>,
     /// zeroed items: (name, size)
     pub data: Vec<(String, u64)>,
 }

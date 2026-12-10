@@ -1,0 +1,4 @@
+# error: :4:5: error: 'x' is not a function
+fn main():
+    let x = 5
+    x(1)

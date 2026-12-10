@@ -880,9 +880,10 @@ fn rt_drop_payload() -> Func {
     f.finish()
 }
 
-/// Drop fn of an `error` object: releases its message at `[16]`.
-fn rt_error_drop() -> Func {
-    let mut f = FnBuilder::new("rt_error_drop", 1);
+/// Drop fn `name` that releases the ref at `[16]`: an `error`'s message (`rt_error_drop`), or the value
+/// of a box holding a captured ref variable (`rt_box_drop_ref`).
+fn drop_slot16(name: &str) -> Func {
+    let mut f = FnBuilder::new(name, 1);
     let o = f.param(0);
     let v = load(&mut f, o, 16);
     f.push(Call(None, "rt_dec".into(), vec![v]));
@@ -1371,7 +1372,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
-        rt_list_pop(), rt_list_len(), rt_drop_payload(), rt_error_drop(),
+        rt_list_pop(), rt_list_len(), rt_drop_payload(), drop_slot16("rt_error_drop"), drop_slot16("rt_box_drop_ref"),
         rt_str_find_from(), rt_str_find(), rt_str_slice(), rt_str_split(), rt_str_to_int(), rt_list_join(), rt_list_slice(), rt_list_contains(),
         rt_put_digits(), rt_put_zeros(), rt_float_to_str(), rt_print_float(),
     ]);

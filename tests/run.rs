@@ -145,7 +145,7 @@ mod ir_tests {
     }
 
     fn module(funcs: Vec<ruster::ir::Func>) -> Module {
-        Module { funcs, rodata: vec![], data: vec![] }
+        Module { funcs, rodata: vec![], rodata_funcs: vec![], data: vec![] }
     }
 
     #[test]
@@ -206,6 +206,7 @@ mod ir_tests {
         let m = Module {
             funcs: vec![s.finish()],
             rodata: vec![("a".into(), b"xyz".to_vec()), ("b".into(), b"hello\n".to_vec())],
+            rodata_funcs: vec![],
             data: vec![],
         };
         let (code, out, _) = run_elf(codegen::compile(&m, "_start"));
@@ -249,7 +250,7 @@ mod ir_tests {
         s.push(Const(nr, 60));
         s.push(Syscall(nr, vec![nr, a]));
         s.push(Jump(ovf));
-        let m = Module { funcs: vec![s.finish()], rodata: vec![], data: vec![("x".into(), 16), ("y".into(), 4)] };
+        let m = Module { funcs: vec![s.finish()], rodata: vec![], rodata_funcs: vec![], data: vec![("x".into(), 16), ("y".into(), 4)] };
         assert_eq!(run_elf(codegen::compile(&m, "_start")).0, 5);
     }
 

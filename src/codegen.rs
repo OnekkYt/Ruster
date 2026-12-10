@@ -42,6 +42,11 @@ pub fn compile(m: &Module, entry: &str) -> Vec<u8> {
         sym.insert(n, (true, data_size));
         data_size += size;
     }
+    for (n, off, func) in &m.rodata_funcs {
+        let at = sym[n.as_str()].1 as usize + off;
+        let t = *func_off.get(func.as_str()).unwrap_or_else(|| panic!("unknown function `{func}`"));
+        rodata[at..at + 8].copy_from_slice(&(elf::CODE_VADDR + t as u64).to_le_bytes()); // static ELF: fixed address
+    }
     let ro_va = elf::rodata_vaddr(code_len);
     let data_va = elf::data_vaddr(code_len, rodata.len());
 

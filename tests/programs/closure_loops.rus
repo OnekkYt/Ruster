@@ -1,0 +1,42 @@
+# Review Focus 4: closures made in a loop each see their own loop value;
+# a closure stored in a list outlives the function that made it.
+fn make_all(n: int) -> list[fn() -> int]:
+    let fs: list[fn() -> int] = []
+    for i in 0..n:
+        fs.push(fn() -> int: return i * 10)
+    return fs
+
+fn greeters(names: list[str]) -> list[fn() -> str]:
+    let out: list[fn() -> str] = []
+    for name in names:
+        let suffix = "!"
+        out.push(fn() -> str: return "hi " + name + suffix)
+    return out
+
+fn main():
+    let fs = make_all(3)
+    for f in fs:
+        print(f())
+    let gs = greeters(["ann" + "", "bob" + ""])
+    for g in gs:
+        print(g())
+
+    # a `while` loop's var is one binding: every closure shares it
+    var k = 0
+    let shared: list[fn() -> int] = []
+    while k < 2:
+        shared.push(fn() -> int: return k)
+        k += 1
+    for f in shared:
+        print(f())
+
+    # break and continue leave the per-iteration box released
+    let kept: list[fn() -> int] = []
+    for i in 0..10:
+        if i == 1:
+            continue
+        kept.push(fn() -> int: return i)
+        if i == 3:
+            break
+    for f in kept:
+        print(f())

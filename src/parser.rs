@@ -10,6 +10,9 @@ struct P<'a> {
     i: usize,
     /// Names declared by `enum`; only these make `Name.Variant` an enum literal.
     enums: Vec<String>,
+    /// Parsing a closure body written on the header's line: its statement ends before `,` `)` `]` `}`
+    /// or the line end, which belong to the enclosing code.
+    inline: bool,
 }
 
 pub fn parse(tokens: &[Token]) -> R<Program> {
@@ -17,7 +20,7 @@ pub fn parse(tokens: &[Token]) -> R<Program> {
         (Tok::Kw("enum"), Tok::Ident(n)) => Some(n.clone()),
         _ => None,
     }).collect();
-    let mut p = P { t: tokens, i: 0, enums };
+    let mut p = P { t: tokens, i: 0, enums, inline: false };
     let mut prog = Program { structs: vec![], enums: vec![], fns: vec![] };
     loop {
         match p.peek().clone() {
@@ -90,13 +93,26 @@ impl<'a> P<'a> {
     }
     fn newline(&mut self) -> R<()> {
         match self.peek() {
+            Tok::Newline | Tok::Op(")" | "," | "]" | "}") if self.inline => Ok(()),
             Tok::Newline => { self.i += 1; Ok(()) }
             Tok::Eof | Tok::Dedent => Ok(()),
+            // The statement ended with a closure's indented block, which took the line end.
+            _ if self.i > 0 && self.t[self.i - 1].tok == Tok::Dedent => Ok(()),
             _ => self.unexpected("end of line"),
         }
     }
 
     fn type_expr(&mut self) -> R<TypeExpr> {
+        if self.eat_kw("fn") {
+            self.expect_op("(")?;
+            let mut ps = vec![];
+            while !self.is_op(")") {
+                ps.push(self.type_expr()?);
+                if !self.eat_op(",") { break; }
+            }
+            self.expect_op(")")?;
+            return Ok(TypeExpr::Fn(ps, self.ret_type()?.map(Box::new)));
+        }
         let n = self.ident()?;
         let mut t = if n == "list" && self.eat_op("[") {
             let t = self.type_expr()?;
@@ -175,6 +191,13 @@ impl<'a> P<'a> {
         let (line, col) = self.pos();
         self.expect_kw("fn")?;
         let name = self.ident()?;
+        let (params, ret) = self.signature()?;
+        let body = self.block()?;
+        Ok(FnDecl { name, params, ret, body, line, col })
+    }
+
+    /// `(name: T, ...)` and an optional `-> T` / `-> !`.
+    fn signature(&mut self) -> R<(Vec<(String, TypeExpr)>, Option<TypeExpr>)> {
         self.expect_op("(")?;
         let mut params = vec![];
         while !self.is_op(")") {
@@ -184,15 +207,17 @@ impl<'a> P<'a> {
             if !self.eat_op(",") { break; }
         }
         self.expect_op(")")?;
-        let ret = if !self.eat_op("->") {
+        Ok((params, self.ret_type()?))
+    }
+
+    fn ret_type(&mut self) -> R<Option<TypeExpr>> {
+        Ok(if !self.eat_op("->") {
             None
         } else if self.eat_op("!") {
             Some(TypeExpr::Result(Box::new(TypeExpr::Void)))
         } else {
             Some(self.type_expr()?)
-        };
-        let body = self.block()?;
-        Ok(FnDecl { name, params, ret, body, line, col })
+        })
     }
 
     /// `:` Newline Indent stmt+ Dedent, or `:` one simple statement on the same line
@@ -503,6 +528,15 @@ impl<'a> P<'a> {
             Tok::Kw("true") => { self.i += 1; Ok(mk(ExprKind::Bool(true), line, col)) }
             Tok::Kw("false") => { self.i += 1; Ok(mk(ExprKind::Bool(false), line, col)) }
             Tok::Kw("none") => { self.i += 1; Ok(mk(ExprKind::None, line, col)) }
+            Tok::Kw("fn") => {
+                self.i += 1;
+                let (params, ret) = self.signature()?;
+                let saved = self.inline;
+                self.inline = !matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Newline));
+                let body = self.block();
+                self.inline = saved;
+                Ok(mk(ExprKind::Closure { params, ret, body: body? }, line, col))
+            }
             Tok::Op("(") => {
                 self.i += 1;
                 let e = self.expr()?;
@@ -677,7 +711,27 @@ mod tests {
         assert_eq!(body_err("1 = 2"), "cannot assign to this");
         assert_eq!(body_err("let b = 1 < 2 < 3"), "comparisons cannot be chained");
         assert_eq!(body_err("let b = f(1)(2)"), "can only call a function by name");
+        assert_eq!(body_err("let f = fn(): if x: y()"), "expected a simple statement or end of line, found `if`");
         assert!(body_err("let = 1").starts_with("expected a name, found `=`"));
+    }
+
+    #[test]
+    fn closures_and_fn_types() {
+        let s = body("let f: fn(int, str) -> fn() = fn(a: int, b: str) -> fn(): return g\n    f(1, \"x\")");
+        let StmtKind::Let { ty, value, .. } = &s[0].kind else { panic!() };
+        let int = TypeExpr::Name("int".into());
+        let str_ = TypeExpr::Name("str".into());
+        assert_eq!(ty.clone().unwrap(), TypeExpr::Fn(vec![int, str_], Some(Box::new(TypeExpr::Fn(vec![], None)))));
+        let ExprKind::Closure { params, body: b, .. } = &value.kind else { panic!() };
+        assert_eq!(params.len(), 2);
+        assert!(matches!(b[0].kind, StmtKind::Return(Some(_))));
+        assert!(matches!(&s[1].kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Call { .. })));
+        // a block body at statement level; a block body as an argument, closed by `)` on its own line
+        let s = body("let f = fn():\n        g()\n        h()\n    k(fn(x: int):\n        g()\n    , 1)\n    k(fn(): g(), 2)");
+        assert!(matches!(&s[0].kind, StmtKind::Let { value, .. } if matches!(&value.kind, ExprKind::Closure { body, .. } if body.len() == 2)));
+        let StmtKind::Expr(e) = &s[1].kind else { panic!() };
+        assert!(matches!(&e.kind, ExprKind::Call { args, .. } if args.len() == 2));
+        assert!(matches!(&s[2].kind, StmtKind::Expr(e) if matches!(&e.kind, ExprKind::Call { args, .. } if args.len() == 2)));
     }
 
     #[test]

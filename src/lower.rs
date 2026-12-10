@@ -1,13 +1,13 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
-use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Pattern, Program, Stmt, StmtKind, TypeExpr, UnOp, WrapKind};
-use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Inst::*, Module, V};
+use crate::ast::{BinOp as B, Expr, ExprKind, Pattern, Program, Stmt, StmtKind, TypeExpr, UnOp, WrapKind};
+use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::lp;
 use crate::types::Type;
 use crate::x86::Cond;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
-    let mut m = Module { funcs: vec![], rodata: vec![], data: vec![] };
+    let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
     m.rodata.push(("file_name".into(), lp(file.as_bytes())));
     for (n, s) in [
         ("msg_overflow", "integer overflow"),
@@ -20,17 +20,7 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
     }
     for (si, sd) in prog.structs.iter().enumerate() {
         let offs = ref_fields(prog, si);
-        if offs.is_empty() { continue; }
-        // Only decs: the free loop in rt_dec drains whatever this queues, so nesting never recurses.
-        let mut f = FnBuilder::new(&format!("drop_{}", sd.name), 1);
-        let p = f.param(0);
-        for off in offs {
-            let v = f.vreg();
-            f.push(Load(v, p, off));
-            f.push(Call(None, "rt_dec".into(), vec![v]));
-        }
-        f.push(Ret(None));
-        m.funcs.push(f.finish());
+        if !offs.is_empty() { m.funcs.push(dec_fields(&format!("drop_{}", sd.name), &offs)); }
     }
     for (ei, ed) in prog.enums.iter().enumerate() {
         for (vi, (vn, fields)) in ed.variants.iter().enumerate() {
@@ -70,19 +60,152 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
             m.funcs.push(f.finish());
         }
     }
-    let mut lits = vec![];
+    let mut out = Out::default();
     for f in &prog.fns {
-        let func = Cx::new(prog, f, &mut lits).func(f);
+        let u = format!("u_{}", f.name);
+        let func = Cx::new(prog, &mut out, &u, 0, &f.params, &f.ret, &f.body).func(&f.body);
         m.funcs.push(func);
+        // `f` used as a value: an immortal closure whose code ignores the closure arg and calls `f`.
+        // (`.` cannot appear in a user name, so the wrapper never clashes with another `u_<fn>`.)
+        let (n, wrapper, clo) = (f.params.len() as u32, format!("u_{}.clo", f.name), format!("clo_{}", f.name));
+        let mut w = FnBuilder::new(&wrapper, n + 1);
+        let args = (1..=n).map(|i| w.param(i)).collect();
+        let r = f.ret.is_some().then(|| w.vreg());
+        w.push(Call(r, u, args));
+        w.push(Ret(r));
+        m.funcs.push(w.finish());
+        m.rodata.push((clo.clone(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));
+        m.rodata_funcs.push((clo, 16, wrapper));
     }
+    m.funcs.append(&mut out.funcs);
     // Immortal string objects: rc = -1, drop = 0, len, bytes.
-    for (i, t) in lits.iter().enumerate() {
+    for (i, t) in out.lits.iter().enumerate() {
         let mut b = [(-1i64).to_le_bytes(), [0; 8]].concat();
         b.extend(lp(t.as_bytes()));
         m.rodata.push((format!("strlit_{i}"), b));
     }
     crate::runtime::add_runtime(&mut m, leak_check);
     m
+}
+
+/// Drop fn `name` that releases the refs at `offs`. Only decs: the free loop in rt_dec drains whatever
+/// this queues, so nesting never recurses.
+fn dec_fields(name: &str, offs: &[i32]) -> Func {
+    let mut f = FnBuilder::new(name, 1);
+    let p = f.param(0);
+    for &off in offs {
+        let v = f.vreg();
+        f.push(Load(v, p, off));
+        f.push(Call(None, "rt_dec".into(), vec![v]));
+    }
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// Closure objects: header, `[16]` code address, then the box of captured variable i at `[24 + 8i]`.
+/// A box is header + `[16]` the variable's value.
+fn cap_off(i: usize) -> i32 { 24 + 8 * i as i32 }
+
+/// Free-name scan of one function or closure body, nested closures included.
+#[derive(Default)]
+struct Scan {
+    scopes: Vec<HashSet<String>>,
+    /// Names used but not bound by the body: variables of enclosing functions (or top-level fn names).
+    free: BTreeSet<String>,
+    /// Names that closures nested in the body use from outside themselves: the body boxes its own
+    /// variables of these names. (By name, not binding: an unrelated variable of the same name is
+    /// boxed too, which costs a box and changes nothing.)
+    captured: HashSet<String>,
+}
+
+fn scan(params: &[(String, TypeExpr)], body: &[Stmt]) -> Scan {
+    let mut sc = Scan::default();
+    sc.block(body, &params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
+    sc
+}
+
+impl Scan {
+    fn use_name(&mut self, n: &str) {
+        if !self.scopes.iter().any(|s| s.contains(n)) { self.free.insert(n.to_string()); }
+    }
+
+    fn block(&mut self, b: &[Stmt], binds: &[&str]) {
+        self.scopes.push(binds.iter().map(|n| n.to_string()).collect());
+        for s in b { self.stmt(s); }
+        self.scopes.pop();
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match &s.kind {
+            StmtKind::Let { name, value, .. } => {
+                self.expr(value);
+                self.scopes.last_mut().unwrap().insert(name.clone());
+            }
+            StmtKind::Assign { target, value, .. } => { self.expr(target); self.expr(value); }
+            StmtKind::If { branches, els } => {
+                for (c, b) in branches { self.expr(c); self.block(b, &[]); }
+                if let Some(b) = els { self.block(b, &[]); }
+            }
+            StmtKind::While { cond, body } => { self.expr(cond); self.block(body, &[]); }
+            StmtKind::ForIn { var, iter, body } => { self.expr(iter); self.block(body, &[var]); }
+            StmtKind::ForRange { var, start, end, body } => {
+                self.expr(start);
+                self.expr(end);
+                self.block(body, &[var]);
+            }
+            StmtKind::Match { subject, arms } => {
+                self.expr(subject);
+                for a in arms {
+                    let binds: &[String] = if let Pattern::Wildcard = a.pat { &[] } else { crate::types::pattern_parts(&a.pat).1 };
+                    self.block(&a.body, &binds.iter().map(|n| n.as_str()).collect::<Vec<_>>());
+                }
+            }
+            StmtKind::IfLet { name, value, then, els } => {
+                self.expr(value);
+                self.block(then, &[name]);
+                if let Some(b) = els { self.block(b, &[]); }
+            }
+            StmtKind::Return(Some(e)) | StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::None => {}
+            ExprKind::Name(n) => self.use_name(n),
+            ExprKind::Call { name, args } => {
+                self.use_name(name);
+                for a in args { self.expr(a); }
+            }
+            ExprKind::Closure { params, body, .. } => {
+                for n in scan(params, body).free {
+                    self.use_name(&n);
+                    self.captured.insert(n);
+                }
+            }
+            ExprKind::List(xs) => for x in xs { self.expr(x) },
+            ExprKind::MapLit(kvs) => for (k, v) in kvs { self.expr(k); self.expr(v) },
+            ExprKind::StructLit { fields, .. } | ExprKind::EnumLit { fields, .. } => for (_, v) in fields { self.expr(v) },
+            ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Try(x) => self.expr(x),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => { self.expr(a); self.expr(b); }
+            ExprKind::Method { recv, args, .. } => {
+                self.expr(recv);
+                for a in args { self.expr(a); }
+            }
+        }
+    }
+}
+
+/// What lowering the functions adds to the module besides them.
+#[derive(Default)]
+struct Out {
+    /// Distinct string literals of the module; index i is rodata `strlit_<i>`.
+    lits: Vec<String>,
+    /// Closure bodies and their drop fns.
+    funcs: Vec<Func>,
+    /// Closures made so far; closure k is `closure_<k>`.
+    closures: usize,
 }
 
 /// Struct objects: header, then 8 bytes per field in declaration order.
@@ -128,10 +251,13 @@ struct Cx<'a> {
     scopes: Vec<Scope>,
     /// (continue target, break target, scope depth outside the loop body), innermost last.
     loops: Vec<(BlockId, BlockId, usize)>,
-    /// Distinct string literals of the module; index i is rodata `strlit_<i>`.
-    lits: &'a mut Vec<String>,
+    out: &'a mut Out,
     /// A `-> !` function: returning no value returns the immortal `res_ok_void`.
     ok_void: bool,
+    /// Variables of these names live in boxes (see `Scan::captured`).
+    captured: HashSet<String>,
+    /// Variable slots that hold a box rather than the value.
+    boxes: HashSet<V>,
 }
 
 #[derive(Default)]
@@ -152,22 +278,23 @@ fn vty(e: &Expr) -> Type {
 }
 
 impl<'a> Cx<'a> {
-    fn new(prog: &'a Program, d: &FnDecl, lits: &'a mut Vec<String>) -> Cx<'a> {
-        let f = FnBuilder::new(&format!("u_{}", d.name), d.params.len() as u32);
-        let mut params = Scope::default();
-        for (i, (n, t)) in d.params.iter().enumerate() {
-            params.names.insert(n.clone(), f.param(i as u32));
+    /// Start IR function `name` for a body with `params`, after `extra` leading params (a closure's own object).
+    fn new(prog: &'a Program, out: &'a mut Out, name: &str, extra: u32, params: &[(String, TypeExpr)], ret: &Option<TypeExpr>, body: &[Stmt]) -> Cx<'a> {
+        let f = FnBuilder::new(name, extra + params.len() as u32);
+        let ok_void = matches!(ret, Some(TypeExpr::Result(t)) if **t == TypeExpr::Void);
+        let captured = scan(params, body).captured;
+        let mut cx = Cx { prog, f, cur: 0, scopes: vec![Scope::default()], loops: vec![], out, ok_void, captured, boxes: HashSet::new() };
+        for (i, (n, t)) in params.iter().enumerate() {
             // Args are moved in: the callee owns its ref params.
-            if crate::types::resolve(prog, t).expect("checker resolved param types").is_ref() {
-                params.owned.push(f.param(i as u32));
-            }
+            let is_ref = crate::types::resolve(prog, t).expect("checker resolved param types").is_ref();
+            let p = cx.f.param(extra + i as u32);
+            cx.declare(n, p, is_ref);
         }
-        let ok_void = matches!(&d.ret, Some(TypeExpr::Result(t)) if **t == TypeExpr::Void);
-        Cx { prog, f, cur: 0, scopes: vec![params], loops: vec![], lits, ok_void }
+        cx
     }
 
-    fn func(mut self, d: &FnDecl) -> crate::ir::Func {
-        self.block(&d.body);
+    fn func(mut self, body: &[Stmt]) -> Func {
+        self.block(body);
         self.ret(None); // void or `!` fall-off; other bodies end in `return` per the checker
         self.f.finish()
     }
@@ -232,6 +359,13 @@ impl<'a> Cx<'a> {
 
     /// Store owned `v` into variable slot `dst`, releasing the old value if it is a ref.
     fn store(&mut self, dst: V, v: V, is_ref: bool) {
+        if self.boxes.contains(&dst) {
+            let old = self.f.vreg();
+            self.push(Load(old, dst, 16));
+            self.push(Store(dst, 16, v));
+            if is_ref { self.dec(old); }
+            return;
+        }
         if !is_ref { return self.push(Copy(dst, v)); }
         let old = self.f.vreg();
         self.push(Copy(old, dst));
@@ -262,17 +396,41 @@ impl<'a> Cx<'a> {
         self.scopes.pop();
     }
 
-    fn lookup(&self, n: &str) -> V {
-        *self.scopes.iter().rev().find_map(|s| s.names.get(n)).expect("checker resolved name")
+    fn local(&self, n: &str) -> Option<V> {
+        self.scopes.iter().rev().find_map(|s| s.names.get(n)).copied()
     }
 
-    /// Bind `n` to `v`; a ref value's ownership moves to the variable.
+    fn lookup(&self, n: &str) -> V { self.local(n).expect("checker resolved name") }
+
+    /// The variable in `slot`'s value: owned (inc'd) if it is a ref.
+    fn read_var(&mut self, slot: V, is_ref: bool) -> V {
+        let boxed = self.boxes.contains(&slot);
+        if !boxed && !is_ref { return slot; }
+        let v = self.f.vreg();
+        self.push(if boxed { Load(v, slot, 16) } else { Copy(v, slot) });
+        if is_ref { self.inc(v); }
+        v
+    }
+
+    /// Bind `n` to `v`; a ref value's ownership moves to the variable. A variable that closures use
+    /// gets a new box, which the scope owns.
     fn declare(&mut self, n: &str, v: V, is_ref: bool) {
         let slot = self.f.vreg();
-        self.push(Copy(slot, v)); // own vreg: later assignments must not alias the source
+        let owned = if self.captured.contains(n) {
+            let (size, drop) = (self.konst(24), self.f.vreg());
+            self.push(if is_ref { AddrFunc(drop, "rt_box_drop_ref".into()) } else { Const(drop, 0) });
+            let b = self.call("rt_alloc", vec![size, drop]);
+            self.push(Store(b, 16, v));
+            self.push(Copy(slot, b));
+            self.boxes.insert(slot);
+            true
+        } else {
+            self.push(Copy(slot, v)); // own vreg: later assignments must not alias the source
+            is_ref
+        };
         let scope = self.scopes.last_mut().unwrap();
         scope.names.insert(n.into(), slot);
-        if is_ref { scope.owned.push(slot); }
+        if owned { scope.owned.push(slot); }
     }
 
     fn stmt(&mut self, s: &Stmt) {
@@ -287,7 +445,14 @@ impl<'a> Cx<'a> {
                     ExprKind::Name(n) => {
                         let dst = self.lookup(n);
                         let v = self.val(value);
-                        let v = self.combine(*op, dst, v, &t, s.line); // the variable is borrowed as is
+                        let cur = if self.boxes.contains(&dst) {
+                            let cur = self.f.vreg();
+                            self.push(Load(cur, dst, 16));
+                            cur
+                        } else {
+                            dst
+                        };
+                        let v = self.combine(*op, cur, v, &t, s.line); // the variable is borrowed as is
                         self.store(dst, v, t.is_ref());
                     }
                     ExprKind::Field(x, f) => {
@@ -387,10 +552,12 @@ impl<'a> Cx<'a> {
                 let c = self.cmp(Cond::L, i, hi);
                 self.push(Branch(c, bod, done));
                 self.goto(bod);
-                self.scopes.push(Scope { names: HashMap::from([(var.clone(), i)]), owned: vec![] });
-                self.loops.push((step, done, self.scopes.len()));
+                self.scopes.push(Scope::default());
+                self.declare(var, i, false); // a fresh binding per iteration (a fresh box if captured)
+                self.loops.push((step, done, self.scopes.len() - 1));
                 self.block(body);
                 self.loops.pop();
+                self.release_scopes(self.scopes.len() - 1);
                 self.scopes.pop();
                 self.push(Jump(step));
                 self.goto(step);
@@ -421,7 +588,8 @@ impl<'a> Cx<'a> {
                 let line = self.konst(s.line as i64);
                 let x = self.call("rt_list_get", vec![l, i, line]);
                 if elem_ref { self.inc(x); }
-                self.scopes.push(Scope { names: HashMap::from([(var.clone(), x)]), owned: if elem_ref { vec![x] } else { vec![] } });
+                self.scopes.push(Scope::default());
+                self.declare(var, x, elem_ref); // a fresh binding per iteration (a fresh box if captured)
                 self.loops.push((step, done, self.scopes.len() - 1)); // break/continue also release x
                 self.block(body);
                 self.loops.pop();
@@ -622,6 +790,44 @@ impl<'a> Cx<'a> {
         o
     }
 
+    /// New closure object for `fn(params) -> ret: body`, holding the boxes of the variables it uses.
+    fn closure(&mut self, params: &[(String, TypeExpr)], ret: &Option<TypeExpr>, body: &[Stmt]) -> V {
+        // Free names that are not locals here are top-level fns: not captured.
+        let caps: Vec<(String, V)> = scan(params, body).free.into_iter().filter_map(|n| self.local(&n).map(|v| (n, v))).collect();
+        let name = format!("closure_{}", self.out.closures);
+        self.out.closures += 1;
+        let mut cx = Cx::new(self.prog, &mut *self.out, &name, 1, params, ret, body);
+        let me = cx.f.param(0); // the closure object, borrowed by the call
+        for (i, (n, _)) in caps.iter().enumerate() {
+            let b = cx.f.vreg(); // borrowed: the closure object keeps the box alive
+            cx.push(Load(b, me, cap_off(i)));
+            cx.boxes.insert(b);
+            cx.scopes[0].names.insert(n.clone(), b);
+        }
+        let func = cx.func(body);
+        self.out.funcs.push(func);
+        let (size, drop) = (self.konst(cap_off(caps.len()) as i64), self.f.vreg());
+        if caps.is_empty() {
+            self.push(Const(drop, 0));
+        } else {
+            let offs: Vec<i32> = (0..caps.len()).map(cap_off).collect();
+            self.out.funcs.push(dec_fields(&format!("drop_{name}"), &offs));
+            self.push(AddrFunc(drop, format!("drop_{name}")));
+        }
+        let o = self.call("rt_alloc", vec![size, drop]);
+        let code = self.f.vreg();
+        self.push(AddrFunc(code, name));
+        self.push(Store(o, 16, code));
+        for (i, (_, b)) in caps.iter().enumerate() {
+            assert!(self.boxes.contains(b), "a captured variable lives in a box");
+            self.inc(*b);
+            self.push(Store(o, cap_off(i), *b));
+        }
+        // shortcut: a closure that captures a box holding itself (a recursive local closure) is a cycle and
+        // leaks; fine for v1 (cycles leak, like other non-weak cycles), needs cycle collection to fix.
+        o
+    }
+
     /// Address of key `k`'s value in map `m` (both borrowed); panics `key not found` at `line`.
     fn map_slot(&mut self, m: V, k: V, line: u32) -> V {
         let slot = self.call("rt_map_slot", vec![m, k]);
@@ -672,9 +878,10 @@ impl<'a> Cx<'a> {
     /// The immortal string object for literal `t`.
     fn strlit(&mut self, t: &str) -> V {
         // shortcut: linear dedup; use a HashMap if programs grow thousands of literals.
-        let i = self.lits.iter().position(|l| l == t).unwrap_or_else(|| {
-            self.lits.push(t.to_string());
-            self.lits.len() - 1
+        let lits = &mut self.out.lits;
+        let i = lits.iter().position(|l| l == t).unwrap_or_else(|| {
+            lits.push(t.to_string());
+            lits.len() - 1
         });
         let v = self.f.vreg(); // immortal: owning it needs no inc
         self.push(AddrData(v, format!("strlit_{i}")));
@@ -708,14 +915,14 @@ impl<'a> Cx<'a> {
                 self.push(AddrData(v, "opt_none".into()));
                 v
             }
-            ExprKind::Name(n) => {
-                let slot = self.lookup(n);
-                if !ty(e).is_ref() { return Some(slot); }
-                let v = self.f.vreg(); // the read is a new owner
-                self.push(Copy(v, slot));
-                self.inc(v);
-                v
-            }
+            ExprKind::Name(n) => match self.local(n) {
+                Some(slot) => self.read_var(slot, ty(e).is_ref()), // a ref read is a new owner
+                None => {
+                    let v = self.f.vreg(); // a top-level fn as a value: its immortal closure
+                    self.push(AddrData(v, format!("clo_{n}")));
+                    v
+                }
+            },
             ExprKind::Unary(UnOp::Not, x) => {
                 let (v, zero) = (self.val(x), self.konst(0));
                 self.cmp(Cond::E, v, zero)
@@ -801,6 +1008,22 @@ impl<'a> Cx<'a> {
                 self.push(Store(o, 16, m));
                 o
             }
+            ExprKind::Call { name, args } if self.local(name).is_some() => {
+                let slot = self.lookup(name);
+                let mark = self.mark();
+                let c = self.read_var(slot, true); // held for the call: the body may reassign the variable
+                self.hold(c);
+                let mut vs = self.vals(&args.iter().collect::<Vec<_>>());
+                self.unhold(mark);
+                let code = self.f.vreg();
+                self.push(Load(code, c, 16));
+                vs.insert(0, c); // borrowed by the call; the args move in
+                let dst = (ty(e) != Type::Void).then(|| self.f.vreg());
+                self.push(CallInd(dst, code, vs));
+                self.dec(c);
+                return dst;
+            }
+            ExprKind::Closure { params, ret, body } => self.closure(params, ret, body),
             ExprKind::Call { name, args } => {
                 let vs = self.vals(&args.iter().collect::<Vec<_>>());
                 let dst = (ty(e) != Type::Void).then(|| self.f.vreg());

@@ -67,6 +67,8 @@ pub enum TypeExpr {
     Result(Box<TypeExpr>),
     /// Only inside `-> !`.
     Void,
+    /// `fn(int, str) -> int`; no `->` is `None`.
+    Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,6 +130,7 @@ pub enum ExprKind {
     MapLit(Vec<(Expr, Expr)>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
+    /// A top-level fn, or a local of `fn` type.
     Call { name: String, args: Vec<Expr> },
     StructLit { name: String, fields: Vec<(String, Expr)> },
     EnumLit { enum_name: String, variant: String, fields: Vec<(String, Expr)> },
@@ -136,4 +139,6 @@ pub enum ExprKind {
     Method { recv: Box<Expr>, name: String, args: Vec<Expr> },
     /// `try e` on a `T!`: the ok value, or return the error from the enclosing function.
     Try(Box<Expr>),
+    /// `fn(a: int) -> int: body`: a function value that captures the variables it uses.
+    Closure { params: Vec<(String, TypeExpr)>, ret: Option<TypeExpr>, body: Vec<Stmt> },
 }

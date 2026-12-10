@@ -17,12 +17,14 @@ pub enum Type {
     Result(Box<Type>),
     /// Built-in object made by `error(msg)`: `[16] message: str`.
     Error,
+    /// A function value (closure object): params and return type (`Void` for none).
+    Fn(Vec<Type>, Box<Type>),
 }
 
 impl Type {
     /// Heap (reference-counted) types.
     pub fn is_ref(&self) -> bool {
-        matches!(self, Type::Str | Type::List(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error)
+        matches!(self, Type::Str | Type::List(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error | Type::Fn(..))
     }
 }
 
@@ -118,8 +120,8 @@ pub fn check(prog: &Program) -> R<()> {
         if c.fns.contains_key(f.name.as_str()) {
             return err(f.line, f.col, format!("duplicate function '{}'", f.name));
         }
-        if let Some(k) = (1..f.params.len()).find(|&k| f.params[..k].iter().any(|(n, _)| *n == f.params[k].0)) {
-            return err(f.line, f.col, format!("duplicate parameter '{}'", f.params[k].0));
+        if let Some(n) = dup_param(&f.params) {
+            return err(f.line, f.col, format!("duplicate parameter '{}'", n));
         }
         let ps = f.params.iter().map(|(_, t)| c.resolve(t, f.line, f.col)).collect::<R<Vec<_>>>()?;
         let ret = match &f.ret { Some(t) => c.resolve(t, f.line, f.col)?, None => Type::Void };
@@ -157,6 +159,10 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             t => Ok(Type::Result(Box::new(t))),
         },
         TypeExpr::Void => Ok(Type::Void),
+        TypeExpr::Fn(ps, r) => Ok(Type::Fn(
+            ps.iter().map(|p| resolve(prog, p)).collect::<Result<_, _>>()?,
+            Box::new(match r { Some(r) => resolve(prog, r)?, None => Type::Void }),
+        )),
         TypeExpr::Name(n) => match n.as_str() {
             "int" => Ok(Type::Int),
             "float" => Ok(Type::Float),
@@ -183,12 +189,20 @@ pub fn pattern_parts(p: &Pattern) -> (&str, &[String]) {
     }
 }
 
+fn dup_param(ps: &[(String, TypeExpr)]) -> Option<&str> {
+    (1..ps.len()).find(|&k| ps[..k].iter().any(|(n, _)| *n == ps[k].0)).map(|k| ps[k].0.as_str())
+}
+
 /// The type of a `-> !` function's result.
 fn ok_void() -> Type { Type::Result(Box::new(Type::Void)) }
 
 /// What a `T?` or `T!` wraps; any other type as is.
 fn payload(t: &Type) -> &Type {
     match t { Type::Option(t) | Type::Result(t) => t, t => t }
+}
+
+fn arg_count(want: usize, found: usize) -> String {
+    format!("expected {} argument{}, found {}", want, if want == 1 { "" } else { "s" }, found)
 }
 
 fn terminates(b: &[Stmt]) -> bool {
@@ -222,6 +236,13 @@ impl<'a> C<'a> {
             Type::Result(t) if **t == Type::Void => "!".into(),
             Type::Result(t) => format!("{}!", self.show(t)),
             Type::Error => "error".into(),
+            Type::Fn(ps, r) => {
+                let ps: Vec<String> = ps.iter().map(|p| self.show(p)).collect();
+                match &**r {
+                    Type::Void => format!("fn({})", ps.join(", ")),
+                    r => format!("fn({}) -> {}", ps.join(", "), self.show(r)),
+                }
+            }
         }
     }
 
@@ -459,7 +480,7 @@ impl<'a> C<'a> {
     /// Check `args` against param types `ps`.
     fn args(&self, ps: &[Type], args: &[Expr], line: u32, col: u32) -> R<()> {
         if ps.len() != args.len() {
-            return err(line, col, format!("expected {} argument(s), found {}", ps.len(), args.len()));
+            return err(line, col, arg_count(ps.len(), args.len()));
         }
         for (p, a) in ps.iter().zip(args) {
             self.coerce(p, a)?;
@@ -480,9 +501,10 @@ impl<'a> C<'a> {
                 Some(t) => return err(l, c, format!("expected {}, found none", self.show(t))),
                 None => return err(l, c, "cannot infer the type of none"),
             },
-            ExprKind::Name(n) => match self.lookup(n) {
-                Some((t, ..)) => t.clone(),
-                None => return err(l, c, format!("unknown name '{}'", n)),
+            ExprKind::Name(n) => match (self.lookup(n), self.fns.get(n.as_str())) {
+                (Some((t, ..)), _) => t.clone(),
+                (None, Some((ps, r))) => Type::Fn(ps.clone(), Box::new(r.clone())),
+                (None, None) => return err(l, c, format!("unknown name '{}'", n)),
             },
             ExprKind::List(items) => {
                 // The expected type passes through a wrap: `[]` where `list[int]?` is expected.
@@ -565,7 +587,7 @@ impl<'a> C<'a> {
             ExprKind::Call { name, args } => {
                 if name == "print" {
                     if args.len() != 1 {
-                        return err(l, c, format!("expected 1 argument(s), found {}", args.len()));
+                        return err(l, c, arg_count(1, args.len()));
                     }
                     let t = self.expr(&args[0], None)?;
                     if !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str) {
@@ -575,6 +597,12 @@ impl<'a> C<'a> {
                 } else if name == "error" {
                     self.args(&[Type::Str], args, l, c)?;
                     Type::Error
+                } else if let Some((t, ..)) = self.lookup(name) {
+                    let Type::Fn(ps, ret) = t.clone() else {
+                        return err(l, c, format!("'{}' is not a function", name));
+                    };
+                    self.args(&ps, args, l, c)?;
+                    *ret
                 } else {
                     let Some((ps, ret)) = self.fns.get(name.as_str()) else {
                         return err(l, c, format!("unknown function '{}'", name));
@@ -665,6 +693,30 @@ impl<'a> C<'a> {
                     Type::Result(t) => *t,
                     t => return err(x.line, x.col, format!("expected a result, found {}", self.show(&t))),
                 }
+            }
+            ExprKind::Closure { params, ret, body } => {
+                if let Some(n) = dup_param(params) {
+                    return err(l, c, format!("duplicate parameter '{}'", n));
+                }
+                let ps = params.iter().map(|(_, t)| self.resolve(t, l, c)).collect::<R<Vec<_>>>()?;
+                let rt = match ret { Some(t) => self.resolve(t, l, c)?, None => Type::Void };
+                let mut scope = HashMap::new();
+                for ((n, _), t) in params.iter().zip(&ps) {
+                    self.not_enum(n, l, c)?;
+                    scope.insert(n.clone(), (t.clone(), false, false));
+                }
+                // The body sees the enclosing variables; `return`, `try` and loops are its own.
+                let mut scopes = self.scopes.clone();
+                scopes.push(scope);
+                let mut sub = C {
+                    prog: self.prog, structs: self.structs.clone(), enums: self.enums.clone(), fns: self.fns.clone(),
+                    scopes, ret: rt.clone(), loops: 0,
+                };
+                sub.block(body)?;
+                if rt != Type::Void && rt != ok_void() && !terminates(body) {
+                    return err(l, c, "missing return");
+                }
+                Type::Fn(ps, Box::new(rt))
             }
         };
         self.done(e, t)
