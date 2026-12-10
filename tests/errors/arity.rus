@@ -1,0 +1,5 @@
+# error: error: expected 1 argument(s), found 0
+fn f(a: int):
+    return
+fn main():
+    f()

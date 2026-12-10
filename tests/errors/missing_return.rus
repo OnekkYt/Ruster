@@ -1,0 +1,6 @@
+# error: :2:1: error: missing return
+fn f(x: int) -> int:
+    if x > 1:
+        return 1
+fn main():
+    print(f(1))

@@ -1,0 +1,4 @@
+# error: :4:5: error: cannot assign to let variable 'x'
+fn main():
+    let x = 1
+    x = 2

@@ -1,0 +1,4 @@
+# error: error: expected int, found str
+fn main():
+    var a = [1]
+    a.push("x")

@@ -1,0 +1,5 @@
+# error: error: struct 'N' contains itself
+struct N:
+    next: N
+fn main():
+    return

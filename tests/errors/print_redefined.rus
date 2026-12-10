@@ -1,0 +1,5 @@
+# error: error: 'print' is a built-in function
+fn print(x: int):
+    return
+fn main():
+    return

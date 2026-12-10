@@ -1,0 +1,3 @@
+# error: :3:11: error: unknown name 'y'
+fn main():
+    print(y)

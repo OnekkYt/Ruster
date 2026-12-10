@@ -1,0 +1,4 @@
+# error: error: cannot index str
+fn main():
+    let s = "ab"
+    print(s[0])

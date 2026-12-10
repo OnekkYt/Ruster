@@ -1,0 +1,4 @@
+# error: error: no method 'foo' on int
+fn main():
+    let a = 1
+    a.foo()
