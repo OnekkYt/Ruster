@@ -1,0 +1,11 @@
+fn main():
+    var a = [5, 3, 9, 1, 7, 2, 8, 6, 4, 0, 15, 11, 19, 13, 17, 12, 18, 14, 16, 10]
+    for i in 1..a.len():
+        let key = a[i]
+        var j = i - 1
+        while j >= 0 and a[j] > key:
+            a[j + 1] = a[j]
+            j = j - 1
+        a[j + 1] = key
+    for x in a:
+        print(x)

@@ -12,7 +12,7 @@ fn elf_exits_42() {
     let path = std::env::temp_dir().join(format!("ruster_exit42_{}", std::process::id()));
     std::fs::write(&path, bin).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = exec_retry(&path).status;
     let _ = std::fs::remove_file(&path);
     assert_eq!(status.code(), Some(42));
 }
@@ -22,6 +22,20 @@ use std::process::Command;
 
 fn ruster(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ruster")).args(args).output().unwrap()
+}
+
+/// Run `path`, retrying ETXTBSY: a forked child of a parallel test can briefly hold the fresh file open.
+fn exec_retry(path: &Path) -> std::process::Output {
+    let mut tries = 0;
+    loop {
+        match Command::new(path).output() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    }
 }
 
 fn unique_out(src: &Path) -> PathBuf {
@@ -44,17 +58,7 @@ fn run_program(path: &Path) -> (i32, String, String) {
     let out = unique_out(path);
     let b = ruster(&["build", path.to_str().unwrap(), "-o", out.to_str().unwrap(), "--leak-check"]);
     assert_eq!(b.status.code(), Some(0), "{}: {}", path.display(), String::from_utf8_lossy(&b.stderr));
-    // ETXTBSY: a forked child of a parallel test can briefly hold the fresh file open.
-    let mut tries = 0;
-    let r = loop {
-        match Command::new(&out).output() {
-            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            r => break r.unwrap(),
-        }
-    };
+    let r = exec_retry(&out);
     let _ = std::fs::remove_file(&out);
     (
         r.status.code().unwrap_or(-1),

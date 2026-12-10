@@ -662,8 +662,54 @@ fn rt_list_len() -> Func {
     f.finish()
 }
 
+/// Handler for SIGSEGV/SIGBUS (runs on the alternate stack): `panic: stack overflow`, exit 101.
+/// shortcut: every SIGSEGV is reported as stack overflow; distinguish via si_addr vs stack bounds if compiler bugs start hiding behind it.
+fn rt_overflow_handler() -> Func {
+    let mut f = FnBuilder::new("rt_overflow_handler", 0);
+    let (fd, p) = (k(&mut f, 2), data(&mut f, "msg_stack_overflow"));
+    f.push(Call(None, "rt_write".into(), vec![fd, p]));
+    exit_group(&mut f, 101);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// sigaction restorer: required by SA_RESTORER but never run, the handler exits.
+fn rt_sigreturn_stub() -> Func {
+    let mut f = FnBuilder::new("rt_sigreturn_stub", 0);
+    let (nr, r) = (k(&mut f, 15), f.vreg());
+    f.push(Syscall(r, vec![nr]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// 64 KiB alternate stack plus SIGSEGV/SIGBUS handlers, so a blown stack can still report.
+fn install_overflow_handler(s: &mut FnBuilder) {
+    let len = k(s, 65536);
+    let stack = mmap(s, len);
+    let (ss, sa) = (data(s, "sigaltstack_buf"), data(s, "sigaction_buf"));
+    let (zero, h, rs) = (k(s, 0), s.vreg(), s.vreg());
+    s.push(AddrFunc(h, "rt_overflow_handler".into()));
+    s.push(AddrFunc(rs, "rt_sigreturn_stub".into()));
+    s.push(Store(ss, 0, stack));
+    s.push(Store(ss, 8, zero));
+    s.push(Store(ss, 16, len));
+    let (nr, r) = (k(s, 131), s.vreg());
+    s.push(Syscall(r, vec![nr, ss, zero]));
+    let flags = k(s, 0x04000004 | 0x08000000);
+    s.push(Store(sa, 0, h));
+    s.push(Store(sa, 8, flags));
+    s.push(Store(sa, 16, rs));
+    s.push(Store(sa, 24, zero));
+    let eight = k(s, 8);
+    for sig in [11, 7] {
+        let (nr, sg) = (k(s, 13), k(s, sig));
+        s.push(Syscall(r, vec![nr, sg, sa, zero, eight]));
+    }
+}
+
 pub fn add_runtime(m: &mut Module, leak_check: bool) {
     let mut s = FnBuilder::new("_start", 0);
+    install_overflow_handler(&mut s);
     s.push(Call(None, "u_main".into(), vec![]));
     if leak_check {
         let (leak, ok) = (s.block(), s.block());
@@ -682,7 +728,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     exit_group(&mut s, 0);
     s.push(Ret(None)); // unreachable: exit_group never returns
     m.funcs.extend([
-        s.finish(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
+        s.finish(), rt_overflow_handler(), rt_sigreturn_stub(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
@@ -695,6 +741,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         ("str_nl", b"\n"),
         ("str_true", b"true\n"),
         ("str_false", b"false\n"),
+        ("msg_stack_overflow", b"panic: stack overflow\n"),
         ("msg_uaf", b"use after free (compiler bug)"),
         ("msg_bounds", b"index out of bounds"),
         ("msg_pop_empty", b"pop from empty list"),
@@ -704,6 +751,8 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         m.rodata.push((n.into(), lp(b)));
     }
     m.data.push(("numbuf".into(), 40));
+    m.data.push(("sigaltstack_buf".into(), 24));
+    m.data.push(("sigaction_buf".into(), 32));
     m.data.push(("free_lists".into(), 8 * (SMALL_MAX as u64 / 16 + 1)));
     for n in ["chunk_ptr", "chunk_end", "pending", "freeing", "live_objects"] {
         m.data.push((n.into(), 8));

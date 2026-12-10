@@ -61,7 +61,17 @@ pub fn compile(m: &Module, entry: &str) -> Vec<u8> {
 fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups) {
     a.push(Rbp);
     a.mov_rr(Rbp, Rsp);
-    a.sub_ri32(Rsp, ((f.nvregs as i32 * 8) + 15) & !15);
+    let mut frame = ((f.nvregs as i32 * 8) + 15) & !15;
+    if frame > 4096 {
+        // Probe each page top-down so a stack overflow faults in the guard page instead of skipping it.
+        a.xor_rr(Rax, Rax);
+        while frame > 4096 {
+            a.sub_ri32(Rsp, 4096);
+            a.store(Rsp, 0, Rax);
+            frame -= 4096;
+        }
+    }
+    a.sub_ri32(Rsp, frame);
     for (i, &p) in f.params.iter().enumerate() {
         a.load(Rax, Rbp, 16 + 8 * i as i32);
         st(a, p, Rax);
