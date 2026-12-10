@@ -1,0 +1,4 @@
+# panic: :4: integer overflow
+fn main():
+    let a = -9223372036854775807 - 1
+    print(-a)

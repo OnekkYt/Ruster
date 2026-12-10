@@ -1,0 +1,5 @@
+# panic: :5: integer overflow
+fn main():
+    let a = 4611686018427387904
+    let b = 2
+    print(a * b)

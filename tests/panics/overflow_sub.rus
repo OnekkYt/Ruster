@@ -1,0 +1,5 @@
+# panic: :5: integer overflow
+fn main():
+    let a = -9223372036854775807 - 1
+    let b = 1
+    print(a - b)

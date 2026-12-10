@@ -1,0 +1,5 @@
+# error: :5:14: error: cannot use a void value
+fn f():
+    return
+fn main():
+    let x = [f()]

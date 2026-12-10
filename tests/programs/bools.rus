@@ -1,0 +1,21 @@
+fn boom() -> bool:
+    print(999)
+    return true
+
+fn main():
+    print(true and false)
+    print(false or true)
+    print(not true)
+    print(false and boom())
+    print(true or boom())
+    print(true and boom())
+    print(1 < 2 and 2 <= 2 and 3 > 2 and 3 >= 3 and 1 != 2)
+    print(true == false)
+    print(true != false)
+    let b = 3 > 4
+    if b:
+        print(1)
+    elif not b:
+        print(2)
+    else:
+        print(3)

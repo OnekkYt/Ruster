@@ -1,0 +1,5 @@
+# error: duplicate parameter 'x'
+fn f(x: int, x: int):
+    return
+fn main():
+    f(1, 2)

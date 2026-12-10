@@ -1,4 +1,6 @@
-use ruster::{error::CompileError, lexer, parser, types};
+use ruster::{codegen, error::CompileError, lexer, lower, parser, types};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::process::exit;
 
 fn front(file: &str) -> Result<ruster::ast::Program, CompileError> {
@@ -17,24 +19,42 @@ fn main() {
         eprintln!("usage: ruster build|run <file.rus> [-o <out>] [--leak-check]");
         exit(2)
     };
-    let Some(cmd) = args.first().filter(|c| *c == "build" || *c == "run") else { usage() };
-    let (mut file, mut out, mut _leak) = (None, None, false);
+    let Some(cmd) = args.first().map(|c| c.as_str()).filter(|c| *c == "build" || *c == "run") else { usage() };
+    let (mut file, mut out, mut leak) = (None, None, false);
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--leak-check" => _leak = true,
+            "--leak-check" => leak = true,
             "-o" => out = Some(it.next().unwrap_or_else(|| usage()).clone()),
             f if file.is_none() => file = Some(f.to_string()),
             _ => usage(),
         }
     }
     let Some(file) = file else { usage() };
-    let _out = out.unwrap_or_else(|| file.strip_suffix(".rus").unwrap_or(&file).to_string());
-    if let Err(e) = front(&file) {
+    let prog = front(&file).unwrap_or_else(|e| {
         eprintln!("{}:{}:{}: error: {}", file, e.line, e.col, e.msg);
+        exit(1)
+    });
+    let bin = codegen::compile(&lower::lower(&prog, &file, leak), "_start");
+    let run = cmd == "run";
+    let out = match out {
+        Some(o) => o,
+        None if run => std::env::temp_dir().join(format!("ruster_run_{}", std::process::id())).to_string_lossy().into_owned(),
+        None => file.strip_suffix(".rus").unwrap_or(&file).to_string(),
+    };
+    let write = std::fs::write(&out, bin)
+        .and_then(|_| std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)));
+    if let Err(e) = write {
+        eprintln!("{}: cannot write: {}", out, e);
         exit(1);
     }
-    let _ = cmd;
-    eprintln!("code generation not implemented yet");
-    exit(2);
+    if run {
+        let status = std::process::Command::new(&out).status();
+        let _ = std::fs::remove_file(&out);
+        let status = status.unwrap_or_else(|e| {
+            eprintln!("{}: cannot run: {}", out, e);
+            exit(1)
+        });
+        exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+    }
 }

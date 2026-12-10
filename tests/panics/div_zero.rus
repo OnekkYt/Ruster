@@ -1,0 +1,5 @@
+# panic: :5: division by zero
+fn main():
+    let a = 1
+    let b = 0
+    print(a / b)

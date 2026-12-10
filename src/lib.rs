@@ -4,6 +4,8 @@ pub mod codegen;
 pub mod error;
 pub mod ir;
 pub mod lexer;
+pub mod lower;
 pub mod parser;
+pub mod runtime;
 pub mod types;
 pub mod x86;

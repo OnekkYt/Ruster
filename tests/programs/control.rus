@@ -1,0 +1,22 @@
+fn fact(n: int) -> int:
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+fn main():
+    var i = 0
+    while i < 3:
+        i += 1
+        if i == 2:
+            continue
+        print(i)
+    for j in 0..2:
+        print(j)
+    print(fact(20))
+    print(-7 / 2)
+    print(-7 % 2)
+    print(true and not false)
+    for k in 0..10:
+        if k == 4:
+            break
+        print(k * 100)

@@ -1,0 +1,26 @@
+fn fib(n: int) -> int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn is_even(n: int) -> bool:
+    if n == 0:
+        return true
+    return is_odd(n - 1)
+
+fn is_odd(n: int) -> bool:
+    if n == 0:
+        return false
+    return is_even(n - 1)
+
+fn sum_to(n: int, acc: int) -> int:
+    if n == 0:
+        return acc
+    return sum_to(n - 1, acc + n)
+
+fn main():
+    print(fib(20))
+    print(is_even(10))
+    print(is_odd(7))
+    print(is_even(7))
+    print(sum_to(10000, 0))

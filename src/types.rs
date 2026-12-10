@@ -72,6 +72,9 @@ pub fn check(prog: &Program) -> R<()> {
         if c.fns.contains_key(f.name.as_str()) {
             return err(f.line, f.col, format!("duplicate function '{}'", f.name));
         }
+        if let Some(k) = (1..f.params.len()).find(|&k| f.params[..k].iter().any(|(n, _)| *n == f.params[k].0)) {
+            return err(f.line, f.col, format!("duplicate parameter '{}'", f.params[k].0));
+        }
         let ps = f.params.iter().map(|(_, t)| c.resolve(t, f.line, f.col)).collect::<R<Vec<_>>>()?;
         let ret = match &f.ret { Some(t) => c.resolve(t, f.line, f.col)?, None => Type::Void };
         c.fns.insert(&f.name, (ps, ret));
@@ -272,6 +275,9 @@ impl<'a> C<'a> {
                     (None, None) => return err(l, c, "cannot infer type of empty list"),
                     (Some(f), w) => match w { Some(t) => t, None => self.expr(f, None)? },
                 };
+                if let (Type::Void, Some(f)) = (&elem, items.first()) {
+                    return err(f.line, f.col, "cannot use a void value");
+                }
                 for it in items {
                     let t = self.expr(it, Some(&elem))?;
                     self.want(&elem, &t, it.line, it.col)?;

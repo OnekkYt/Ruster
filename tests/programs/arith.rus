@@ -1,0 +1,17 @@
+fn sub(a: int, b: int) -> int:
+    return a - b
+
+fn main():
+    print(1 + 2 * 3)
+    print(sub(50, 8))
+    print(-5)
+    print(7 / 2)
+    print(7 % 3)
+    print(-9223372036854775807 - 1)
+    print(9223372036854775807)
+    print(0)
+    var x = 10
+    x += 5
+    x -= 3
+    print(x)
+    print(100 - 1 - 1)
