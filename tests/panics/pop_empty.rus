@@ -1,0 +1,4 @@
+# panic: :4: pop from empty list
+fn main():
+    var xs: list[str] = ["a" + "b"]
+    print(xs.pop() + xs.pop())

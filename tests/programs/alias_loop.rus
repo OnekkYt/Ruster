@@ -1,0 +1,16 @@
+struct Doc:
+    items: list[str]
+
+fn main():
+    let d = Doc(items: ["a" + "1", "b" + "2", "c" + "3"])
+    for x in d.items:
+        d.items = []
+        print(x)
+    print(d.items.len())
+    # a body that shrinks the list stops early instead of reading past the end
+    var ys = [10, 20, 30, 40]
+    for y in ys:
+        print(y)
+        ys.pop()
+        ys.pop()
+    print(ys.len())

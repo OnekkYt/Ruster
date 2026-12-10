@@ -1,0 +1,8 @@
+struct Node:
+    kids: list[Node]
+
+fn main():
+    var cur = Node(kids: [])
+    for i in 0..100000:
+        cur = Node(kids: [cur])
+    print("done")

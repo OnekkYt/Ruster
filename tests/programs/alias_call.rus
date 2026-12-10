@@ -1,0 +1,12 @@
+struct Doc:
+    items: list[str]
+
+fn f(d: Doc, xs: list[str]):
+    d.items = ["new"]
+    print(xs[0])
+    print(d.items[0])
+
+fn main():
+    let doc = Doc(items: ["old"])
+    f(doc, doc.items)
+    print(doc.items[0])

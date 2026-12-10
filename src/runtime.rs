@@ -499,6 +499,169 @@ fn rt_print_str() -> Func {
     f.finish()
 }
 
+// ---- lists: header, [16] len, [24] cap, [32] buf (rt_mem_alloc block, 8 bytes per element) ----
+
+/// Branch to a new block that panics with rodata `msg` at `line` when `bad` is nonzero; continue in another.
+fn panic_if(f: &mut FnBuilder, bad: V, msg: &str, line: V) {
+    let (p, ok) = (f.block(), f.block());
+    f.push(Branch(bad, p, ok));
+    f.switch_to(p);
+    let m = data(f, msg);
+    f.push(Call(None, "rt_panic".into(), vec![m, line]));
+    f.push(Jump(p)); // rt_panic never returns
+    f.switch_to(ok);
+}
+
+/// Address of element i of list l, panicking at `line` unless 0 <= i < len.
+fn elem_addr(f: &mut FnBuilder, l: V, i: V, line: V) -> V {
+    let (zero, len) = (k(f, 0), load(f, l, 16));
+    let (neg, past) = (cmp(f, Cond::L, i, zero), cmp(f, Cond::Ge, i, len));
+    let bad = bin(f, BinOp::Or, neg, past);
+    panic_if(f, bad, "msg_bounds", line);
+    let (buf, three) = (load(f, l, 32), k(f, 3));
+    let off = bin(f, BinOp::Shl, i, three);
+    bin(f, BinOp::Add, buf, off)
+}
+
+/// rt_list_new(cap, refs) -> list; `refs` picks the drop fn that decs the elements.
+fn rt_list_new() -> Func {
+    let mut f = FnBuilder::new("rt_list_new", 2);
+    let (cap, refs) = (f.param(0), f.param(1));
+    let (small, go, r, p) = (f.block(), f.block(), f.block(), f.block());
+    let (c, d) = (f.vreg(), f.vreg());
+    f.push(Copy(c, cap));
+    let four = k(&mut f, 4);
+    let lt = cmp(&mut f, Cond::L, c, four); // at least 4, so push can always just double
+    f.push(Branch(lt, small, go));
+    f.switch_to(small);
+    f.push(Copy(c, four));
+    f.push(Jump(go));
+    f.switch_to(go);
+    f.push(Branch(refs, r, p));
+    for (b, n) in [(r, "rt_list_drop_refs"), (p, "rt_list_drop_plain")] {
+        f.switch_to(b);
+        f.push(AddrFunc(d, n.into()));
+        let (size, three) = (k(&mut f, 40), k(&mut f, 3));
+        let l = call(&mut f, "rt_alloc", vec![size, d]);
+        let bytes = bin(&mut f, BinOp::Shl, c, three);
+        let buf = call(&mut f, "rt_mem_alloc", vec![bytes]);
+        f.push(Store(l, 24, c));
+        f.push(Store(l, 32, buf));
+        f.push(Ret(Some(l)));
+    }
+    f.finish()
+}
+
+fn rt_list_drop_plain() -> Func {
+    let mut f = FnBuilder::new("rt_list_drop_plain", 1);
+    let l = f.param(0);
+    let buf = load(&mut f, l, 32);
+    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// Decs each element (rt_dec only queues them: this runs inside the free loop), then frees buf.
+fn rt_list_drop_refs() -> Func {
+    let mut f = FnBuilder::new("rt_list_drop_refs", 1);
+    let l = f.param(0);
+    let (head, body, done) = (f.block(), f.block(), f.block());
+    let (len, buf, eight) = (load(&mut f, l, 16), load(&mut f, l, 32), k(&mut f, 8));
+    let (p, three) = (f.vreg(), k(&mut f, 3));
+    let n = bin(&mut f, BinOp::Shl, len, three);
+    let end = bin(&mut f, BinOp::Add, buf, n);
+    f.push(Copy(p, buf));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, p, end);
+    f.push(Branch(more, body, done));
+    f.switch_to(body);
+    let e = load(&mut f, p, 0);
+    f.push(Call(None, "rt_dec".into(), vec![e]));
+    f.push(Bin(BinOp::Add, p, p, eight));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_list_get(l, i, line) -> elem, borrowed (not inc'd).
+fn rt_list_get() -> Func {
+    let mut f = FnBuilder::new("rt_list_get", 3);
+    let (l, i, line) = (f.param(0), f.param(1), f.param(2));
+    let a = elem_addr(&mut f, l, i, line);
+    let v = load(&mut f, a, 0);
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
+/// rt_list_set(l, i, v, line) -> old elem: v moves in, the old element moves out to the caller.
+fn rt_list_set() -> Func {
+    let mut f = FnBuilder::new("rt_list_set", 4);
+    let (l, i, line) = (f.param(0), f.param(1), f.param(3));
+    let a = elem_addr(&mut f, l, i, line);
+    let old = load(&mut f, a, 0);
+    f.push(Store(a, 0, f.param(2)));
+    f.push(Ret(Some(old)));
+    f.finish()
+}
+
+/// rt_list_push(l, v): v moves in; a full buffer is doubled.
+fn rt_list_push() -> Func {
+    let mut f = FnBuilder::new("rt_list_push", 2);
+    let (l, v) = (f.param(0), f.param(1));
+    let (grow, put) = (f.block(), f.block());
+    let (len, cap, three) = (load(&mut f, l, 16), load(&mut f, l, 24), k(&mut f, 3));
+    let full = cmp(&mut f, Cond::E, len, cap);
+    f.push(Branch(full, grow, put));
+    f.switch_to(grow);
+    let (old, one) = (load(&mut f, l, 32), k(&mut f, 1));
+    let cap2 = bin(&mut f, BinOp::Shl, cap, one);
+    let nbytes = bin(&mut f, BinOp::Shl, cap2, three);
+    let buf = call(&mut f, "rt_mem_alloc", vec![nbytes]);
+    let used = bin(&mut f, BinOp::Shl, len, three);
+    f.push(Call(None, "rt_memcpy".into(), vec![buf, old, used]));
+    f.push(Call(None, "rt_mem_free".into(), vec![old]));
+    f.push(Store(l, 24, cap2));
+    f.push(Store(l, 32, buf));
+    f.push(Jump(put));
+    f.switch_to(put);
+    let (buf, one) = (load(&mut f, l, 32), k(&mut f, 1));
+    let off = bin(&mut f, BinOp::Shl, len, three);
+    let a = bin(&mut f, BinOp::Add, buf, off);
+    f.push(Store(a, 0, v));
+    let len1 = bin(&mut f, BinOp::Add, len, one);
+    f.push(Store(l, 16, len1));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_list_pop(l, line) -> last elem, owned by the caller.
+fn rt_list_pop() -> Func {
+    let mut f = FnBuilder::new("rt_list_pop", 2);
+    let (l, line) = (f.param(0), f.param(1));
+    let (len, zero, one) = (load(&mut f, l, 16), k(&mut f, 0), k(&mut f, 1));
+    let empty = cmp(&mut f, Cond::E, len, zero);
+    panic_if(&mut f, empty, "msg_pop_empty", line);
+    let n = bin(&mut f, BinOp::Sub, len, one);
+    f.push(Store(l, 16, n));
+    let (buf, three) = (load(&mut f, l, 32), k(&mut f, 3));
+    let off = bin(&mut f, BinOp::Shl, n, three);
+    let a = bin(&mut f, BinOp::Add, buf, off);
+    let v = load(&mut f, a, 0);
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
+fn rt_list_len() -> Func {
+    let mut f = FnBuilder::new("rt_list_len", 1);
+    let l = f.param(0);
+    let n = load(&mut f, l, 16);
+    f.push(Ret(Some(n)));
+    f.finish()
+}
+
 pub fn add_runtime(m: &mut Module, leak_check: bool) {
     let mut s = FnBuilder::new("_start", 0);
     s.push(Call(None, "u_main".into(), vec![]));
@@ -522,6 +685,8 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         s.finish(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
         rt_mem_alloc(), rt_mem_free(), rt_alloc(leak_check), rt_inc(), rt_dec(leak_check),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
+        rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
+        rt_list_pop(), rt_list_len(),
     ]);
     for (n, b) in [
         ("panic_pre", &b"panic at "[..]),
@@ -531,6 +696,8 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         ("str_true", b"true\n"),
         ("str_false", b"false\n"),
         ("msg_uaf", b"use after free (compiler bug)"),
+        ("msg_bounds", b"index out of bounds"),
+        ("msg_pop_empty", b"pop from empty list"),
         ("leak_pre", b"leak: "),
         ("leak_post", b" objects\n"),
     ] {

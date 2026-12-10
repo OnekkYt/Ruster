@@ -1,0 +1,53 @@
+struct Point:
+    x: int
+    y: int
+    ok: bool
+
+struct Person:
+    name: str
+    age: int
+    tags: list[str]
+    home: Point
+
+fn older(p: Person) -> Person:
+    p.age += 1
+    return p
+
+fn make(n: str) -> Person:
+    return Person(age: 30, tags: [], name: n, home: Point(y: 2, x: 1, ok: true))
+
+fn main():
+    let p = Point(x: 3, y: 4, ok: false)
+    print(p.x)
+    print(p.y)
+    print(p.ok)
+    p.x = 10
+    p.y += 5
+    p.ok = not p.ok
+    print(p.x)
+    print(p.y)
+    print(p.ok)
+    let a = make("ann" + "!")
+    a.tags.push("t1")
+    a.tags.push("t" + "2")
+    print(a.tags[1])
+    a.name += "?"
+    print(a.name)
+    let b = older(a)
+    print(b.age)
+    print(a.age)
+    a.home.x = 99
+    print(b.home.x)
+    print(a.home.y)
+    a.home = Point(x: 0, y: 0, ok: false)
+    print(a.home.x)
+    a.name = "bob"
+    print(b.name)
+    let ps = [Point(x: 1, y: 1, ok: true), Point(x: 2, y: 2, ok: true)]
+    ps[1].x = 20
+    ps[0].y -= 1
+    var sum = 0
+    for q in ps:
+        sum += q.x + q.y
+    print(sum)
+    print(make("z").home.y)

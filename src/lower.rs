@@ -12,10 +12,22 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
     for (n, s) in [
         ("msg_overflow", "integer overflow"),
         ("msg_divzero", "division by zero"),
-        ("msg_bounds", "index out of bounds"),
-        ("msg_pop_empty", "pop from empty list"),
     ] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
+    }
+    for (si, sd) in prog.structs.iter().enumerate() {
+        let offs = ref_fields(prog, si);
+        if offs.is_empty() { continue; }
+        // Only decs: the free loop in rt_dec drains whatever this queues, so nesting never recurses.
+        let mut f = FnBuilder::new(&format!("drop_{}", sd.name), 1);
+        let p = f.param(0);
+        for off in offs {
+            let v = f.vreg();
+            f.push(Load(v, p, off));
+            f.push(Call(None, "rt_dec".into(), vec![v]));
+        }
+        f.push(Ret(None));
+        m.funcs.push(f.finish());
     }
     let mut lits = vec![];
     for f in &prog.fns {
@@ -32,8 +44,27 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
     m
 }
 
+/// Struct objects: header, then 8 bytes per field in declaration order.
+fn field_off(prog: &Program, si: usize, field: &str) -> i32 {
+    16 + 8 * prog.structs[si].fields.iter().position(|(n, _)| n == field).expect("checker resolved field") as i32
+}
+
+/// Offsets of struct `si`'s ref fields; non-empty means it gets a `drop_<Struct>` fn.
+fn ref_fields(prog: &Program, si: usize) -> Vec<i32> {
+    let fs = &prog.structs[si].fields;
+    (0..fs.len())
+        .filter(|&k| crate::types::resolve(prog, &fs[k].1).expect("checker resolved field types").is_ref())
+        .map(|k| 16 + 8 * k as i32)
+        .collect()
+}
+
+fn struct_index(e: &Expr) -> usize {
+    match ty(e) { Type::Struct(i) => i, t => unreachable!("struct expected, found {t:?}") }
+}
+
 /// ARC rule: every ref-typed expression yields an owned (+1) value; locals own theirs.
 struct Cx<'a> {
+    prog: &'a Program,
     f: FnBuilder,
     cur: BlockId,
     /// Innermost last.
@@ -57,7 +88,7 @@ fn ty(e: &Expr) -> Type {
 }
 
 impl<'a> Cx<'a> {
-    fn new(prog: &Program, d: &FnDecl, lits: &'a mut Vec<String>) -> Cx<'a> {
+    fn new(prog: &'a Program, d: &FnDecl, lits: &'a mut Vec<String>) -> Cx<'a> {
         let f = FnBuilder::new(&format!("u_{}", d.name), d.params.len() as u32);
         let mut params = Scope::default();
         for (i, (n, t)) in d.params.iter().enumerate() {
@@ -67,7 +98,7 @@ impl<'a> Cx<'a> {
                 params.owned.push(f.param(i as u32));
             }
         }
-        Cx { f, cur: 0, scopes: vec![params], loops: vec![], lits }
+        Cx { prog, f, cur: 0, scopes: vec![params], loops: vec![], lits }
     }
 
     fn func(mut self, d: &FnDecl) -> crate::ir::Func {
@@ -152,19 +183,42 @@ impl<'a> Cx<'a> {
                 self.declare(name, v, ty(value).is_ref());
             }
             StmtKind::Assign { target, op, value } => {
-                let ExprKind::Name(n) = &target.kind else { todo!("task 8") };
-                let (dst, t) = (self.lookup(n), ty(target));
-                let v = self.val(value);
-                let v = match op {
-                    None => v,
-                    Some(_) if t == Type::Str => {
-                        let r = self.call("rt_str_concat", vec![dst, v]); // the variable is borrowed as is
-                        self.dec(v);
-                        r
+                let t = ty(target);
+                match &target.kind {
+                    ExprKind::Name(n) => {
+                        let dst = self.lookup(n);
+                        let v = self.val(value);
+                        let v = self.combine(*op, dst, v, &t, s.line); // the variable is borrowed as is
+                        self.store(dst, v, t.is_ref());
                     }
-                    Some(op) => self.arith(*op, dst, v, s.line),
-                };
-                self.store(dst, v, t.is_ref());
+                    ExprKind::Field(x, f) => {
+                        let off = field_off(self.prog, struct_index(x), f);
+                        let o = self.val(x); // base evaluated once
+                        let v = self.val(value);
+                        let old = self.f.vreg();
+                        self.push(Load(old, o, off));
+                        let v = self.combine(*op, old, v, &t, s.line);
+                        self.push(Store(o, off, v));
+                        if t.is_ref() { self.dec(old); }
+                        self.dec(o);
+                    }
+                    ExprKind::Index(x, i) => {
+                        let (l, iv) = (self.val(x), self.val(i)); // base and index evaluated once
+                        let v = self.val(value);
+                        let line = self.konst(s.line as i64);
+                        let v = match op {
+                            None => v,
+                            Some(_) => {
+                                let cur = self.call("rt_list_get", vec![l, iv, line]);
+                                self.combine(*op, cur, v, &t, s.line)
+                            }
+                        };
+                        let old = self.call("rt_list_set", vec![l, iv, v, line]);
+                        if t.is_ref() { self.dec(old); }
+                        self.dec(l);
+                    }
+                    _ => unreachable!("parser accepts only name, field and index targets"),
+                }
             }
             StmtKind::If { branches, els } => {
                 let end = self.f.block();
@@ -218,7 +272,37 @@ impl<'a> Cx<'a> {
                 self.push(Jump(head));
                 self.goto(done);
             }
-            StmtKind::ForIn { .. } => todo!("task 8"),
+            StmtKind::ForIn { var, iter, body } => {
+                let Type::List(et) = ty(iter) else { unreachable!("checker allows for-in only over lists") };
+                let elem_ref = et.is_ref();
+                let l = self.val(iter); // evaluated once; the hidden scope owns it for the whole loop
+                self.scopes.push(Scope { names: HashMap::new(), owned: vec![l] });
+                let i = self.konst(0);
+                let (head, bod, step, done) = (self.f.block(), self.f.block(), self.f.block(), self.f.block());
+                self.push(Jump(head));
+                self.goto(head);
+                let n = self.call("rt_list_len", vec![l]); // re-read: the body may shrink the list
+                let c = self.cmp(Cond::L, i, n);
+                self.push(Branch(c, bod, done));
+                self.goto(bod);
+                let line = self.konst(s.line as i64);
+                let x = self.call("rt_list_get", vec![l, i, line]);
+                if elem_ref { self.inc(x); }
+                self.scopes.push(Scope { names: HashMap::from([(var.clone(), x)]), owned: if elem_ref { vec![x] } else { vec![] } });
+                self.loops.push((step, done, self.scopes.len() - 1)); // break/continue also release x
+                self.block(body);
+                self.loops.pop();
+                self.release_scopes(self.scopes.len() - 1);
+                self.scopes.pop();
+                self.push(Jump(step));
+                self.goto(step);
+                let one = self.konst(1);
+                self.push(Bin(BinOp::Add, i, i, one)); // i < len, cannot overflow
+                self.push(Jump(head));
+                self.goto(done);
+                self.release_scopes(self.scopes.len() - 1);
+                self.scopes.pop();
+            }
             StmtKind::Return(v) => {
                 let v = v.as_ref().map(|e| self.val(e)); // owned; evaluated before the locals go
                 self.release_scopes(0);
@@ -252,6 +336,19 @@ impl<'a> Cx<'a> {
             _ => MulO(r, a, b, ovf),
         });
         r
+    }
+
+    /// New value for `target op= v`: `v` itself for plain `=`; `cur` (the old value) is borrowed, `v` owned.
+    fn combine(&mut self, op: Option<B>, cur: V, v: V, t: &Type, line: u32) -> V {
+        match op {
+            None => v,
+            Some(_) if *t == Type::Str => {
+                let r = self.call("rt_str_concat", vec![cur, v]);
+                self.dec(v);
+                r
+            }
+            Some(op) => self.arith(op, cur, v, line),
+        }
     }
 
     fn divide(&mut self, op: B, a: V, b: V, line: u32) -> V {
@@ -334,7 +431,7 @@ impl<'a> Cx<'a> {
                     Type::Int => "rt_print_int",
                     Type::Bool => "rt_print_bool",
                     Type::Str => "rt_print_str",
-                    _ => todo!("task 8"),
+                    _ => unreachable!("checker rejects printing lists and structs"),
                 };
                 let a = self.val(&args[0]);
                 self.push(Call(None, rt.into(), vec![a]));
@@ -365,8 +462,65 @@ impl<'a> Cx<'a> {
                 let n = self.val(recv);
                 self.call("rt_int_to_str", vec![n])
             }
-            ExprKind::List(_) | ExprKind::Index(..) | ExprKind::Method { .. } => todo!("task 8"),
-            ExprKind::StructLit { .. } | ExprKind::Field(..) => todo!("task 8"),
+            ExprKind::Method { recv, name, args } => {
+                let l = self.val(recv); // a list: str/int methods are matched above
+                let r = match name.as_str() {
+                    "len" => Some(self.call("rt_list_len", vec![l])),
+                    "pop" => {
+                        let line = self.konst(e.line as i64);
+                        Some(self.call("rt_list_pop", vec![l, line])) // the element moves out to us
+                    }
+                    _ => {
+                        let v = self.val(&args[0]); // push: moved into the list
+                        self.push(Call(None, "rt_list_push".into(), vec![l, v]));
+                        None
+                    }
+                };
+                self.dec(l);
+                return r;
+            }
+            ExprKind::List(items) => {
+                let Type::List(et) = ty(e) else { unreachable!() };
+                let (n, refs) = (self.konst(items.len() as i64), self.konst(et.is_ref() as i64));
+                let l = self.call("rt_list_new", vec![n, refs]);
+                for it in items {
+                    let v = self.val(it);
+                    self.push(Call(None, "rt_list_push".into(), vec![l, v]));
+                }
+                l
+            }
+            ExprKind::Index(x, i) => {
+                let (l, iv, line) = (self.val(x), self.val(i), self.konst(e.line as i64));
+                let v = self.call("rt_list_get", vec![l, iv, line]);
+                if ty(e).is_ref() { self.inc(v); } // before the list may go
+                self.dec(l);
+                v
+            }
+            ExprKind::StructLit { fields, .. } => {
+                let si = struct_index(e);
+                let (size, drop) = (self.konst(16 + 8 * self.prog.structs[si].fields.len() as i64), self.f.vreg());
+                if ref_fields(self.prog, si).is_empty() {
+                    self.push(Const(drop, 0));
+                } else {
+                    self.push(AddrFunc(drop, format!("drop_{}", self.prog.structs[si].name)));
+                }
+                let o = self.call("rt_alloc", vec![size, drop]);
+                for (name, v) in fields {
+                    let off = field_off(self.prog, si, name);
+                    let x = self.val(v); // moved into the field
+                    self.push(Store(o, off, x));
+                }
+                o
+            }
+            ExprKind::Field(x, name) => {
+                let off = field_off(self.prog, struct_index(x), name);
+                let o = self.val(x);
+                let v = self.f.vreg();
+                self.push(Load(v, o, off));
+                if ty(e).is_ref() { self.inc(v); } // before the struct may go
+                self.dec(o);
+                v
+            }
         })
     }
 }

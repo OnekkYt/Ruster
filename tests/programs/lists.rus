@@ -1,0 +1,60 @@
+fn sort(xs: list[int]):
+    let n = xs.len()
+    for i in 0..n:
+        for j in 0..n - 1 - i:
+            if xs[j] > xs[j + 1]:
+                let t = xs[j]
+                xs[j] = xs[j + 1]
+                xs[j + 1] = t
+
+fn names() -> list[str]:
+    var r: list[str] = []
+    for i in 0..10:
+        r.push("n" + i.to_str())
+    return r
+
+fn main():
+    let xs = [5, 3, 9, 1]
+    sort(xs)
+    for x in xs:
+        print(x)
+    var e: list[int] = []
+    for i in 0..100:
+        e.push(i * 2)
+    print(e.len())
+    print(e[99])
+    print(e.pop())
+    print(e.len())
+    e[0] = 7
+    e[0] += 5
+    e[1] -= 3
+    print(e[0])
+    print(e[1])
+    let ns = names()
+    print(ns[3])
+    ns[3] = "three"
+    ns[3] += "!"
+    print(ns[3])
+    print(ns.pop())
+    ns.pop()
+    print(ns.len())
+    var grid = [[1, 2], [3]]
+    grid[1].push(4)
+    grid.push([5])
+    print(grid[1][1])
+    print(grid[2][0])
+    grid = [[0]]
+    print(grid.len())
+    let bs = [true, false]
+    print(bs[0])
+    print(bs[1])
+    bs.push(not bs[1])
+    print(bs.pop())
+    for s in ns:
+        if s == "n1":
+            continue
+        if s == "n4":
+            break
+        print(s)
+    print([1, 2, 3][2])
+    print(["x", "y"][1])

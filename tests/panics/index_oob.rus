@@ -1,0 +1,5 @@
+# panic: :5: index out of bounds
+fn main():
+    var xs = [1, 2, 3]
+    xs.pop()
+    xs[2] = 9
