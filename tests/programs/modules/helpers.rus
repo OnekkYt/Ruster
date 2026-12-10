@@ -1,0 +1,40 @@
+use util
+
+struct Point:
+    x: int
+    y: int
+
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Empty
+
+fn dist2(p: Point) -> int:
+    return p.x * p.x + p.y * p.y
+
+fn greet(name: str) -> str:
+    return util.wrap("hello " + name)
+
+fn describe(s: Shape) -> str:
+    match s:
+        Rect(w, h): return "rect"
+        _: return "other"
+
+fn double(n: int) -> int:
+    return n * 2
+
+# `double` as a value names this module's fn
+fn quad(n: int) -> int:
+    let g: fn(int) -> int = double
+    return g(g(n))
+
+# a local shadows the module's own fn
+fn apply_local(n: int) -> int:
+    let double = fn(k: int) -> int: return k + 1
+    return double(double(n))
+
+fn origin() -> Point:
+    return util.origin()
+
+fn unit() -> Shape:
+    return Shape.Circle(r: 1.0)

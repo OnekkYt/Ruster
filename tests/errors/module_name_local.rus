@@ -1,0 +1,6 @@
+# error: 'fs' is a module name
+use fs
+
+fn main():
+    let fs = 1
+    print(fs)

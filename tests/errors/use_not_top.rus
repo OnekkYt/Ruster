@@ -1,0 +1,5 @@
+# error: use must be at the top of the file
+fn main():
+    print(1)
+
+use fs

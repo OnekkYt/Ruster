@@ -6,6 +6,8 @@ pub struct Program {
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub fns: Vec<FnDecl>,
+    /// Per file (index 0 = the entry): the modules that file `use`s, std ones included.
+    pub uses: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -14,6 +16,8 @@ pub struct StructDecl {
     pub fields: Vec<(String, TypeExpr)>,
     pub line: u32,
     pub col: u32,
+    /// Index of the source file (0 = the entry).
+    pub file: usize,
 }
 
 /// `variants`: (name, payload fields); an enum object stores the variant index as its tag.
@@ -23,6 +27,8 @@ pub struct EnumDecl {
     pub variants: Vec<(String, Vec<(String, TypeExpr)>)>,
     pub line: u32,
     pub col: u32,
+    /// Index of the source file (0 = the entry).
+    pub file: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +59,8 @@ pub struct FnDecl {
     pub body: Vec<Stmt>,
     pub line: u32,
     pub col: u32,
+    /// Index of the source file (0 = the entry).
+    pub file: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

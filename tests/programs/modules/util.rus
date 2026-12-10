@@ -1,0 +1,7 @@
+use helpers
+
+fn wrap(s: str) -> str:
+    return "<" + s + ">"
+
+fn origin() -> helpers.Point:
+    return helpers.Point(x: 0, y: 0)

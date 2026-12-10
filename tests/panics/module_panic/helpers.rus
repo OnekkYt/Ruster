@@ -1,0 +1,4 @@
+# a panic inside a module reports the module's file and line
+fn third(xs: list[int]) -> int:
+    let n = xs.len()
+    return xs[2] + n

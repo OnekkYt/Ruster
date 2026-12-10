@@ -1,0 +1,5 @@
+# error: cannot find module 'nothere'
+use nothere
+
+fn main():
+    print(1)

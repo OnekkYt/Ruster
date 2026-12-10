@@ -70,7 +70,11 @@ fn run_program(path: &Path) -> (i32, String, String) {
 fn rus_files(dir: &str) -> Vec<PathBuf> {
     let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(dir);
     let mut v: Vec<PathBuf> = match std::fs::read_dir(d) {
-        Ok(rd) => rd.map(|e| e.unwrap().path()).filter(|p| p.extension().map_or(false, |e| e == "rus")).collect(),
+        // A subfolder is one multi-file test whose entry is its `main.rus`.
+        Ok(rd) => rd
+            .map(|e| e.unwrap().path())
+            .filter_map(|p| if p.is_dir() { Some(p.join("main.rus")) } else { p.extension().map_or(false, |e| e == "rus").then_some(p) })
+            .collect(),
         Err(_) => vec![], // missing folder = nothing to run
     };
     v.sort();
@@ -266,7 +270,7 @@ mod ir_tests {
         }
         f.push(Ret(None));
         let mut m = module(vec![f.finish()]);
-        m.rodata.push(("file_name".into(), ruster::runtime::lp(b"t.rus")));
+        m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
         ruster::runtime::add_runtime(&mut m, leak_check);
         m
     }
@@ -314,7 +318,7 @@ mod ir_tests {
         f.push(Call(None, "rt_dec".into(), vec![child]));
         f.push(Ret(None));
         let mut m = module(vec![f.finish(), d.finish()]);
-        m.rodata.push(("file_name".into(), ruster::runtime::lp(b"t.rus")));
+        m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
         ruster::runtime::add_runtime(&mut m, true);
         let (code, _, err) = run_elf(codegen::compile(&m, "_start"));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
@@ -345,4 +349,45 @@ fn deeply_nested_source_compiles() {
     let (code, err) = compile(&src);
     let _ = std::fs::remove_file(&src);
     assert_eq!((code, err.as_str()), (0, ""));
+}
+
+/// Write `files` (name, text) into a fresh temp folder and compile its `main.rus`; returns (folder, exit code, stderr).
+fn compile_project(tag: &str, files: &[(&str, &str)]) -> (PathBuf, i32, String) {
+    let dir = std::env::temp_dir().join(format!("ruster_proj_{}_{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (n, t) in files {
+        std::fs::write(dir.join(n), t).unwrap();
+    }
+    let (code, err) = compile(&dir.join("main.rus"));
+    let _ = std::fs::remove_dir_all(&dir);
+    (dir, code, err)
+}
+
+/// A compile error inside a module names the module's file.
+#[test]
+fn module_error_names_module_file() {
+    let (dir, code, err) = compile_project("moderr", &[
+        ("main.rus", "use bad\n\nfn main():\n    bad.f()\n"),
+        ("bad.rus", "fn f():\n    let x: int = \"s\"\n"),
+    ]);
+    let want = format!("{}:2:", dir.join("bad.rus").display());
+    assert_eq!(code, 1, "{err}");
+    assert!(err.starts_with(&want) && err.contains("error: expected int, found str"), "{err:?} vs {want:?}");
+    // a parse error too
+    let (dir, code, err) = compile_project("modparse", &[("main.rus", "use bad\n\nfn main():\n    print(1)\n"), ("bad.rus", "fn f(:\n")]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.starts_with(&format!("{}:1:", dir.join("bad.rus").display())), "{err:?}");
+}
+
+/// A module's own `use`s are private: the importer must `use` a module itself to name it.
+#[test]
+fn module_uses_are_private() {
+    let (_, code, err) = compile_project("modpriv", &[
+        ("main.rus", "use a\n\nfn main():\n    print(b.f())\n"),
+        ("a.rus", "use b\n\nfn g() -> int:\n    return b.f()\n"),
+        ("b.rus", "fn f() -> int:\n    return 1\n"),
+    ]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("unknown name 'b'"), "{err:?}");
 }

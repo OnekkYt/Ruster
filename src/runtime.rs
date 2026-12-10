@@ -145,17 +145,36 @@ fn rt_print_bool() -> Func {
     f.finish()
 }
 
-/// rt_panic(msg, line): `panic at <file>:<line>: <msg>\n` on stderr, exit 101.
+/// rt_panic(msg, loc): `panic at <file>:<line>: <msg>\n` on stderr, exit 101. `loc` is
+/// `(file index << 32) | line`; rodata `file_names` holds the length-prefixed names back to back.
 fn rt_panic() -> Func {
     let mut f = FnBuilder::new("rt_panic", 2);
-    let (msg, line) = (f.param(0), f.param(1));
+    let (msg, loc) = (f.param(0), f.param(1));
     let (fd, zero) = (k(&mut f, 2), k(&mut f, 0));
     let write = |f: &mut FnBuilder, p: V| f.push(Call(None, "rt_write".into(), vec![fd, p]));
     let sym = |f: &mut FnBuilder, n: &str| { let p = f.vreg(); f.push(AddrData(p, n.into())); p };
-    for n in ["panic_pre", "file_name", "str_colon"] {
-        let p = sym(&mut f, n);
-        write(&mut f, p);
-    }
+    let p = sym(&mut f, "panic_pre");
+    write(&mut f, p);
+    let (c32, mask, eight, one) = (k(&mut f, 32), k(&mut f, 0xffff_ffff), k(&mut f, 8), k(&mut f, 1));
+    let idx = bin(&mut f, BinOp::Shr, loc, c32);
+    let line = bin(&mut f, BinOp::And, loc, mask);
+    let name = sym(&mut f, "file_names");
+    let (head, skip, found) = (f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head); // skip `idx` names
+    let more = cmp(&mut f, Cond::Ne, idx, zero);
+    f.push(Branch(more, skip, found));
+    f.switch_to(skip);
+    let len = f.vreg();
+    f.push(Load(len, name, 0));
+    f.push(Bin(BinOp::Add, name, name, len));
+    f.push(Bin(BinOp::Add, name, name, eight));
+    f.push(Bin(BinOp::Sub, idx, idx, one));
+    f.push(Jump(head));
+    f.switch_to(found);
+    write(&mut f, name);
+    let p = sym(&mut f, "str_colon");
+    write(&mut f, p);
     f.push(Call(None, "rt_write_int".into(), vec![fd, line, zero]));
     let p = sym(&mut f, "str_colon_sp");
     write(&mut f, p);

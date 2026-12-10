@@ -1,16 +1,13 @@
-use ruster::{codegen, error::CompileError, lexer, lower, parser, types};
+use ruster::{codegen, error::CompileError, lower, modules, types};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::exit;
 
-fn front(file: &str) -> Result<ruster::ast::Program, CompileError> {
-    let src = std::fs::read_to_string(file).unwrap_or_else(|e| {
-        eprintln!("{}: cannot read: {}", file, e);
-        exit(1)
-    });
-    let prog = parser::parse(&lexer::lex(&src)?)?;
-    types::check(&prog)?;
-    Ok(prog)
+/// The checked program and its file names, or an error and the file it is in.
+fn front(file: &str) -> Result<(ruster::ast::Program, Vec<String>), (String, CompileError)> {
+    let (prog, files) = modules::load(std::path::Path::new(file))?;
+    types::check(&prog).map_err(|(i, e)| (files[i].clone(), e))?;
+    Ok((prog, files))
 }
 
 fn main() {
@@ -36,11 +33,14 @@ fn real_main() {
         }
     }
     let Some(file) = file else { usage() };
-    let prog = front(&file).unwrap_or_else(|e| {
-        eprintln!("{}:{}:{}: error: {}", file, e.line, e.col, e.msg);
+    let (prog, files) = front(&file).unwrap_or_else(|(f, e)| {
+        match e.line {
+            0 => eprintln!("{}: {}", f, e.msg), // not about a position, e.g. an unreadable file
+            _ => eprintln!("{}:{}:{}: error: {}", f, e.line, e.col, e.msg),
+        }
         exit(1)
     });
-    let bin = codegen::compile(&lower::lower(&prog, &file, leak), "_start");
+    let bin = codegen::compile(&lower::lower(&prog, &files, leak), "_start");
     let run = cmd == "run";
     let keep = out.is_some();
     let out = match out {

@@ -23,7 +23,7 @@ pub struct Token {
 
 const KEYWORDS: &[&str] = &[
     "fn", "struct", "let", "var", "if", "elif", "else", "while", "for", "in", "return", "break",
-    "continue", "and", "or", "not", "true", "false", "enum", "match", "none", "some", "try", "ok", "err",
+    "continue", "and", "or", "not", "true", "false", "enum", "match", "none", "some", "try", "ok", "err", "use",
 ];
 // Longest first, so `..` beats `.`, `->` beats `-`, `==` beats `=`.
 const OPS: &[&str] = &[

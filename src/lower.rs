@@ -6,9 +6,10 @@ use crate::types::Type;
 use crate::x86::Cond;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
+/// `files`: source file names, indexed by a declaration's `file`; panics report them.
+pub fn lower(prog: &Program, files: &[String], leak_check: bool) -> Module {
     let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
-    m.rodata.push(("file_name".into(), lp(file.as_bytes())));
+    m.rodata.push(("file_names".into(), files.iter().flat_map(|f| lp(f.as_bytes())).collect()));
     for (n, s) in [
         ("msg_overflow", "integer overflow"),
         ("msg_divzero", "division by zero"),
@@ -63,11 +64,11 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
     let mut out = Out::default();
     for f in &prog.fns {
         let u = format!("u_{}", f.name);
-        let func = Cx::new(prog, &mut out, &u, 0, &f.params, &f.ret, &f.body).func(&f.body);
+        let func = Cx::new(prog, &mut out, &u, f.file as u32, 0, &f.params, &f.ret, &f.body).func(&f.body);
         m.funcs.push(func);
         // `f` used as a value: an immortal closure whose code ignores the closure arg and calls `f`.
-        // (`.` cannot appear in a user name, so the wrapper never clashes with another `u_<fn>`.)
-        let (n, wrapper, clo) = (f.params.len() as u32, format!("u_{}.clo", f.name), format!("clo_{}", f.name));
+        // (`#` cannot appear in a name, so the wrapper never clashes with another `u_<fn>`.)
+        let (n, wrapper, clo) = (f.params.len() as u32, format!("u_{}#clo", f.name), format!("clo_{}", f.name));
         let mut w = FnBuilder::new(&wrapper, n + 1);
         let args = (1..=n).map(|i| w.param(i)).collect();
         let r = f.ret.is_some().then(|| w.vreg());
@@ -258,6 +259,8 @@ struct Cx<'a> {
     captured: HashSet<String>,
     /// Variable slots that hold a box rather than the value.
     boxes: HashSet<V>,
+    /// Source file index, for panic locations.
+    file: u32,
 }
 
 #[derive(Default)]
@@ -279,11 +282,11 @@ fn vty(e: &Expr) -> Type {
 
 impl<'a> Cx<'a> {
     /// Start IR function `name` for a body with `params`, after `extra` leading params (a closure's own object).
-    fn new(prog: &'a Program, out: &'a mut Out, name: &str, extra: u32, params: &[(String, TypeExpr)], ret: &Option<TypeExpr>, body: &[Stmt]) -> Cx<'a> {
+    fn new(prog: &'a Program, out: &'a mut Out, name: &str, file: u32, extra: u32, params: &[(String, TypeExpr)], ret: &Option<TypeExpr>, body: &[Stmt]) -> Cx<'a> {
         let f = FnBuilder::new(name, extra + params.len() as u32);
         let ok_void = matches!(ret, Some(TypeExpr::Result(t)) if **t == TypeExpr::Void);
         let captured = scan(params, body).captured;
-        let mut cx = Cx { prog, f, cur: 0, scopes: vec![Scope::default()], loops: vec![], out, ok_void, captured, boxes: HashSet::new() };
+        let mut cx = Cx { prog, f, cur: 0, scopes: vec![Scope::default()], loops: vec![], out, ok_void, captured, boxes: HashSet::new(), file };
         for (i, (n, t)) in params.iter().enumerate() {
             // Args are moved in: the callee owns its ref params.
             let is_ref = crate::types::resolve(prog, t).expect("checker resolved param types").is_ref();
@@ -376,11 +379,16 @@ impl<'a> Cx<'a> {
     /// Continue emitting in a fresh unreachable block (after return/break/continue).
     fn dead_block(&mut self) { let b = self.f.block(); self.goto(b); }
 
+    /// Panic location of `line` in this function's file, as `rt_panic` takes it.
+    fn loc(&mut self, line: u32) -> V {
+        self.konst(((self.file as i64) << 32) | line as i64)
+    }
+
     /// New block that panics with `msg` (a rodata symbol) at `line`; the current block is unchanged.
     fn panic_block(&mut self, msg: &str, line: u32) -> BlockId {
         let (saved, b) = (self.cur, self.f.block());
         self.goto(b);
-        let (p, l) = (self.f.vreg(), self.konst(line as i64));
+        let (p, l) = (self.f.vreg(), self.loc(line));
         self.push(AddrData(p, msg.into()));
         self.push(Call(None, "rt_panic".into(), vec![p, l]));
         self.push(Jump(b)); // rt_panic never returns
@@ -496,7 +504,7 @@ impl<'a> Cx<'a> {
                         let mark = self.mark();
                         let pv = if op.is_none() { Some(self.val_held(value)) } else { None }; // plain `=`: value first
                         let (l, iv) = (self.val_held(x), self.val(i)); // base and index evaluated once
-                        let line = self.konst(s.line as i64);
+                        let line = self.loc(s.line);
                         let v = match op {
                             None => pv.unwrap(),
                             Some(op) => {
@@ -585,7 +593,7 @@ impl<'a> Cx<'a> {
                 let c = self.cmp(Cond::L, i, n);
                 self.push(Branch(c, bod, done));
                 self.goto(bod);
-                let line = self.konst(s.line as i64);
+                let line = self.loc(s.line);
                 let x = self.call("rt_list_get", vec![l, i, line]);
                 if elem_ref { self.inc(x); }
                 self.scopes.push(Scope::default());
@@ -796,7 +804,7 @@ impl<'a> Cx<'a> {
         let caps: Vec<(String, V)> = scan(params, body).free.into_iter().filter_map(|n| self.local(&n).map(|v| (n, v))).collect();
         let name = format!("closure_{}", self.out.closures);
         self.out.closures += 1;
-        let mut cx = Cx::new(self.prog, &mut *self.out, &name, 1, params, ret, body);
+        let mut cx = Cx::new(self.prog, &mut *self.out, &name, self.file, 1, params, ret, body);
         let me = cx.f.param(0); // the closure object, borrowed by the call
         for (i, (n, _)) in caps.iter().enumerate() {
             let b = cx.f.vreg(); // borrowed: the closure object keeps the box alive
@@ -897,7 +905,7 @@ impl<'a> Cx<'a> {
         self.push(Load(m, er, 16));
         let pre = self.strlit("called unwrap on an error: ");
         let s = self.call("rt_str_concat", vec![pre, m]);
-        let (c16, l) = (self.konst(16), self.konst(line as i64));
+        let (c16, l) = (self.konst(16), self.loc(line));
         let msg = self.bin(BinOp::Add, s, c16); // rt_panic takes the length-prefixed bytes
         self.push(Call(None, "rt_panic".into(), vec![msg, l]));
         self.push(Jump(b)); // rt_panic never returns
@@ -1117,7 +1125,7 @@ impl<'a> Cx<'a> {
                 let mut parts = vec![&**recv];
                 parts.extend(args);
                 let vs = self.vals(&parts);
-                let line = self.konst(e.line as i64);
+                let line = self.loc(e.line);
                 let r = match name.as_str() {
                     "slice" => self.call("rt_str_slice", vec![vs[0], vs[1], vs[2], line]),
                     "split" => self.call("rt_str_split", vec![vs[0], vs[1], line]),
@@ -1147,7 +1155,7 @@ impl<'a> Cx<'a> {
                         Some(r)
                     }
                     "slice" => {
-                        let line = self.konst(e.line as i64);
+                        let line = self.loc(e.line);
                         Some(self.call("rt_list_slice", vec![l, vs[1], vs[2], line]))
                     }
                     "contains" => {
@@ -1159,7 +1167,7 @@ impl<'a> Cx<'a> {
                     }
                     "len" => Some(self.call("rt_list_len", vec![l])),
                     "pop" => {
-                        let line = self.konst(e.line as i64);
+                        let line = self.loc(e.line);
                         Some(self.call("rt_list_pop", vec![l, line])) // the element moves out to us
                     }
                     "push" => {
@@ -1210,7 +1218,7 @@ impl<'a> Cx<'a> {
                 r
             }
             ExprKind::Index(x, i) => {
-                let (v, line) = (self.vals(&[x, i]), self.konst(e.line as i64));
+                let (v, line) = (self.vals(&[x, i]), self.loc(e.line));
                 let (l, iv) = (v[0], v[1]);
                 let v = self.call("rt_list_get", vec![l, iv, line]);
                 if ty(e).is_ref() { self.inc(v); } // before the list may go

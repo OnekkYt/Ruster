@@ -1,0 +1,5 @@
+# panic: helpers.rus:4: index out of bounds
+use helpers
+
+fn main():
+    print(helpers.third([1, 2]))

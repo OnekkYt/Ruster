@@ -44,18 +44,36 @@ struct C<'a> {
     scopes: Vec<HashMap<String, (Type, bool, bool)>>,
     ret: Type,
     loops: usize,
+    /// Source file of the declaration being checked: errors are reported in it.
+    file: usize,
+    /// `m.` while checking module `m`'s items, else empty.
+    prefix: String,
 }
 
-/// Type-check `prog`, filling `Expr.ty` on every expression.
-pub fn check(prog: &Program) -> R<()> {
-    let mut c = C { prog, structs: vec![], enums: vec![], fns: HashMap::new(), scopes: vec![], ret: Type::Void, loops: 0 };
+/// Type-check `prog`, filling `Expr.ty` on every expression. An error comes with its file index.
+pub fn check(prog: &Program) -> Result<(), (usize, CompileError)> {
+    let mut c = C {
+        prog, structs: vec![], enums: vec![], fns: HashMap::new(), scopes: vec![], ret: Type::Void, loops: 0,
+        file: 0, prefix: String::new(),
+    };
+    decls(&mut c, prog).map_err(|e| (c.file, e))
+}
+
+/// `m.` for an item `m.name` of module `m`; empty for an entry-file item.
+fn prefix_of(name: &str) -> String {
+    name.rsplit_once('.').map_or(String::new(), |(m, _)| format!("{m}."))
+}
+
+fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
     // Register all struct names first so fields may refer to any struct (via list or directly).
     for (i, s) in prog.structs.iter().enumerate() {
+        c.file = s.file;
         if prog.structs[..i].iter().any(|o| o.name == s.name) {
             return err(s.line, s.col, format!("duplicate struct '{}'", s.name));
         }
     }
     for s in &prog.structs {
+        c.file = s.file;
         let mut fs: Vec<(String, Type)> = vec![];
         for (n, t) in &s.fields {
             if fs.iter().any(|(m, _)| m == n) {
@@ -66,11 +84,13 @@ pub fn check(prog: &Program) -> R<()> {
         c.structs.push(fs);
     }
     for (i, e) in prog.enums.iter().enumerate() {
+        c.file = e.file;
         if prog.enums[..i].iter().any(|o| o.name == e.name) || prog.structs.iter().any(|o| o.name == e.name) {
             return err(e.line, e.col, format!("duplicate enum '{}'", e.name));
         }
     }
     for e in &prog.enums {
+        c.file = e.file;
         let mut vs: Vec<(String, Vec<(String, Type)>)> = vec![];
         for (v, fields) in &e.variants {
             if vs.iter().any(|(w, _)| w == v) {
@@ -102,6 +122,7 @@ pub fn check(prog: &Program) -> R<()> {
             };
             for j in fields.into_iter().filter_map(direct) {
                 if j == i {
+                    c.file = if i < ns { prog.structs[i].file } else { prog.enums[i - ns].file };
                     return if i < ns {
                         err(prog.structs[i].line, prog.structs[i].col, format!("struct '{}' contains itself", prog.structs[i].name))
                     } else {
@@ -114,8 +135,10 @@ pub fn check(prog: &Program) -> R<()> {
         }
     }
     for f in &prog.fns {
-        if f.name == "print" || f.name == "error" {
-            return err(f.line, f.col, format!("'{}' is a built-in function", f.name));
+        c.file = f.file;
+        let short = &f.name[prefix_of(&f.name).len()..];
+        if short == "print" || short == "error" {
+            return err(f.line, f.col, format!("'{}' is a built-in function", short));
         }
         if c.fns.contains_key(f.name.as_str()) {
             return err(f.line, f.col, format!("duplicate function '{}'", f.name));
@@ -127,6 +150,7 @@ pub fn check(prog: &Program) -> R<()> {
         let ret = match &f.ret { Some(t) => c.resolve(t, f.line, f.col)?, None => Type::Void };
         c.fns.insert(&f.name, (ps, ret));
     }
+    c.file = 0;
     match prog.fns.iter().find(|f| f.name == "main") {
         None => return err(1, 1, "missing fn main"),
         Some(f) if !f.params.is_empty() || f.ret.is_some() => {
@@ -267,6 +291,8 @@ impl<'a> C<'a> {
 
     fn func(&mut self, f: &FnDecl) -> R<()> {
         let (ps, ret) = self.fns[f.name.as_str()].clone();
+        self.file = f.file;
+        self.prefix = prefix_of(&f.name);
         self.ret = ret.clone();
         self.loops = 0;
         let mut scope = HashMap::new();
@@ -472,9 +498,16 @@ impl<'a> C<'a> {
         Ok(())
     }
 
-    /// Variables may not reuse an enum's name (`Name.Variant` would be ambiguous).
+    /// Variables may not reuse the name of an enum or a used module of their file (`Name.x` would be ambiguous).
     fn not_enum(&self, n: &str, l: u32, c: u32) -> R<()> {
-        if self.prog.enums.iter().any(|e| e.name == n) { err(l, c, format!("'{}' is an enum name", n)) } else { Ok(()) }
+        let own = format!("{}{}", self.prefix, n);
+        if self.prog.enums.iter().any(|e| e.name == own) {
+            err(l, c, format!("'{}' is an enum name", n))
+        } else if self.prog.uses[self.file].iter().any(|m| m == n) {
+            err(l, c, format!("'{}' is a module name", n))
+        } else {
+            Ok(())
+        }
     }
 
     /// Check `args` against param types `ps`.
@@ -710,7 +743,7 @@ impl<'a> C<'a> {
                 scopes.push(scope);
                 let mut sub = C {
                     prog: self.prog, structs: self.structs.clone(), enums: self.enums.clone(), fns: self.fns.clone(),
-                    scopes, ret: rt.clone(), loops: 0,
+                    scopes, ret: rt.clone(), loops: 0, file: self.file, prefix: self.prefix.clone(),
                 };
                 sub.block(body)?;
                 if rt != Type::Void && rt != ok_void() && !terminates(body) {

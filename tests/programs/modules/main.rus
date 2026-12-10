@@ -1,0 +1,25 @@
+# Modules: qualified access to a used file's struct, enum and fns (helpers uses util, util uses helpers).
+use helpers
+use io
+
+fn area(s: helpers.Shape) -> float:
+    match s:
+        Circle(r): return 3.0 * r * r
+        Rect(w, h): return w * h
+        Empty: return 0.0
+
+fn main():
+    let p: helpers.Point = helpers.Point(x: 3, y: 4)
+    print(helpers.dist2(p))
+    print(helpers.greet("bob"))
+    let shapes: list[helpers.Shape] = [helpers.Shape.Circle(r: 1.0), helpers.Shape.Rect(w: 2.0, h: 3.0), helpers.Shape.Empty]
+    for s in shapes:
+        print(area(s))
+    print(helpers.describe(shapes[1]))
+    let f: fn(int) -> int = helpers.double
+    print(f(21))
+    print(helpers.quad(5))
+    print(helpers.apply_local(5))
+    let q = helpers.origin()
+    print(q.x + q.y)
+    print(area(helpers.unit()))

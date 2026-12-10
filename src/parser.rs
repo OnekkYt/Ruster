@@ -10,22 +10,38 @@ struct P<'a> {
     i: usize,
     /// Names declared by `enum`; only these make `Name.Variant` an enum literal.
     enums: Vec<String>,
+    /// Modules this file `use`s: `m.name` is a qualified name.
+    modules: Vec<String>,
     /// Parsing a closure body written on the header's line: its statement ends before `,` `)` `]` `}`
     /// or the line end, which belong to the enclosing code.
     inline: bool,
 }
 
-pub fn parse(tokens: &[Token]) -> R<Program> {
-    let enums = tokens.windows(2).filter_map(|w| match (&w[0].tok, &w[1].tok) {
+/// Names declared by `enum` in a file.
+pub fn enum_names(tokens: &[Token]) -> Vec<String> {
+    tokens.windows(2).filter_map(|w| match (&w[0].tok, &w[1].tok) {
         (Tok::Kw("enum"), Tok::Ident(n)) => Some(n.clone()),
         _ => None,
-    }).collect();
-    let mut p = P { t: tokens, i: 0, enums, inline: false };
-    let mut prog = Program { structs: vec![], enums: vec![], fns: vec![] };
+    }).collect()
+}
+
+/// The `use name` lines at the top of a file: (name, line, col of `use`).
+pub fn uses(tokens: &[Token]) -> R<Vec<(String, u32, u32)>> {
+    P { t: tokens, i: 0, enums: vec![], modules: vec![], inline: false }.use_header()
+}
+
+/// Parse one file; `module_enums` are the qualified enum names (`m.Shape`) of the modules it uses.
+pub fn parse(tokens: &[Token], module_enums: &[String]) -> R<Program> {
+    let mut enums = enum_names(tokens);
+    enums.extend_from_slice(module_enums);
+    let mut p = P { t: tokens, i: 0, enums, modules: vec![], inline: false };
+    p.modules = p.use_header()?.into_iter().map(|(n, ..)| n).collect();
+    let mut prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![p.modules.clone()] };
     loop {
         match p.peek().clone() {
             Tok::Eof => return Ok(prog),
             Tok::Newline => p.i += 1,
+            Tok::Kw("use") => return p.use_not_top(),
             Tok::Kw("struct") => prog.structs.push(p.struct_decl()?),
             Tok::Kw("enum") => prog.enums.push(p.enum_decl()?),
             Tok::Kw("fn") => prog.fns.push(p.fn_decl()?),
@@ -39,6 +55,32 @@ fn mk(kind: ExprKind, line: u32, col: u32) -> Expr {
 }
 
 impl<'a> P<'a> {
+    fn use_header(&mut self) -> R<Vec<(String, u32, u32)>> {
+        let mut v = vec![];
+        loop {
+            let (line, col) = self.pos();
+            if self.eat_kw("use") {
+                let n = self.ident()?;
+                self.newline()?;
+                v.push((n, line, col));
+            } else if *self.peek() == Tok::Newline {
+                self.i += 1;
+            } else {
+                return Ok(v);
+            }
+        }
+    }
+    fn use_not_top<T>(&self) -> R<T> {
+        let (l, c) = self.pos();
+        err(l, c, "use must be at the top of the file")
+    }
+    /// `m.name` after the name `n` of a used module `m`; any other name as is.
+    fn qualified(&mut self, n: String) -> R<String> {
+        if self.modules.contains(&n) && self.eat_op(".") {
+            return Ok(format!("{}.{}", n, self.ident()?));
+        }
+        Ok(n)
+    }
     fn peek(&self) -> &Tok {
         // The lexer always ends with Eof; clamp so we never run past it.
         &self.t[self.i.min(self.t.len() - 1)].tok
@@ -114,6 +156,7 @@ impl<'a> P<'a> {
             return Ok(TypeExpr::Fn(ps, self.ret_type()?.map(Box::new)));
         }
         let n = self.ident()?;
+        let n = self.qualified(n)?;
         let mut t = if n == "list" && self.eat_op("[") {
             let t = self.type_expr()?;
             self.expect_op("]")?;
@@ -153,7 +196,7 @@ impl<'a> P<'a> {
             self.newline()?;
         }
         self.eat_dedent();
-        Ok(StructDecl { name, fields, line, col })
+        Ok(StructDecl { name, fields, line, col, file: 0 })
     }
 
     fn enum_decl(&mut self) -> R<EnumDecl> {
@@ -180,7 +223,7 @@ impl<'a> P<'a> {
             self.newline()?;
         }
         self.eat_dedent();
-        Ok(EnumDecl { name, variants, line, col })
+        Ok(EnumDecl { name, variants, line, col, file: 0 })
     }
 
     fn eat_dedent(&mut self) {
@@ -193,7 +236,7 @@ impl<'a> P<'a> {
         let name = self.ident()?;
         let (params, ret) = self.signature()?;
         let body = self.block()?;
-        Ok(FnDecl { name, params, ret, body, line, col })
+        Ok(FnDecl { name, params, ret, body, line, col, file: 0 })
     }
 
     /// `(name: T, ...)` and an optional `-> T` / `-> !`.
@@ -329,6 +372,7 @@ impl<'a> P<'a> {
                 self.newline()?;
                 StmtKind::Return(v)
             }
+            Tok::Kw("use") => return self.use_not_top(),
             Tok::Kw("break") => { self.i += 1; self.newline()?; StmtKind::Break }
             Tok::Kw("continue") => { self.i += 1; self.newline()?; StmtKind::Continue }
             _ => {
@@ -567,7 +611,8 @@ impl<'a> P<'a> {
             }
             Tok::Ident(name) => {
                 self.i += 1;
-                let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
+                let name = self.qualified(name)?;
+                let upper = name.rsplit('.').next().unwrap().starts_with(|c: char| c.is_ascii_uppercase());
                 if self.enums.contains(&name) && self.is_op(".") && matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Ident(_))) {
                     self.i += 1;
                     let variant = self.ident()?;
@@ -628,7 +673,7 @@ mod tests {
     use crate::lexer::lex;
 
     fn p(src: &str) -> R<Program> {
-        parse(&lex(src)?)
+        parse(&lex(src)?, &[])
     }
     fn body(src: &str) -> Vec<Stmt> {
         p(&format!("fn main():\n    {}\n", src)).unwrap().fns.remove(0).body
