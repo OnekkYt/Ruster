@@ -1,0 +1,4 @@
+# error: :4:9: error: cannot assign to 'x'
+fn main():
+    for x in [1, 2]:
+        x = 3

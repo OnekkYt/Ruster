@@ -319,3 +319,29 @@ mod ir_tests {
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
     }
 }
+
+/// A source without `.rus` and no `-o` must not be overwritten by the binary.
+#[test]
+fn build_without_rus_suffix_is_refused() {
+    let src = std::env::temp_dir().join(format!("ruster_noext_{}", std::process::id()));
+    let text = "fn main():\n    print(1)\n";
+    std::fs::write(&src, text).unwrap();
+    let r = ruster(&["build", src.to_str().unwrap()]);
+    let after = std::fs::read_to_string(&src);
+    let _ = std::fs::remove_file(&src);
+    assert_eq!(r.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("expected a .rus file (or pass -o)"));
+    assert_eq!(after.unwrap(), text);
+}
+
+/// Very deep expressions must not overflow the compiler's own stack.
+#[test]
+fn deeply_nested_source_compiles() {
+    let src = std::env::temp_dir().join(format!("ruster_deep_{}.rus", std::process::id()));
+    let n = 5000;
+    let text = format!("fn main():\n    print({}1{})\n", "(".repeat(n), ")".repeat(n));
+    std::fs::write(&src, text).unwrap();
+    let (code, err) = compile(&src);
+    let _ = std::fs::remove_file(&src);
+    assert_eq!((code, err.as_str()), (0, ""));
+}

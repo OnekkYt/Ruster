@@ -24,7 +24,7 @@
 - Freeing is **iterative** (no recursion), so long chains never overflow the stack.
 - Startup target for console hello world: < 10 ms, a few MB RAM.
 
-**Deferred to M2 (spec items not in this milestone):** `weak` fields and the weak count, `copy(x)`, enums, `T?`, `T!`/`try`, `match`, maps, closures (and the `fn(...):`-in-brackets lexer rule), modules/`use`, `fs`, `read_line`, `str` methods beyond `len`/`+`/`==`.
+**Deferred to M2 (spec items not in this milestone):** `float`, list `slice`/`contains`/`join`, `weak` fields and the weak count, `copy(x)`, enums, `T?`, `T!`/`try`, `match`, maps, closures (and the `fn(...):`-in-brackets lexer rule), modules/`use`, `fs`, `read_line`, `str` methods beyond `len`/`+`/`==`.
 
 ## Review Focus
 

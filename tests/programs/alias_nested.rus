@@ -1,0 +1,50 @@
+struct Node:
+    name: str
+    kids: list[Node]
+
+struct Box:
+    n: Node
+
+fn mk(s: str) -> Node:
+    return Node(name: s, kids: [])
+
+fn swap(a: Box, b: Box):
+    let t = a.n
+    a.n = b.n
+    b.n = t
+
+fn steal(b: Box, n: Node) -> str:
+    b.n = mk("other")
+    return n.name + "!"
+
+fn main():
+    let b = Box(n: mk("root"))
+    b.n.kids.push(mk("k1"))
+    b.n.kids.push(mk("k2"))
+    print(steal(b, b.n))
+    let c = Box(n: mk("c"))
+    swap(b, c)
+    print(b.n.name)
+    print(c.n.name)
+    swap(b, b)
+    print(b.n.name)
+    b.n = b.n
+    print(b.n.name)
+    var xs: list[list[str]] = [["a", "b"], ["c"]]
+    xs[0] = xs[0]
+    xs[0][1] = xs[1][0] + xs[0][1]
+    xs[1].push(xs[0].pop())
+    print(xs[1][1])
+    for l in xs:
+        xs = [["z"]]
+        for s in l:
+            print(s)
+    print(xs[0][0])
+    var s = "a"
+    s = s
+    s += s + s
+    print(s)
+    var ys = [1, 2, 3]
+    ys[0] += ys.pop()
+    print(ys[0])
+    print(ys.len())

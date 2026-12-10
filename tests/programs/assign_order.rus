@@ -1,0 +1,22 @@
+# plain `=` evaluates the value first, then the target base and index
+struct D:
+    items: list[int]
+
+fn g(d: D) -> int:
+    d.items = [0, 0]
+    return 7
+
+fn tick(c: list[int]) -> int:
+    c[0] += 1
+    return c[0]
+
+fn main():
+    let d = D(items: [1, 2])
+    d.items[0] = g(d)
+    print(d.items[0])
+    let c = [0]
+    let xs = [0, 0, 0]
+    xs[tick(c)] = tick(c) * 10
+    print(xs[0])
+    print(xs[1])
+    print(xs[2])

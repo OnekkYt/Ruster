@@ -14,6 +14,11 @@ fn front(file: &str) -> Result<ruster::ast::Program, CompileError> {
 }
 
 fn main() {
+    // Deeply nested sources recurse deeply in the parser and checker.
+    std::thread::Builder::new().stack_size(256 << 20).spawn(real_main).unwrap().join().unwrap();
+}
+
+fn real_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
         eprintln!("usage: ruster build|run <file.rus> [-o <out>] [--leak-check]");
@@ -41,7 +46,13 @@ fn main() {
     let out = match out {
         Some(o) => o,
         None if run => std::env::temp_dir().join(format!("ruster_run_{}", std::process::id())).to_string_lossy().into_owned(),
-        None => file.strip_suffix(".rus").unwrap_or(&file).to_string(),
+        None => match file.strip_suffix(".rus") {
+            Some(b) => b.to_string(),
+            None => {
+                eprintln!("{}: expected a .rus file (or pass -o)", file);
+                exit(1)
+            }
+        },
     };
     let write = std::fs::write(&out, bin)
         .and_then(|_| std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)));

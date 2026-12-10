@@ -1,0 +1,18 @@
+fn hi():
+    print(1)
+
+fn pass_through():
+    return hi()
+
+fn pr():
+    return print(2)
+
+fn push_it(xs: list[int]):
+    return xs.push(3)
+
+fn main():
+    pass_through()
+    pr()
+    let xs: list[int] = []
+    push_it(xs)
+    print(xs[0])

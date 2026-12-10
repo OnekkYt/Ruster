@@ -179,10 +179,26 @@ const FREED: i64 = i64::MIN;
 fn mmap(f: &mut FnBuilder, len: V) -> V {
     let (nr, z, prot, flags, fd, r) = (k(f, 9), k(f, 0), k(f, 3), k(f, 0x22), k(f, -1), f.vreg());
     f.push(Syscall(r, vec![nr, z, len, prot, flags, fd, z]));
+    // Failure is -errno; real addresses are positive in user space.
+    let (oom, ok, neg) = (f.block(), f.block(), cmp(f, Cond::L, r, z));
+    f.push(Branch(neg, oom, ok));
+    f.switch_to(oom);
+    f.push(Call(None, "rt_oom".into(), vec![]));
+    f.push(Jump(oom)); // rt_oom never returns
+    f.switch_to(ok);
     r
 }
 
-/// shortcut: mmap failure (out of memory) is not checked; add an `out of memory` panic when it matters.
+/// `panic: out of memory` on stderr, exit 101 (no source location, like stack overflow).
+fn rt_oom() -> Func {
+    let mut f = FnBuilder::new("rt_oom", 0);
+    let (fd, p) = (k(&mut f, 2), data(&mut f, "msg_oom"));
+    f.push(Call(None, "rt_write".into(), vec![fd, p]));
+    exit_group(&mut f, 101);
+    f.push(Ret(None));
+    f.finish()
+}
+
 fn rt_mem_alloc(leak_check: bool) -> Func {
     let mut f = FnBuilder::new("rt_mem_alloc", 1);
     let n = f.param(0);
@@ -545,6 +561,8 @@ fn rt_list_new() -> Func {
         let l = call(&mut f, "rt_alloc", vec![size, d]);
         let bytes = bin(&mut f, BinOp::Shl, c, three);
         let buf = call(&mut f, "rt_mem_alloc", vec![bytes]);
+        let zero = k(&mut f, 0);
+        f.push(Store(l, 16, zero));
         f.push(Store(l, 24, c));
         f.push(Store(l, 32, buf));
         f.push(Ret(Some(l)));
@@ -728,7 +746,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     exit_group(&mut s, 0);
     s.push(Ret(None)); // unreachable: exit_group never returns
     m.funcs.extend([
-        s.finish(), rt_overflow_handler(), rt_sigreturn_stub(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
+        s.finish(), rt_oom(), rt_overflow_handler(), rt_sigreturn_stub(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
@@ -742,6 +760,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         ("str_true", b"true\n"),
         ("str_false", b"false\n"),
         ("msg_stack_overflow", b"panic: stack overflow\n"),
+        ("msg_oom", b"panic: out of memory\n"),
         ("msg_uaf", b"use after free (compiler bug)"),
         ("msg_bounds", b"index out of bounds"),
         ("msg_pop_empty", b"pop from empty list"),

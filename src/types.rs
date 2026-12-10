@@ -25,8 +25,8 @@ struct C<'a> {
     prog: &'a Program,
     structs: Vec<Vec<(String, Type)>>,
     fns: HashMap<&'a str, (Vec<Type>, Type)>,
-    /// Block scopes: name -> (type, mutable).
-    scopes: Vec<HashMap<String, (Type, bool)>>,
+    /// Block scopes: name -> (type, mutable, declared by let).
+    scopes: Vec<HashMap<String, (Type, bool, bool)>>,
     ret: Type,
     loops: usize,
 }
@@ -139,7 +139,7 @@ impl<'a> C<'a> {
         self.loops = 0;
         let mut scope = HashMap::new();
         for ((n, _), t) in f.params.iter().zip(ps) {
-            scope.insert(n.clone(), (t, false));
+            scope.insert(n.clone(), (t, false, false));
         }
         self.scopes = vec![scope];
         self.block(&f.body)?;
@@ -160,7 +160,7 @@ impl<'a> C<'a> {
 
     /// Check `b` as a loop body with `var` (immutable) bound to `t`.
     fn loop_body(&mut self, var: &str, t: Type, b: &[Stmt]) -> R<()> {
-        self.scopes.push(HashMap::from([(var.to_string(), (t, false))]));
+        self.scopes.push(HashMap::from([(var.to_string(), (t, false, false))]));
         self.loops += 1;
         let r = self.block(b);
         self.loops -= 1;
@@ -168,7 +168,7 @@ impl<'a> C<'a> {
         r
     }
 
-    fn lookup(&self, n: &str) -> Option<&(Type, bool)> {
+    fn lookup(&self, n: &str) -> Option<&(Type, bool, bool)> {
         self.scopes.iter().rev().find_map(|s| s.get(n))
     }
 
@@ -181,12 +181,13 @@ impl<'a> C<'a> {
                 if vt == Type::Void {
                     return err(value.line, value.col, "cannot bind a void value");
                 }
-                self.scopes.last_mut().unwrap().insert(name.clone(), (vt, *mutable));
+                self.scopes.last_mut().unwrap().insert(name.clone(), (vt, *mutable, true));
             }
             StmtKind::Assign { target, op, value } => {
                 if let ExprKind::Name(n) = &target.kind {
                     match self.lookup(n) {
-                        Some((_, false)) => return err(s.line, s.col, format!("cannot assign to let variable '{}'", n)),
+                        Some((_, false, true)) => return err(s.line, s.col, format!("cannot assign to let variable '{}'", n)),
+                        Some((_, false, false)) => return err(s.line, s.col, format!("cannot assign to '{}'", n)),
                         None => return err(target.line, target.col, format!("unknown name '{}'", n)),
                         _ => {}
                     }
@@ -267,7 +268,7 @@ impl<'a> C<'a> {
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
             ExprKind::Name(n) => match self.lookup(n) {
-                Some((t, _)) => t.clone(),
+                Some((t, ..)) => t.clone(),
                 None => return err(l, c, format!("unknown name '{}'", n)),
             },
             ExprKind::List(items) => {

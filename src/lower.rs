@@ -193,9 +193,10 @@ impl<'a> Cx<'a> {
                     }
                     ExprKind::Field(x, f) => {
                         let off = field_off(self.prog, struct_index(x), f);
+                        let pv = if op.is_none() { Some(self.val(value)) } else { None }; // plain `=`: value first
                         let o = self.val(x); // base evaluated once
                         let v = match op {
-                            None => self.val(value),
+                            None => pv.unwrap(),
                             Some(op) => {
                                 let cur = self.f.vreg();
                                 self.push(Load(cur, o, off));
@@ -209,10 +210,11 @@ impl<'a> Cx<'a> {
                         self.dec(o);
                     }
                     ExprKind::Index(x, i) => {
+                        let pv = if op.is_none() { Some(self.val(value)) } else { None }; // plain `=`: value first
                         let (l, iv) = (self.val(x), self.val(i)); // base and index evaluated once
                         let line = self.konst(s.line as i64);
                         let v = match op {
-                            None => self.val(value),
+                            None => pv.unwrap(),
                             Some(op) => {
                                 let cur = self.call("rt_list_get", vec![l, iv, line]);
                                 self.compound(*op, cur, value, &t, s.line)
@@ -309,7 +311,7 @@ impl<'a> Cx<'a> {
                 self.scopes.pop();
             }
             StmtKind::Return(v) => {
-                let v = v.as_ref().map(|e| self.val(e)); // owned; evaluated before the locals go
+                let v = v.as_ref().and_then(|e| self.expr(e)); // owned (none for a void call); evaluated before the locals go
                 self.release_scopes(0);
                 self.push(Ret(v));
                 self.dead_block();
@@ -485,11 +487,12 @@ impl<'a> Cx<'a> {
                         let line = self.konst(e.line as i64);
                         Some(self.call("rt_list_pop", vec![l, line])) // the element moves out to us
                     }
-                    _ => {
-                        let v = self.val(&args[0]); // push: moved into the list
+                    "push" => {
+                        let v = self.val(&args[0]); // moved into the list
                         self.push(Call(None, "rt_list_push".into(), vec![l, v]));
                         None
                     }
+                    _ => unreachable!("checker rejects other list methods"),
                 };
                 self.dec(l);
                 return r;
