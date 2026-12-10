@@ -1,0 +1,78 @@
+struct User:
+    name: str
+    nick: str?
+
+fn find(xs: list[str], s: str) -> int?:
+    for i in 0..xs.len():
+        if xs[i] == s:
+            return i
+    return none
+
+fn greet(u: User) -> str:
+    match u.nick:
+        some n: return "hi " + n
+        none: return "hi " + u.name
+
+fn first_long(xs: list[str]) -> str?:
+    for x in xs:
+        if x.len() > 3:
+            return x
+    return none
+
+fn show(n: int?):
+    if let v = n:
+        print(v)
+    else:
+        print("missing")
+
+fn main():
+    let names = ["ann", "bob" + "", "carol"]
+    show(find(names, "bob"))
+    show(find(names, "zed"))
+    if let i = find(names, "carol"):
+        print(names[i])
+    let a: int? = 5
+    let b: int? = none
+    match b:
+        some x: print(x)
+        none: print("nothing")
+    match a:
+        some x:
+            print(x + 1)
+        _: print("never")
+    print(a.unwrap())
+    var u = User(name: "ann", nick: none)
+    print(greet(u))
+    u.nick = "annie" + "!"
+    print(greet(u))
+    let v = User(name: "bo", nick: "b" + "o")
+    print(greet(v))
+    var xs: list[int?] = [1, none, 3]
+    xs.push(4)
+    xs[1] = 2
+    xs.push(none)
+    var total = 0
+    for x in xs:
+        if let n = x:
+            total += n
+        else:
+            total += 100
+    print(total)
+    var w: str? = none
+    w = "set" + ""
+    if let s = w:
+        print(s)
+    if let s = first_long(["a", "long" + "er", "x"]):
+        print(s)
+    let missing = first_long(["a"])
+    match missing:
+        some s: print(s)
+        none: print("no long")
+    print(first_long(["tiny", "words" + "!"]).unwrap())
+    var k = 0
+    while true:
+        k += 1
+        if let s = first_long(["abcd" + "e"]):
+            if k == 2:
+                break
+            continue

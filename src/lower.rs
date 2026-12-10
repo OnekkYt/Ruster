@@ -1,5 +1,5 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
-use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, MatchArm, Pattern, Program, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Pattern, Program, Stmt, StmtKind, UnOp};
 use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Inst::*, Module, V};
 use crate::runtime::lp;
 use crate::types::Type;
@@ -13,6 +13,7 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
         ("msg_overflow", "integer overflow"),
         ("msg_divzero", "division by zero"),
         ("msg_float_range", "float out of range"),
+        ("msg_unwrap_none", "unwrapped a missing value"),
     ] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
     }
@@ -142,6 +143,11 @@ fn ty(e: &Expr) -> Type {
     e.ty.borrow().clone().expect("type checker fills Expr.ty")
 }
 
+/// Type of the value `e` lowers to: its wrapper type when the checker marked it for wrapping.
+fn vty(e: &Expr) -> Type {
+    e.wrap.borrow().clone().unwrap_or_else(|| ty(e))
+}
+
 impl<'a> Cx<'a> {
     fn new(prog: &'a Program, d: &FnDecl, lits: &'a mut Vec<String>) -> Cx<'a> {
         let f = FnBuilder::new(&format!("u_{}", d.name), d.params.len() as u32);
@@ -235,7 +241,7 @@ impl<'a> Cx<'a> {
         match &s.kind {
             StmtKind::Let { name, value, .. } => {
                 let v = self.val(value);
-                self.declare(name, v, ty(value).is_ref());
+                self.declare(name, v, vty(value).is_ref());
             }
             StmtKind::Assign { target, op, value } => {
                 let t = ty(target);
@@ -365,7 +371,14 @@ impl<'a> Cx<'a> {
                 self.release_scopes(self.scopes.len() - 1);
                 self.scopes.pop();
             }
-            StmtKind::Match { subject, arms } => self.match_stmt(subject, arms),
+            StmtKind::Match { subject, arms } => {
+                let arms: Vec<(&Pattern, &[Stmt])> = arms.iter().map(|a| (&a.pat, &a.body[..])).collect();
+                self.match_stmt(subject, &arms)
+            }
+            StmtKind::IfLet { name, value, then, els } => {
+                let some = Pattern::Some(name.clone());
+                self.match_stmt(value, &[(&some, then), (&Pattern::Wildcard, els.as_deref().unwrap_or_default())])
+            }
             StmtKind::Return(v) => {
                 let v = v.as_ref().and_then(|e| self.expr(e)); // owned (none for a void call); evaluated before the locals go
                 self.release_scopes(0);
@@ -386,35 +399,45 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Works on any object with a tag at `[16]` and payload slots at `[24 + 8i]`.
-    fn match_stmt(&mut self, subject: &Expr, arms: &[MatchArm]) {
-        let Type::Enum(ei) = ty(subject) else { unreachable!("checker allows matching only enums") };
+    /// Works on any object with a tag at `[16]` and payload slots at `[24 + 8i]`: enums and optionals.
+    fn match_stmt(&mut self, subject: &Expr, arms: &[(&Pattern, &[Stmt])]) {
+        let st = ty(subject);
         let s = self.val(subject); // evaluated once; the hidden scope owns it until the match ends
         self.scopes.push(Scope { names: HashMap::new(), owned: vec![s] });
         let tag = self.f.vreg();
         self.push(Load(tag, s, 16));
         let end = self.f.block();
-        for a in arms {
-            let mut binds: Vec<(String, i32, bool)> = vec![]; // name, payload offset, is ref
-            if let Pattern::Variant { name, binds: names } = &a.pat {
-                let vi = self.prog.enums[ei].variants.iter().position(|(v, _)| v == name).expect("checker resolved variant");
+        for (pat, body) in arms {
+            if let Pattern::Wildcard = pat {
+                self.arm_body(s, &[], body);
+                self.push(Jump(end));
+                self.dead_block();
+            } else {
+                let (name, names) = crate::types::pattern_parts(pat);
+                // Variant index and whether each payload field is a ref.
+                let (vi, refs): (usize, Vec<bool>) = match &st {
+                    Type::Enum(ei) => {
+                        let vs = &self.prog.enums[*ei].variants;
+                        let vi = vs.iter().position(|(v, _)| v == name).expect("checker resolved variant");
+                        let refs = vs[vi].1.iter()
+                            .map(|(_, t)| crate::types::resolve(self.prog, t).expect("checker resolved field types").is_ref())
+                            .collect();
+                        (vi, refs)
+                    }
+                    Type::Option(t) if name == "some" => (1, vec![t.is_ref()]),
+                    Type::Option(_) => (0, vec![]),
+                    t => unreachable!("checker allows matching only enums and optionals, found {t:?}"),
+                };
                 let k = self.konst(vi as i64);
                 let c = self.cmp(Cond::E, tag, k);
                 let (hit, next) = (self.f.block(), self.f.block());
                 self.push(Branch(c, hit, next));
                 self.goto(hit);
-                for (i, n) in names.iter().enumerate() {
-                    let t = &self.prog.enums[ei].variants[vi].1[i].1;
-                    let r = crate::types::resolve(self.prog, t).expect("checker resolved field types").is_ref();
-                    binds.push((n.clone(), payload_off(i), r));
-                }
-                self.arm_body(s, &binds, &a.body);
+                let binds: Vec<(String, i32, bool)> = // name, payload offset, is ref
+                    names.iter().enumerate().map(|(i, n)| (n.clone(), payload_off(i), refs[i])).collect();
+                self.arm_body(s, &binds, body);
                 self.push(Jump(end));
                 self.goto(next);
-            } else {
-                self.arm_body(s, &binds, &a.body);
-                self.push(Jump(end));
-                self.dead_block();
             }
         }
         self.push(Jump(end)); // exhaustive: only reached through the unreachable fall-through
@@ -499,11 +522,39 @@ impl<'a> Cx<'a> {
         r
     }
 
+    /// Lower `e`, then wrap it if the checker marked it (a `T` where `T?` is expected).
     fn expr(&mut self, e: &Expr) -> Option<V> {
+        let v = self.expr_unwrapped(e);
+        match e.wrap.borrow().as_ref() {
+            None => v,
+            Some(Type::Option(t)) => {
+                let v = v.expect("only values are wrapped");
+                let (size, drop) = (self.konst(payload_off(1) as i64), self.f.vreg());
+                if t.is_ref() {
+                    self.push(AddrFunc(drop, "rt_opt_drop_ref".into()));
+                } else {
+                    self.push(Const(drop, 0));
+                }
+                let o = self.call("rt_alloc", vec![size, drop]);
+                let tag = self.konst(1);
+                self.push(Store(o, 16, tag));
+                self.push(Store(o, payload_off(0), v)); // moved into the payload
+                Some(o)
+            }
+            Some(t) => unreachable!("checker wraps only into optionals, found {t:?}"),
+        }
+    }
+
+    fn expr_unwrapped(&mut self, e: &Expr) -> Option<V> {
         Some(match &e.kind {
             ExprKind::Int(n) => self.konst(*n),
             ExprKind::Float(x) => self.konst(x.to_bits() as i64),
             ExprKind::Bool(b) => self.konst(*b as i64),
+            ExprKind::None => {
+                let v = self.f.vreg(); // the shared immortal none: owning it needs no inc
+                self.push(AddrData(v, "opt_none".into()));
+                v
+            }
             ExprKind::Name(n) => {
                 let slot = self.lookup(n);
                 if !ty(e).is_ref() { return Some(slot); }
@@ -626,8 +677,20 @@ impl<'a> Cx<'a> {
                 let n = self.val(recv);
                 self.call("rt_int_to_str", vec![n])
             }
+            ExprKind::Method { recv, name, .. } if name == "unwrap" => {
+                let (o, ok, bad) = (self.val(recv), self.f.block(), self.panic_block("msg_unwrap_none", e.line));
+                let tag = self.f.vreg();
+                self.push(Load(tag, o, 16));
+                self.push(Branch(tag, ok, bad));
+                self.goto(ok);
+                let v = self.f.vreg();
+                self.push(Load(v, o, payload_off(0)));
+                if ty(e).is_ref() { self.inc(v); } // before the optional may go
+                self.dec(o);
+                v
+            }
             ExprKind::Method { recv, name, args } => {
-                let l = self.val(recv); // a list: str/int methods are matched above
+                let l = self.val(recv); // a list: str/int/optional methods are matched above
                 let r = match name.as_str() {
                     "len" => Some(self.call("rt_list_len", vec![l])),
                     "pop" => {

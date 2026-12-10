@@ -1,0 +1,4 @@
+# error: :4:13: error: cannot add int? and int
+fn main():
+    let x: int? = 5
+    let y = x + 1

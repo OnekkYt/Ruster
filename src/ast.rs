@@ -36,6 +36,9 @@ pub struct MatchArm {
 #[derive(Debug, Clone)]
 pub enum Pattern {
     Variant { name: String, binds: Vec<String> },
+    /// `some x` / `none` on a `T?`.
+    Some(String),
+    None,
     Wildcard,
 }
 
@@ -53,6 +56,8 @@ pub struct FnDecl {
 pub enum TypeExpr {
     Name(String),
     List(Box<TypeExpr>),
+    /// `T?`
+    Option(Box<TypeExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,6 +82,8 @@ pub enum StmtKind {
     ForIn { var: String, iter: Expr, body: Vec<Stmt> },
     ForRange { var: String, start: Expr, end: Expr, body: Vec<Stmt> },
     Match { subject: Expr, arms: Vec<MatchArm> },
+    /// `if let name = value:` (value is a `T?`); only `else` may follow.
+    IfLet { name: String, value: Expr, then: Vec<Stmt>, els: Option<Vec<Stmt>> },
     Return(Option<Expr>),
     Break,
     Continue,
@@ -90,6 +97,9 @@ pub struct Expr {
     pub col: u32,
     /// Filled in by the type checker.
     pub ty: RefCell<Option<Type>>,
+    /// Set by the type checker when this `T` is used where its wrapper type (e.g. `T?`) is expected:
+    /// the wrapper type; lowering wraps the value into it.
+    pub wrap: RefCell<Option<Type>>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +108,7 @@ pub enum ExprKind {
     Float(f64),
     Str(String),
     Bool(bool),
+    None,
     Name(String),
     List(Vec<Expr>),
     Unary(UnOp, Box<Expr>),

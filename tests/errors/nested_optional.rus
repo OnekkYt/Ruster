@@ -1,0 +1,3 @@
+# error: :3:5: error: nested optional
+fn main():
+    let x: int?? = none

@@ -8,12 +8,14 @@ pub enum Type {
     List(Box<Type>),
     Struct(usize),
     Enum(usize),
+    /// `T?`: a built-in enum, tag 0 = none, tag 1 = some (payload at `[24]`).
+    Option(Box<Type>),
 }
 
 impl Type {
     /// Heap (reference-counted) types.
     pub fn is_ref(&self) -> bool {
-        matches!(self, Type::Str | Type::List(_) | Type::Struct(_) | Type::Enum(_))
+        matches!(self, Type::Str | Type::List(_) | Type::Struct(_) | Type::Enum(_) | Type::Option(_))
     }
 }
 
@@ -129,10 +131,14 @@ pub fn check(prog: &Program) -> R<()> {
     Ok(())
 }
 
-/// The type an annotation names; Err(name) for an unknown struct name.
+/// The type an annotation names; Err(message) if it names none.
 pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
     match t {
         TypeExpr::List(e) => Ok(Type::List(Box::new(resolve(prog, e)?))),
+        TypeExpr::Option(e) => match resolve(prog, e)? {
+            Type::Option(_) => Err("nested optional".into()),
+            t => Ok(Type::Option(Box::new(t))),
+        },
         TypeExpr::Name(n) => match n.as_str() {
             "int" => Ok(Type::Int),
             "float" => Ok(Type::Float),
@@ -140,8 +146,18 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             "str" => Ok(Type::Str),
             _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct)
                 .or_else(|| prog.enums.iter().position(|e| &e.name == n).map(Type::Enum))
-                .ok_or_else(|| n.clone()),
+                .ok_or_else(|| format!("unknown type '{}'", n)),
         },
+    }
+}
+
+/// Variant name and binds of a non-wildcard pattern; `some x` / `none` name the optional's variants.
+pub fn pattern_parts(p: &Pattern) -> (&str, &[String]) {
+    match p {
+        Pattern::Variant { name, binds } => (name, binds),
+        Pattern::Some(b) => ("some", std::slice::from_ref(b)),
+        Pattern::None => ("none", &[]),
+        Pattern::Wildcard => unreachable!("wildcard has no variant"),
     }
 }
 
@@ -151,13 +167,14 @@ fn terminates(b: &[Stmt]) -> bool {
         StmtKind::If { branches, els: Some(e) } => branches.iter().all(|(_, b)| terminates(b)) && terminates(e),
         // The checker makes every match exhaustive.
         StmtKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| terminates(&a.body)),
+        StmtKind::IfLet { then, els: Some(e), .. } => terminates(then) && terminates(e),
         _ => false,
     })
 }
 
 impl<'a> C<'a> {
     fn resolve(&self, t: &TypeExpr, line: u32, col: u32) -> R<Type> {
-        resolve(self.prog, t).or_else(|n| err(line, col, format!("unknown type '{}'", n)))
+        resolve(self.prog, t).or_else(|m| err(line, col, m))
     }
 
     fn show(&self, t: &Type) -> String {
@@ -170,11 +187,20 @@ impl<'a> C<'a> {
             Type::List(e) => format!("list[{}]", self.show(e)),
             Type::Struct(i) => self.prog.structs[*i].name.clone(),
             Type::Enum(i) => self.prog.enums[*i].name.clone(),
+            Type::Option(t) => format!("{}?", self.show(t)),
         }
     }
 
     fn want(&self, want: &Type, got: &Type, line: u32, col: u32) -> R<()> {
         if want == got { Ok(()) } else { err(line, col, format!("expected {}, found {}", self.show(want), self.show(got))) }
+    }
+
+    /// Check `e` where a `want` is expected; a `T` given for a wrapper of `T` (`T?`) is marked for wrapping.
+    fn coerce(&self, want: &Type, e: &Expr) -> R<()> {
+        let t = self.expr(e, Some(want))?;
+        let wraps = matches!(want, Type::Option(inner) if **inner == t);
+        *e.wrap.borrow_mut() = wraps.then(|| want.clone());
+        if wraps { Ok(()) } else { self.want(want, &t, e.line, e.col) }
     }
 
     fn func(&mut self, f: &FnDecl) -> R<()> {
@@ -221,9 +247,14 @@ impl<'a> C<'a> {
     fn stmt(&mut self, s: &Stmt) -> R<()> {
         match &s.kind {
             StmtKind::Let { mutable, name, ty, value } => {
-                let decl = match ty { Some(t) => Some(self.resolve(t, s.line, s.col)?), None => None };
-                let vt = self.expr(value, decl.as_ref())?;
-                if let Some(d) = &decl { self.want(d, &vt, value.line, value.col)?; }
+                let vt = match ty {
+                    Some(t) => {
+                        let d = self.resolve(t, s.line, s.col)?;
+                        self.coerce(&d, value)?;
+                        d
+                    }
+                    None => self.expr(value, None)?,
+                };
                 if vt == Type::Void {
                     return err(value.line, value.col, "cannot bind a void value");
                 }
@@ -240,8 +271,7 @@ impl<'a> C<'a> {
                     }
                 }
                 let tt = self.expr(target, None)?;
-                let vt = self.expr(value, Some(&tt))?;
-                self.want(&tt, &vt, value.line, value.col)?;
+                self.coerce(&tt, value)?;
                 match op {
                     None => {}
                     Some(BinOp::Add) if matches!(tt, Type::Int | Type::Float | Type::Str) => {}
@@ -277,13 +307,22 @@ impl<'a> C<'a> {
                 self.loop_body(var, Type::Int, body, s.line, s.col)?;
             }
             StmtKind::Match { subject, arms } => self.match_stmt(subject, arms, s)?,
+            StmtKind::IfLet { name, value, then, els } => {
+                let vt = self.expr(value, None)?;
+                let Type::Option(t) = vt.clone() else {
+                    return err(value.line, value.col, format!("expected an optional, found {}", self.show(&vt)));
+                };
+                self.not_enum(name, s.line, s.col)?;
+                self.scopes.push(HashMap::from([(name.clone(), (*t, false, false))]));
+                let r = self.block(then);
+                self.scopes.pop();
+                r?;
+                if let Some(b) = els { self.block(b)?; }
+            }
             StmtKind::Return(v) => {
                 let ret = self.ret.clone();
                 match v {
-                    Some(e) => {
-                        let t = self.expr(e, Some(&ret))?;
-                        self.want(&ret, &t, e.line, e.col)?;
-                    }
+                    Some(e) => self.coerce(&ret, e)?,
                     None => self.want(&ret, &Type::Void, s.line, s.col)?,
                 }
             }
@@ -299,12 +338,12 @@ impl<'a> C<'a> {
 
     fn match_stmt(&mut self, subject: &Expr, arms: &[MatchArm], s: &Stmt) -> R<()> {
         let st = self.expr(subject, None)?;
-        let Type::Enum(ei) = st else {
-            let t = st;
-            return err(subject.line, subject.col, format!("cannot match on {}", self.show(&t)));
+        // An optional matches like an enum with variants `none` and `some(value)`.
+        let (what, variants) = match &st {
+            Type::Enum(ei) => (format!("enum '{}'", self.prog.enums[*ei].name), self.enums[*ei].clone()),
+            Type::Option(t) => (self.show(&st), vec![("none".into(), vec![]), ("some".into(), vec![("value".into(), (**t).clone())])]),
+            _ => return err(subject.line, subject.col, format!("cannot match on {}", self.show(&st))),
         };
-        let ename = &self.prog.enums[ei].name;
-        let variants = self.enums[ei].clone();
         let mut covered: Vec<&str> = vec![];
         let mut wild = false;
         for a in arms {
@@ -316,11 +355,12 @@ impl<'a> C<'a> {
                     wild = true;
                     vec![]
                 }
-                Pattern::Variant { name, binds } => {
+                pat => {
+                    let (name, binds) = pattern_parts(pat);
                     let Some((_, fields)) = variants.iter().find(|(v, _)| v == name) else {
-                        return err(a.line, a.col, format!("enum '{}' has no variant '{}'", ename, name));
+                        return err(a.line, a.col, format!("{} has no variant '{}'", what, name));
                     };
-                    if covered.contains(&name.as_str()) {
+                    if covered.contains(&name) {
                         return err(a.line, a.col, format!("duplicate arm for '{}'", name));
                     }
                     covered.push(name);
@@ -353,8 +393,7 @@ impl<'a> C<'a> {
             let Some((_, ft)) = decl.iter().find(|(g, _)| g == f) else {
                 return err(v.line, v.col, format!("{} has no field '{}'", what, f));
             };
-            let t = self.expr(v, Some(ft))?;
-            self.want(ft, &t, v.line, v.col)?;
+            self.coerce(ft, v)?;
         }
         if let Some((f, _)) = decl.iter().find(|(f, _)| !fields.iter().any(|(g, _)| g == f)) {
             return err(l, c, format!("missing field '{}'", f));
@@ -373,8 +412,7 @@ impl<'a> C<'a> {
             return err(line, col, format!("expected {} argument(s), found {}", ps.len(), args.len()));
         }
         for (p, a) in ps.iter().zip(args) {
-            let t = self.expr(a, Some(p))?;
-            self.want(p, &t, a.line, a.col)?;
+            self.coerce(p, a)?;
         }
         Ok(())
     }
@@ -386,6 +424,11 @@ impl<'a> C<'a> {
             ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
+            ExprKind::None => match expect {
+                Some(t @ Type::Option(_)) => t.clone(),
+                Some(t) => return err(l, c, format!("expected {}, found none", self.show(t))),
+                None => return err(l, c, "cannot infer the type of none"),
+            },
             ExprKind::Name(n) => match self.lookup(n) {
                 Some((t, ..)) => t.clone(),
                 None => return err(l, c, format!("unknown name '{}'", n)),
@@ -401,8 +444,7 @@ impl<'a> C<'a> {
                     return err(f.line, f.col, "cannot use a void value");
                 }
                 for it in items {
-                    let t = self.expr(it, Some(&elem))?;
-                    self.want(&elem, &t, it.line, it.col)?;
+                    self.coerce(&elem, it)?;
                 }
                 Type::List(Box::new(elem))
             }
@@ -416,7 +458,8 @@ impl<'a> C<'a> {
             ExprKind::Binary(op, a, b) => {
                 let ta = self.expr(a, None)?;
                 let tb = self.expr(b, Some(&ta))?;
-                if matches!((&ta, &tb), (Type::Int, Type::Float) | (Type::Float, Type::Int)) {
+                let opt = matches!(ta, Type::Option(_)) || matches!(tb, Type::Option(_));
+                if ta != tb && (opt || matches!((&ta, &tb), (Type::Int, Type::Float) | (Type::Float, Type::Int))) {
                     let verb = match op {
                         BinOp::Add => "add", BinOp::Sub => "subtract", BinOp::Mul => "multiply", BinOp::Div => "divide",
                         BinOp::Rem => "take the remainder of", BinOp::And | BinOp::Or => "combine", _ => "compare",
@@ -510,6 +553,7 @@ impl<'a> C<'a> {
                     (Type::Float | Type::Int, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
+                    (Type::Option(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => return err(l, c, format!("no method '{}' on {}", name, self.show(&tr))),
                 }
             }

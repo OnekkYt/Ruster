@@ -1,0 +1,4 @@
+# panic: :4: unwrapped a missing value
+fn main():
+    let x: str? = none
+    print(x.unwrap())

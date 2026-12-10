@@ -870,6 +870,16 @@ fn rt_list_new() -> Func {
     f.finish()
 }
 
+/// Drop fn of a `some` whose payload (at `[24]`) is a ref.
+fn rt_opt_drop_ref() -> Func {
+    let mut f = FnBuilder::new("rt_opt_drop_ref", 1);
+    let o = f.param(0);
+    let v = load(&mut f, o, 24);
+    f.push(Call(None, "rt_dec".into(), vec![v]));
+    f.push(Ret(None));
+    f.finish()
+}
+
 fn rt_list_drop_plain() -> Func {
     let mut f = FnBuilder::new("rt_list_drop_plain", 1);
     let l = f.param(0);
@@ -1050,9 +1060,11 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
-        rt_list_pop(), rt_list_len(),
+        rt_list_pop(), rt_list_len(), rt_opt_drop_ref(),
         rt_put_digits(), rt_put_zeros(), rt_float_to_str(), rt_print_float(),
     ]);
+    // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
+    m.rodata.push(("opt_none".into(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));
     let table: Vec<u8> = (0..=22).flat_map(|i| format!("1e{i}").parse::<f64>().unwrap().to_le_bytes()).collect();
     m.rodata.push(("pow10".into(), table));
     for (n, b) in [

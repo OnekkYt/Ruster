@@ -32,7 +32,7 @@ pub fn parse(tokens: &[Token]) -> R<Program> {
 }
 
 fn mk(kind: ExprKind, line: u32, col: u32) -> Expr {
-    Expr { kind, line, col, ty: RefCell::new(None) }
+    Expr { kind, line, col, ty: RefCell::new(None), wrap: RefCell::new(None) }
 }
 
 impl<'a> P<'a> {
@@ -93,12 +93,17 @@ impl<'a> P<'a> {
 
     fn type_expr(&mut self) -> R<TypeExpr> {
         let n = self.ident()?;
-        if n == "list" && self.eat_op("[") {
+        let mut t = if n == "list" && self.eat_op("[") {
             let t = self.type_expr()?;
             self.expect_op("]")?;
-            return Ok(TypeExpr::List(Box::new(t)));
+            TypeExpr::List(Box::new(t))
+        } else {
+            TypeExpr::Name(n)
+        };
+        while self.eat_op("?") {
+            t = TypeExpr::Option(Box::new(t));
         }
-        Ok(TypeExpr::Name(n))
+        Ok(t)
     }
 
     fn struct_decl(&mut self) -> R<StructDecl> {
@@ -200,6 +205,15 @@ impl<'a> P<'a> {
                 self.newline()?;
                 StmtKind::Let { mutable: k == "var", name, ty, value }
             }
+            Tok::Kw("if") if matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Kw("let"))) => {
+                self.i += 2;
+                let name = self.ident()?;
+                self.expect_op("=")?;
+                let value = self.expr()?;
+                let then = self.block()?;
+                let els = if self.eat_kw("else") { Some(self.block()?) } else { None };
+                StmtKind::IfLet { name, value, then, els }
+            }
             Tok::Kw("if") => {
                 self.i += 1;
                 let mut branches = vec![];
@@ -245,24 +259,13 @@ impl<'a> P<'a> {
                 let mut arms = vec![];
                 while *self.peek() != Tok::Dedent && *self.peek() != Tok::Eof {
                     let (line, col) = self.pos();
-                    let name = self.ident()?;
-                    let pat = if name == "_" {
-                        Pattern::Wildcard
+                    let pat = if self.eat_kw("some") {
+                        Pattern::Some(self.ident()?)
+                    } else if self.eat_kw("none") {
+                        Pattern::None
                     } else {
-                        let mut binds: Vec<String> = vec![];
-                        if self.eat_op("(") {
-                            while !self.is_op(")") {
-                                let (bl, bc) = self.pos();
-                                let b = self.ident()?;
-                                if binds.contains(&b) {
-                                    return err(bl, bc, format!("duplicate bind '{}'", b));
-                                }
-                                binds.push(b);
-                                if !self.eat_op(",") { break; }
-                            }
-                            self.expect_op(")")?;
-                        }
-                        Pattern::Variant { name, binds }
+                        let name = self.ident()?;
+                        self.variant_pattern(name)?
                     };
                     arms.push(MatchArm { pat, body: self.block()?, line, col });
                 }
@@ -299,6 +302,27 @@ impl<'a> P<'a> {
             }
         };
         Ok(Stmt { kind, line, col })
+    }
+
+    /// `_` or `Variant` / `Variant(a, b)` after the arm's leading name.
+    fn variant_pattern(&mut self, name: String) -> R<Pattern> {
+        if name == "_" {
+            return Ok(Pattern::Wildcard);
+        }
+        let mut binds: Vec<String> = vec![];
+        if self.eat_op("(") {
+            while !self.is_op(")") {
+                let (bl, bc) = self.pos();
+                let b = self.ident()?;
+                if binds.contains(&b) {
+                    return err(bl, bc, format!("duplicate bind '{}'", b));
+                }
+                binds.push(b);
+                if !self.eat_op(",") { break; }
+            }
+            self.expect_op(")")?;
+        }
+        Ok(Pattern::Variant { name, binds })
     }
 
     fn expr(&mut self) -> R<Expr> { self.or() }
@@ -448,6 +472,7 @@ impl<'a> P<'a> {
             Tok::Str(s) => { self.i += 1; Ok(mk(ExprKind::Str(s), line, col)) }
             Tok::Kw("true") => { self.i += 1; Ok(mk(ExprKind::Bool(true), line, col)) }
             Tok::Kw("false") => { self.i += 1; Ok(mk(ExprKind::Bool(false), line, col)) }
+            Tok::Kw("none") => { self.i += 1; Ok(mk(ExprKind::None, line, col)) }
             Tok::Op("(") => {
                 self.i += 1;
                 let e = self.expr()?;

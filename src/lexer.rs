@@ -23,12 +23,12 @@ pub struct Token {
 
 const KEYWORDS: &[&str] = &[
     "fn", "struct", "let", "var", "if", "elif", "else", "while", "for", "in", "return", "break",
-    "continue", "and", "or", "not", "true", "false", "enum", "match",
+    "continue", "and", "or", "not", "true", "false", "enum", "match", "none", "some",
 ];
 // Longest first, so `..` beats `.`, `->` beats `-`, `==` beats `=`.
 const OPS: &[&str] = &[
     "..", "->", "+=", "-=", "==", "!=", "<=", ">=", "(", ")", "[", "]", ",", ":", ".", "+", "-",
-    "*", "/", "%", "=", "<", ">",
+    "*", "/", "%", "=", "<", ">", "?",
 ];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
