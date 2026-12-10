@@ -51,6 +51,11 @@ impl Asm {
     pub fn add_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x01], src as u8, dst as u8) }
     pub fn sub_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x29], src as u8, dst as u8) }
     pub fn imul_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x0F, 0xAF], dst as u8, src as u8) }
+    pub fn and_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x21], src as u8, dst as u8) }
+    pub fn or_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x09], src as u8, dst as u8) }
+    pub fn xor_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x31], src as u8, dst as u8) }
+    pub fn shl_cl(&mut self, r: Reg) { self.ext(0xD3, 4, r) }
+    pub fn shr_cl(&mut self, r: Reg) { self.ext(0xD3, 5, r) }
     pub fn cmp_rr(&mut self, a: Reg, b: Reg) { self.rr(&[0x39], b as u8, a as u8) }
     pub fn test_rr(&mut self, a: Reg, b: Reg) { self.rr(&[0x85], b as u8, a as u8) }
     pub fn and_ri32(&mut self, r: Reg, v: i32) { self.imm(4, r, v) }
@@ -156,6 +161,11 @@ mod tests {
         assert_eq!(enc(|a| a.cmp_rr(R8, Rcx)), h(&[0x49,0x39,0xc8]));
         assert_eq!(enc(|a| a.add_rr(Rax, Rcx)), h(&[0x48,0x01,0xc8]));
         assert_eq!(enc(|a| a.sub_rr(Rdx, R9)), h(&[0x4c,0x29,0xca]));
+        assert_eq!(enc(|a| a.and_rr(Rax, Rcx)), h(&[0x48,0x21,0xc8]));
+        assert_eq!(enc(|a| a.or_rr(Rdx, R9)), h(&[0x4c,0x09,0xca]));
+        assert_eq!(enc(|a| a.xor_rr(R8, Rcx)), h(&[0x49,0x31,0xc8]));
+        assert_eq!(enc(|a| a.shl_cl(Rax)), h(&[0x48,0xd3,0xe0]));
+        assert_eq!(enc(|a| a.shr_cl(R9)), h(&[0x49,0xd3,0xe9]));
         assert_eq!(enc(|a| a.pop(Rbp)), h(&[0x5d]));
         assert_eq!(enc(|a| a.pop(R8)), h(&[0x41,0x58]));
         assert_eq!(enc(|a| a.push(R9)), h(&[0x41,0x51]));

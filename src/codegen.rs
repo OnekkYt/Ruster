@@ -1,0 +1,178 @@
+//! IR -> x86-64. Every vreg lives in a stack slot; rax/rcx/rdx are scratch.
+//! Calls: args pushed right-to-left, caller pops; callee reads arg i at [rbp+16+8i]; result in rax.
+use crate::elf;
+use crate::ir::{BinOp, Inst, Module, V};
+use crate::x86::{Asm, Cond, Reg, Reg::*};
+use std::collections::HashMap;
+
+const SYS_ARGS: [Reg; 6] = [Rdi, Rsi, Rdx, R10, R8, R9];
+
+fn slot(v: V) -> i32 { -8 * (v as i32 + 1) }
+
+fn ld(a: &mut Asm, r: Reg, v: V) { a.load(r, Rbp, slot(v)) }
+fn st(a: &mut Asm, v: V, r: Reg) { a.store(Rbp, slot(v), r) }
+
+/// Patch sites: code offsets of rel32 fields awaiting a target.
+struct Fixups {
+    funcs: Vec<(usize, String)>,
+    data: Vec<(usize, String)>,
+}
+
+pub fn compile(m: &Module, entry: &str) -> Vec<u8> {
+    let mut a = Asm::new();
+    let mut fx = Fixups { funcs: vec![], data: vec![] };
+    let mut func_off: HashMap<&str, usize> = HashMap::new();
+    for f in &m.funcs {
+        func_off.insert(&f.name, a.code.len());
+        emit_func(&mut a, f, &mut fx);
+    }
+    let code_len = a.code.len();
+
+    // rodata items 16-aligned, data items 8-aligned; sym -> offset within its section
+    let mut rodata = Vec::new();
+    let mut sym: HashMap<&str, (bool, u64)> = HashMap::new(); // (is_data, offset)
+    for (n, bytes) in &m.rodata {
+        rodata.resize(rodata.len().next_multiple_of(16), 0);
+        sym.insert(n, (false, rodata.len() as u64));
+        rodata.extend(bytes);
+    }
+    let mut data_size = 0u64;
+    for (n, size) in &m.data {
+        data_size = data_size.next_multiple_of(8);
+        sym.insert(n, (true, data_size));
+        data_size += size;
+    }
+    let ro_va = elf::rodata_vaddr(code_len);
+    let data_va = elf::data_vaddr(code_len, rodata.len());
+
+    for (at, name) in &fx.funcs {
+        let t = *func_off.get(name.as_str()).unwrap_or_else(|| panic!("unknown function `{name}`"));
+        a.patch_rel32(*at, t);
+    }
+    for (at, name) in &fx.data {
+        let (is_data, off) = *sym.get(name.as_str()).unwrap_or_else(|| panic!("unknown symbol `{name}`"));
+        let va = if is_data { data_va } else { ro_va } + off;
+        a.patch_rel32(*at, (va - elf::CODE_VADDR) as usize);
+    }
+    let e = *func_off.get(entry).unwrap_or_else(|| panic!("unknown entry function `{entry}`"));
+    elf::write_static(&a.code, &rodata, data_size, e)
+}
+
+fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups) {
+    a.push(Rbp);
+    a.mov_rr(Rbp, Rsp);
+    a.sub_ri32(Rsp, ((f.nvregs as i32 * 8) + 15) & !15);
+    for (i, &p) in f.params.iter().enumerate() {
+        a.load(Rax, Rbp, 16 + 8 * i as i32);
+        st(a, p, Rax);
+    }
+    let mut block_off = vec![0usize; f.blocks.len()];
+    let mut jumps: Vec<(usize, u32)> = vec![];
+    for (bi, block) in f.blocks.iter().enumerate() {
+        block_off[bi] = a.code.len();
+        for inst in block {
+            emit_inst(a, inst, fx, &mut jumps);
+        }
+    }
+    for (at, b) in jumps {
+        a.patch_rel32(at, block_off[b as usize]);
+    }
+}
+
+fn emit_inst(a: &mut Asm, inst: &Inst, fx: &mut Fixups, jumps: &mut Vec<(usize, u32)>) {
+    match inst {
+        Inst::Const(d, k) => { a.mov_ri(Rax, *k); st(a, *d, Rax) }
+        Inst::Copy(d, s) => { ld(a, Rax, *s); st(a, *d, Rax) }
+        Inst::Bin(op, d, x, y) => {
+            ld(a, Rax, *x);
+            ld(a, Rcx, *y);
+            match op {
+                BinOp::Add => a.add_rr(Rax, Rcx),
+                BinOp::Sub => a.sub_rr(Rax, Rcx),
+                BinOp::And => a.and_rr(Rax, Rcx),
+                BinOp::Or => a.or_rr(Rax, Rcx),
+                BinOp::Xor => a.xor_rr(Rax, Rcx),
+                BinOp::Shl => a.shl_cl(Rax),
+                BinOp::Shr => a.shr_cl(Rax),
+            }
+            st(a, *d, Rax);
+        }
+        Inst::AddO(d, x, y, o) | Inst::SubO(d, x, y, o) | Inst::MulO(d, x, y, o) => {
+            ld(a, Rax, *x);
+            ld(a, Rcx, *y);
+            match inst {
+                Inst::AddO(..) => a.add_rr(Rax, Rcx),
+                Inst::SubO(..) => a.sub_rr(Rax, Rcx),
+                _ => a.imul_rr(Rax, Rcx),
+            }
+            jumps.push((a.jcc_rel32(Cond::O), *o)); 
+            st(a, *d, Rax);
+        }
+        Inst::NegO(d, x, o) => {
+            ld(a, Rax, *x);
+            a.neg(Rax);
+            jumps.push((a.jcc_rel32(Cond::O), *o));
+            st(a, *d, Rax);
+        }
+        Inst::Div(d, x, y) | Inst::Rem(d, x, y) => {
+            ld(a, Rax, *x);
+            ld(a, Rcx, *y);
+            a.cqo();
+            a.idiv(Rcx);
+            st(a, *d, if matches!(inst, Inst::Div(..)) { Rax } else { Rdx });
+        }
+        Inst::Cmp(c, d, x, y) => {
+            ld(a, Rax, *x);
+            ld(a, Rcx, *y);
+            a.cmp_rr(Rax, Rcx);
+            a.setcc(*c, Rax);
+            st(a, *d, Rax);
+        }
+        Inst::Load(d, b, off) => { ld(a, Rcx, *b); a.load(Rax, Rcx, *off); st(a, *d, Rax) }
+        Inst::Load8(d, b, off) => { ld(a, Rcx, *b); a.load8(Rax, Rcx, *off); st(a, *d, Rax) }
+        Inst::Store(b, off, s) => { ld(a, Rcx, *b); ld(a, Rax, *s); a.store(Rcx, *off, Rax) }
+        Inst::Store8(b, off, s) => { ld(a, Rcx, *b); ld(a, Rax, *s); a.store8(Rcx, *off, Rax) }
+        Inst::Call(d, name, args) => {
+            push_args(a, args);
+            fx.funcs.push((a.call_rel32(), name.clone()));
+            finish_call(a, *d, args.len());
+        }
+        Inst::CallInd(d, f, args) => {
+            push_args(a, args);
+            ld(a, Rax, *f);
+            a.call_reg(Rax);
+            finish_call(a, *d, args.len());
+        }
+        Inst::AddrFunc(d, name) => { fx.funcs.push((a.lea_rip(Rax), name.clone())); st(a, *d, Rax) }
+        Inst::AddrData(d, name) => { fx.data.push((a.lea_rip(Rax), name.clone())); st(a, *d, Rax) }
+        Inst::Syscall(nr, args) => {
+            assert!(args.len() <= 6, "syscall takes at most 6 args");
+            for (r, v) in SYS_ARGS.iter().zip(args) { ld(a, *r, *v); }
+            ld(a, Rax, *nr);
+            a.syscall();
+            // the IR has no separate dst: the result overwrites the nr vreg
+            st(a, *nr, Rax);
+        }
+        Inst::Jump(b) => jumps.push((a.jmp_rel32(), *b)),
+        Inst::Branch(c, t, e) => {
+            ld(a, Rax, *c);
+            a.test_rr(Rax, Rax);
+            jumps.push((a.jcc_rel32(Cond::Ne), *t));
+            jumps.push((a.jmp_rel32(), *e));
+        }
+        Inst::Ret(v) => {
+            if let Some(v) = v { ld(a, Rax, *v); }
+            a.leave();
+            a.ret();
+        }
+    }
+}
+
+fn push_args(a: &mut Asm, args: &[V]) {
+    for v in args.iter().rev() { ld(a, Rax, *v); a.push(Rax); }
+}
+
+fn finish_call(a: &mut Asm, d: Option<V>, n: usize) {
+    if n > 0 { a.add_ri32(Rsp, 8 * n as i32); }
+    if let Some(d) = d { st(a, d, Rax); }
+}

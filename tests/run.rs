@@ -113,3 +113,139 @@ fn errors() {
         assert!(err.contains(&want), "{}: stderr {:?} lacks {:?}", p.display(), err, want);
     }
 }
+
+mod ir_tests {
+    use ruster::codegen;
+    use ruster::ir::{BinOp, FnBuilder, Inst::*, Module};
+    use ruster::x86::Cond;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn run_elf(bin: Vec<u8>) -> (i32, Vec<u8>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("ruster_ir_{}_{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::write(&path, bin).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tries = 0;
+        let r = loop {
+            match std::process::Command::new(&path).output() {
+                Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                r => break r.unwrap(),
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        (r.status.code().unwrap_or(-1), r.stdout)
+    }
+
+    fn module(funcs: Vec<ruster::ir::Func>) -> Module {
+        Module { funcs, rodata: vec![], data: vec![] }
+    }
+
+    #[test]
+    fn ir_exit_code() {
+        let mut add = FnBuilder::new("add", 2);
+        let r = add.vreg();
+        add.push(Bin(BinOp::Add, r, add.param(0), add.param(1)));
+        add.push(Ret(Some(r)));
+        let mut s = FnBuilder::new("_start", 0);
+        let (a, b, r, nr) = (s.vreg(), s.vreg(), s.vreg(), s.vreg());
+        s.push(Const(a, 40));
+        s.push(Const(b, 2));
+        s.push(Call(Some(r), "add".into(), vec![a, b]));
+        s.push(Const(nr, 60));
+        s.push(Syscall(nr, vec![r]));
+        s.push(Jump(0));
+        let m = module(vec![add.finish(), s.finish()]);
+        assert_eq!(run_elf(codegen::compile(&m, "_start")).0, 42);
+    }
+
+    #[test]
+    fn ir_branch_loop() {
+        let mut s = FnBuilder::new("_start", 0);
+        let (i, sum, one, lim, c, nr) = (s.vreg(), s.vreg(), s.vreg(), s.vreg(), s.vreg(), s.vreg());
+        let (head, body, done) = (s.block(), s.block(), s.block());
+        s.push(Const(i, 1));
+        s.push(Const(sum, 0));
+        s.push(Const(one, 1));
+        s.push(Const(lim, 10));
+        s.push(Jump(head));
+        s.switch_to(head);
+        s.push(Cmp(Cond::Le, c, i, lim));
+        s.push(Branch(c, body, done));
+        s.switch_to(body);
+        s.push(Bin(BinOp::Add, sum, sum, i));
+        s.push(Bin(BinOp::Add, i, i, one));
+        s.push(Jump(head));
+        s.switch_to(done);
+        s.push(Const(nr, 60));
+        s.push(Syscall(nr, vec![sum]));
+        s.push(Jump(done));
+        assert_eq!(run_elf(codegen::compile(&module(vec![s.finish()]), "_start")).0, 55);
+    }
+
+    #[test]
+    fn ir_rodata_write() {
+        let mut s = FnBuilder::new("_start", 0);
+        let (nr, fd, p, n, ex) = (s.vreg(), s.vreg(), s.vreg(), s.vreg(), s.vreg());
+        s.push(Const(nr, 1));
+        s.push(Const(fd, 1));
+        s.push(AddrData(p, "b".into()));
+        s.push(Const(n, 6));
+        s.push(Syscall(nr, vec![fd, p, n]));
+        s.push(Const(ex, 60));
+        s.push(Const(n, 0));
+        s.push(Syscall(ex, vec![n]));
+        s.push(Jump(0));
+        let m = Module {
+            funcs: vec![s.finish()],
+            rodata: vec![("a".into(), b"xyz".to_vec()), ("b".into(), b"hello\n".to_vec())],
+            data: vec![],
+        };
+        let (code, out) = run_elf(codegen::compile(&m, "_start"));
+        assert_eq!((code, out), (0, b"hello\n".to_vec()));
+    }
+
+    #[test]
+    fn ir_data_store_load_and_arith() {
+        // store 7 in data "x" and byte 3 in "y"; load back; exercise ops; exit with result
+        let mut s = FnBuilder::new("_start", 0);
+        let v = |s: &mut FnBuilder| s.vreg();
+        let (px, py, seven, three, a, b, t, nr) = (v(&mut s), v(&mut s), v(&mut s), v(&mut s), v(&mut s), v(&mut s), v(&mut s), v(&mut s));
+        let (big, one, ovf) = (v(&mut s), v(&mut s), s.block());
+        let ok = s.block();
+        s.push(AddrData(px, "x".into()));
+        s.push(AddrData(py, "y".into()));
+        s.push(Const(seven, 7));
+        s.push(Const(three, 3));
+        s.push(Store(px, 8, seven));
+        s.push(Store8(py, 1, three));
+        s.push(Load(a, px, 8)); // 7
+        s.push(Load8(b, py, 1)); // 3
+        s.push(Bin(BinOp::Shl, t, a, b)); // 56
+        s.push(Bin(BinOp::Or, t, t, three)); // 59
+        s.push(Bin(BinOp::Xor, t, t, a)); // 60
+        s.push(Bin(BinOp::And, t, t, t));
+        s.push(Rem(a, t, seven)); // 60 % 7 = 4
+        s.push(Div(b, t, seven)); // 8
+        s.push(Bin(BinOp::Shr, b, b, three)); // 1
+        s.push(Bin(BinOp::Add, a, a, b)); // 5
+        s.push(Const(big, i64::MAX));
+        s.push(Const(one, 1));
+        s.push(AddO(t, big, one, ovf)); // overflows -> ovf
+        s.push(Jump(ok));
+        s.switch_to(ok);
+        s.push(Const(nr, 60));
+        s.push(Const(a, 99));
+        s.push(Syscall(nr, vec![a]));
+        s.push(Jump(ok));
+        s.switch_to(ovf);
+        s.push(Const(nr, 60));
+        s.push(Syscall(nr, vec![a]));
+        s.push(Jump(ovf));
+        let m = Module { funcs: vec![s.finish()], rodata: vec![], data: vec![("x".into(), 16), ("y".into(), 4)] };
+        assert_eq!(run_elf(codegen::compile(&m, "_start")).0, 5);
+    }
+}

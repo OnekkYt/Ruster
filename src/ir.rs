@@ -1,0 +1,81 @@
+//! Linear IR: functions of blocks of instructions over 64-bit virtual registers.
+//! Every block ends with exactly one terminator (Jump/Branch/Ret). Block 0 is the entry.
+pub use crate::x86::Cond;
+
+pub type V = u32;
+pub type BlockId = u32;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BinOp { Add, Sub, And, Or, Xor, Shl, Shr }
+
+#[derive(Clone, Debug)]
+pub enum Inst {
+    Const(V, i64),
+    Copy(V, V),
+    /// dst, a, b; wrapping; `Shr` is logical
+    Bin(BinOp, V, V, V),
+    /// dst, a, b, overflow block: jump there on signed overflow, else fall through
+    AddO(V, V, V, BlockId),
+    SubO(V, V, V, BlockId),
+    MulO(V, V, V, BlockId),
+    NegO(V, V, BlockId),
+    /// raw idiv; lowering guarantees safe operands
+    Div(V, V, V),
+    Rem(V, V, V),
+    /// dst = (a cond b) signed ? 1 : 0
+    Cmp(Cond, V, V, V),
+    /// dst = [base + off]
+    Load(V, V, i32),
+    /// [base + off] = src
+    Store(V, i32, V),
+    Load8(V, V, i32),
+    Store8(V, i32, V),
+    Call(Option<V>, String, Vec<V>),
+    /// call through an address held in a vreg
+    CallInd(Option<V>, V, Vec<V>),
+    AddrFunc(V, String),
+    /// nr, args (up to 6); result is rax
+    Syscall(V, Vec<V>),
+    /// address of a rodata or data symbol
+    AddrData(V, String),
+    Jump(BlockId),
+    /// nonzero -> first
+    Branch(V, BlockId, BlockId),
+    Ret(Option<V>),
+}
+
+pub struct Func {
+    pub name: String,
+    pub params: Vec<V>,
+    pub blocks: Vec<Vec<Inst>>,
+    pub nvregs: u32,
+}
+
+pub struct Module {
+    pub funcs: Vec<Func>,
+    pub rodata: Vec<(String, Vec<u8>)>,
+    /// zeroed items: (name, size)
+    pub data: Vec<(String, u64)>,
+}
+
+pub struct FnBuilder {
+    name: String,
+    nparams: u32,
+    nvregs: u32,
+    blocks: Vec<Vec<Inst>>,
+    cur: usize,
+}
+
+impl FnBuilder {
+    pub fn new(name: &str, nparams: u32) -> FnBuilder {
+        FnBuilder { name: name.into(), nparams, nvregs: nparams, blocks: vec![vec![]], cur: 0 }
+    }
+    pub fn param(&self, i: u32) -> V { assert!(i < self.nparams); i }
+    pub fn vreg(&mut self) -> V { self.nvregs += 1; self.nvregs - 1 }
+    pub fn block(&mut self) -> BlockId { self.blocks.push(vec![]); (self.blocks.len() - 1) as BlockId }
+    pub fn switch_to(&mut self, b: BlockId) { self.cur = b as usize; }
+    pub fn push(&mut self, i: Inst) { self.blocks[self.cur].push(i); }
+    pub fn finish(self) -> Func {
+        Func { name: self.name, params: (0..self.nparams).collect(), blocks: self.blocks, nvregs: self.nvregs }
+    }
+}
