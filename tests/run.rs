@@ -12,7 +12,7 @@ fn elf_exits_42() {
     let path = std::env::temp_dir().join(format!("ruster_exit42_{}", std::process::id()));
     std::fs::write(&path, bin).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let status = exec_retry(&path).status;
+    let status = exec_retry(&path, None).status;
     let _ = std::fs::remove_file(&path);
     assert_eq!(status.code(), Some(42));
 }
@@ -25,10 +25,16 @@ fn ruster(args: &[&str]) -> std::process::Output {
 }
 
 /// Run `path`, retrying ETXTBSY: a forked child of a parallel test can briefly hold the fresh file open.
-fn exec_retry(path: &Path) -> std::process::Output {
+/// `stdin`, if given, is a file piped to the program; otherwise stdin is empty.
+fn exec_retry(path: &Path, stdin: Option<&Path>) -> std::process::Output {
     let mut tries = 0;
     loop {
-        match Command::new(path).output() {
+        let mut cmd = Command::new(path);
+        cmd.stdin(match stdin {
+            Some(p) => std::process::Stdio::from(std::fs::File::open(p).unwrap()),
+            None => std::process::Stdio::null(),
+        });
+        match cmd.output() {
             Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -58,7 +64,8 @@ fn run_program(path: &Path) -> (i32, String, String) {
     let out = unique_out(path);
     let b = ruster(&["build", path.to_str().unwrap(), "-o", out.to_str().unwrap(), "--leak-check"]);
     assert_eq!(b.status.code(), Some(0), "{}: {}", path.display(), String::from_utf8_lossy(&b.stderr));
-    let r = exec_retry(&out);
+    let stdin = path.with_extension("stdin");
+    let r = exec_retry(&out, stdin.is_file().then_some(&stdin));
     let _ = std::fs::remove_file(&out);
     (
         r.status.code().unwrap_or(-1),

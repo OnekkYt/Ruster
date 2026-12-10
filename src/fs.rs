@@ -1,0 +1,409 @@
+//! `fs` and `io` std modules: the checker signatures and the runtime (IR) behind them.
+//! shortcut: file contents are not UTF-8 validated, add validation if strings gain character-level operations.
+//! shortcut: paths are copied into one static 4 KiB buffer (longer ones are cut), fine until threads (M6).
+use crate::ir::{BinOp, FnBuilder, Func, Inst::*, Module, V};
+use crate::runtime::{bin, bytes, call, cmp, data, k, load, lp, str_new};
+use crate::types::Type;
+use crate::x86::Cond;
+
+/// Parameter and result types of std function `name` (`fs.read`, ...), if it is one.
+pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
+    let opt = |t| Type::Option(Box::new(t));
+    Some(match name {
+        "fs.read" => (vec![Type::Str], Type::Result(Box::new(Type::Str))),
+        "fs.write" => (vec![Type::Str, Type::Str], Type::Result(Box::new(Type::Void))),
+        "fs.exists" => (vec![Type::Str], Type::Bool),
+        "io.read_line" => (vec![], opt(Type::Str)),
+        _ => return None,
+    })
+}
+
+const PATH_MAX: i64 = 4096;
+const IO_BUF: i64 = 4096;
+
+fn syscall(f: &mut FnBuilder, args: &[i64]) -> V {
+    let vs: Vec<V> = args.iter().map(|&a| k(f, a)).collect();
+    let r = f.vreg();
+    f.push(Syscall(r, vs));
+    r
+}
+
+fn syscall_v(f: &mut FnBuilder, nr: i64, args: &[V]) -> V {
+    let mut vs = vec![k(f, nr)];
+    vs.extend(args);
+    let r = f.vreg();
+    f.push(Syscall(r, vs));
+    r
+}
+
+fn close(f: &mut FnBuilder, fd: V) {
+    syscall_v(f, 3, &[fd]);
+}
+
+/// New result object `tag` holding owned `payload`.
+fn result(f: &mut FnBuilder, tag: i64, payload: V) -> V {
+    let (size, drop, t) = (k(f, 32), f.vreg(), k(f, tag));
+    f.push(AddrFunc(drop, "rt_drop_payload".into()));
+    let o = call(f, "rt_alloc", vec![size, drop]);
+    f.push(Store(o, 16, t));
+    f.push(Store(o, 24, payload));
+    o
+}
+
+/// rt_fs_cpath(path) -> address of the NUL-terminated copy in `fs_pathbuf`.
+fn rt_fs_cpath() -> Func {
+    let mut f = FnBuilder::new("rt_fs_cpath", 1);
+    let s = f.param(0);
+    let (len, max, buf) = (load(&mut f, s, 16), k(&mut f, PATH_MAX - 1), data(&mut f, "fs_pathbuf"));
+    let long = cmp(&mut f, Cond::G, len, max);
+    let (cut, go) = (f.block(), f.block());
+    let n = f.vreg();
+    f.push(Copy(n, len));
+    f.push(Branch(long, cut, go));
+    f.switch_to(cut);
+    f.push(Copy(n, max));
+    f.push(Jump(go));
+    f.switch_to(go);
+    let src = bytes(&mut f, s);
+    f.push(Call(None, "rt_memcpy".into(), vec![buf, src, n]));
+    let (end, zero) = (bin(&mut f, BinOp::Add, buf, n), k(&mut f, 0));
+    f.push(Store8(end, 0, zero));
+    f.push(Ret(Some(buf)));
+    f.finish()
+}
+
+/// rt_fs_fail(path, errno) -> new `err` result with message `<path>: <what happened>`.
+fn rt_fs_fail() -> Func {
+    let mut f = FnBuilder::new("rt_fs_fail", 2);
+    let (path, e) = (f.param(0), f.param(1));
+    let msg = f.vreg();
+    let known = [(2, "fs_msg_noent"), (13, "fs_msg_acces"), (21, "fs_msg_isdir")];
+    let (other, done) = (f.block(), f.block());
+    for (no, sym) in known {
+        let (hit, next, c) = (f.block(), f.block(), k(&mut f, no));
+        let is = cmp(&mut f, Cond::E, e, c);
+        f.push(Branch(is, hit, next));
+        f.switch_to(hit);
+        let suffix = data(&mut f, sym);
+        let m = call(&mut f, "rt_str_concat", vec![path, suffix]);
+        f.push(Copy(msg, m));
+        f.push(Jump(done));
+        f.switch_to(next);
+    }
+    f.push(Jump(other));
+    f.switch_to(other);
+    let (pre, num) = (data(&mut f, "fs_msg_err"), call(&mut f, "rt_int_to_str", vec![e]));
+    let (m1, m) = (call(&mut f, "rt_str_concat", vec![path, pre]), f.vreg());
+    f.push(Call(Some(m), "rt_str_concat".into(), vec![m1, num]));
+    f.push(Call(None, "rt_dec".into(), vec![m1]));
+    f.push(Call(None, "rt_dec".into(), vec![num]));
+    f.push(Copy(msg, m));
+    f.push(Jump(done));
+    f.switch_to(done);
+    let (size, drop) = (k(&mut f, 24), f.vreg());
+    f.push(AddrFunc(drop, "rt_error_drop".into()));
+    let err = call(&mut f, "rt_alloc", vec![size, drop]);
+    f.push(Store(err, 16, msg));
+    let r = result(&mut f, 1, err);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_fs_read(path) -> `str!`: reads to EOF in doubling chunks.
+fn rt_fs_read() -> Func {
+    let mut f = FnBuilder::new("rt_fs_read", 1);
+    let path = f.param(0);
+    let (open_ok, open_bad, head, grow, rd, fail, eof) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let p = call(&mut f, "rt_fs_cpath", vec![path]);
+    let (flags, mode) = (k(&mut f, 0), k(&mut f, 0));
+    let fd = syscall_v(&mut f, 2, &[p, flags, mode]);
+    let zero = k(&mut f, 0);
+    let neg = cmp(&mut f, Cond::L, fd, zero);
+    f.push(Branch(neg, open_bad, open_ok));
+    f.switch_to(open_bad);
+    let e = bin(&mut f, BinOp::Sub, zero, fd);
+    let r = call(&mut f, "rt_fs_fail", vec![path, e]);
+    f.push(Ret(Some(r)));
+
+    f.switch_to(open_ok);
+    let (cap, len, init) = (f.vreg(), f.vreg(), k(&mut f, 4096));
+    f.push(Copy(cap, init));
+    f.push(Copy(len, zero));
+    let buf = f.vreg();
+    let b0 = call(&mut f, "rt_mem_alloc", vec![init]);
+    f.push(Copy(buf, b0));
+    f.push(Jump(head));
+
+    f.switch_to(head);
+    let full = cmp(&mut f, Cond::E, len, cap);
+    f.push(Branch(full, grow, rd));
+    f.switch_to(grow);
+    let (one, nb) = (k(&mut f, 1), f.vreg());
+    let cap2 = bin(&mut f, BinOp::Shl, cap, one);
+    f.push(Call(Some(nb), "rt_mem_alloc".into(), vec![cap2]));
+    f.push(Call(None, "rt_memcpy".into(), vec![nb, buf, len]));
+    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    f.push(Copy(buf, nb));
+    f.push(Copy(cap, cap2));
+    f.push(Jump(rd));
+    f.switch_to(rd);
+    let (at, room) = (bin(&mut f, BinOp::Add, buf, len), bin(&mut f, BinOp::Sub, cap, len));
+    let n = syscall_v(&mut f, 0, &[fd, at, room]);
+    let (eintr, chk, more) = (k(&mut f, -4), f.block(), f.block());
+    let retry = cmp(&mut f, Cond::E, n, eintr);
+    f.push(Branch(retry, head, chk));
+    f.switch_to(chk);
+    let bad = cmp(&mut f, Cond::L, n, zero);
+    let (is_eof, notbad) = (f.block(), f.block());
+    f.push(Branch(bad, fail, notbad));
+    f.switch_to(notbad);
+    let z = cmp(&mut f, Cond::E, n, zero);
+    f.push(Branch(z, is_eof, more));
+    f.switch_to(more);
+    f.push(Bin(BinOp::Add, len, len, n));
+    f.push(Jump(head));
+
+    f.switch_to(fail);
+    close(&mut f, fd);
+    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    let e = bin(&mut f, BinOp::Sub, zero, n);
+    let r = call(&mut f, "rt_fs_fail", vec![path, e]);
+    f.push(Ret(Some(r)));
+
+    f.switch_to(is_eof);
+    f.push(Jump(eof));
+    f.switch_to(eof);
+    close(&mut f, fd);
+    let s = str_new(&mut f, len);
+    let d = bytes(&mut f, s);
+    f.push(Call(None, "rt_memcpy".into(), vec![d, buf, len]));
+    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    let r = result(&mut f, 0, s);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_fs_write(path, text) -> `!`: create/truncate (0644), write everything.
+fn rt_fs_write() -> Func {
+    let mut f = FnBuilder::new("rt_fs_write", 2);
+    let (path, text) = (f.param(0), f.param(1));
+    let (open_ok, open_bad, head, wr, fail, done) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let p = call(&mut f, "rt_fs_cpath", vec![path]);
+    let (flags, mode) = (k(&mut f, 0x241), k(&mut f, 0o644));
+    let fd = syscall_v(&mut f, 2, &[p, flags, mode]);
+    let zero = k(&mut f, 0);
+    let neg = cmp(&mut f, Cond::L, fd, zero);
+    f.push(Branch(neg, open_bad, open_ok));
+    f.switch_to(open_bad);
+    let e = bin(&mut f, BinOp::Sub, zero, fd);
+    let r = call(&mut f, "rt_fs_fail", vec![path, e]);
+    f.push(Ret(Some(r)));
+
+    f.switch_to(open_ok);
+    let (len, off, src) = (load(&mut f, text, 16), f.vreg(), bytes(&mut f, text));
+    f.push(Copy(off, zero));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, off, len);
+    f.push(Branch(more, wr, done));
+    f.switch_to(wr);
+    let (at, left) = (bin(&mut f, BinOp::Add, src, off), bin(&mut f, BinOp::Sub, len, off));
+    let n = syscall_v(&mut f, 1, &[fd, at, left]);
+    let (eintr, chk, adv) = (k(&mut f, -4), f.block(), f.block());
+    let retry = cmp(&mut f, Cond::E, n, eintr);
+    f.push(Branch(retry, head, chk));
+    f.switch_to(chk);
+    let bad = cmp(&mut f, Cond::L, n, zero);
+    f.push(Branch(bad, fail, adv));
+    f.switch_to(adv);
+    f.push(Bin(BinOp::Add, off, off, n));
+    f.push(Jump(head));
+
+    f.switch_to(fail);
+    close(&mut f, fd);
+    let e = bin(&mut f, BinOp::Sub, zero, n);
+    let r = call(&mut f, "rt_fs_fail", vec![path, e]);
+    f.push(Ret(Some(r)));
+
+    f.switch_to(done);
+    close(&mut f, fd);
+    let ok = data(&mut f, "res_ok_void");
+    f.push(Ret(Some(ok)));
+    f.finish()
+}
+
+/// rt_fs_exists(path) -> bool, by access(path, F_OK).
+fn rt_fs_exists() -> Func {
+    let mut f = FnBuilder::new("rt_fs_exists", 1);
+    let a = f.param(0);
+    let p = call(&mut f, "rt_fs_cpath", vec![a]);
+    let zero = k(&mut f, 0);
+    let r = syscall_v(&mut f, 21, &[p, zero]);
+    let ok = cmp(&mut f, Cond::E, r, zero);
+    f.push(Ret(Some(ok)));
+    f.finish()
+}
+
+/// rt_io_append(src, n): append n bytes to the line accumulator (`io_acc` block, `io_cap`, `io_len`).
+fn rt_io_append() -> Func {
+    let mut f = FnBuilder::new("rt_io_append", 2);
+    let (src, n) = (f.param(0), f.param(1));
+    let (acc_a, cap_a, len_a) = (data(&mut f, "io_acc"), data(&mut f, "io_cap"), data(&mut f, "io_len"));
+    let (len, cap, acc) = (load(&mut f, len_a, 0), load(&mut f, cap_a, 0), load(&mut f, acc_a, 0));
+    let need = bin(&mut f, BinOp::Add, len, n);
+    let big = cmp(&mut f, Cond::G, need, cap);
+    let (grow, free_old, swap, copy) = (f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(big, grow, copy));
+    f.switch_to(grow);
+    let (one, c64) = (k(&mut f, 1), k(&mut f, 64));
+    let twice = bin(&mut f, BinOp::Shl, need, one);
+    let small = cmp(&mut f, Cond::L, twice, c64);
+    let newcap = f.vreg();
+    f.push(Copy(newcap, twice));
+    let (min, keep) = (f.block(), f.block());
+    f.push(Branch(small, min, keep));
+    f.switch_to(min);
+    f.push(Copy(newcap, c64));
+    f.push(Jump(keep));
+    f.switch_to(keep);
+    let nb = call(&mut f, "rt_mem_alloc", vec![newcap]);
+    f.push(Call(None, "rt_memcpy".into(), vec![nb, acc, len]));
+    f.push(Branch(acc, free_old, swap));
+    f.switch_to(free_old);
+    f.push(Call(None, "rt_mem_free".into(), vec![acc]));
+    f.push(Jump(swap));
+    f.switch_to(swap);
+    f.push(Store(acc_a, 0, nb));
+    f.push(Store(cap_a, 0, newcap));
+    f.push(Jump(copy));
+    f.switch_to(copy);
+    let acc = load(&mut f, acc_a, 0);
+    let dst = bin(&mut f, BinOp::Add, acc, len);
+    f.push(Call(None, "rt_memcpy".into(), vec![dst, src, n]));
+    f.push(Store(len_a, 0, need));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_io_read_line() -> `str?`: next stdin line without its `\n` / `\r\n`; none at EOF with nothing read.
+/// Input is buffered in `io_buf` ([io_pos, io_end) unread); a line spanning refills is accumulated.
+fn rt_io_read_line() -> Func {
+    let mut f = FnBuilder::new("rt_io_read_line", 0);
+    let (head, refill, chk, got, scan, sloop, sbody, step, found, nofound, eof, finish) = (
+        f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(),
+    );
+    let (zero, one, nl) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 10));
+    let (buf, pos_a, end_a, len_a) = (data(&mut f, "io_buf"), data(&mut f, "io_pos"), data(&mut f, "io_end"), data(&mut f, "io_len"));
+    f.push(Jump(head));
+
+    f.switch_to(head);
+    let (pos, end) = (load(&mut f, pos_a, 0), load(&mut f, end_a, 0));
+    let empty = cmp(&mut f, Cond::E, pos, end);
+    f.push(Branch(empty, refill, scan));
+
+    // read errors are treated as EOF
+    f.switch_to(refill);
+    let (fd, size) = (k(&mut f, 0), k(&mut f, IO_BUF));
+    let n = syscall_v(&mut f, 0, &[fd, buf, size]);
+    let eintr = k(&mut f, -4);
+    let retry = cmp(&mut f, Cond::E, n, eintr);
+    f.push(Branch(retry, head, chk));
+    f.switch_to(chk);
+    let eofish = cmp(&mut f, Cond::Le, n, zero);
+    f.push(Branch(eofish, eof, got));
+    f.switch_to(got);
+    f.push(Store(pos_a, 0, zero));
+    f.push(Store(end_a, 0, n));
+    f.push(Jump(head));
+
+    f.switch_to(scan);
+    let i = f.vreg();
+    f.push(Copy(i, pos));
+    f.push(Jump(sloop));
+    f.switch_to(sloop);
+    let more = cmp(&mut f, Cond::L, i, end);
+    f.push(Branch(more, sbody, nofound));
+    f.switch_to(sbody);
+    let (a, c) = (bin(&mut f, BinOp::Add, buf, i), f.vreg());
+    f.push(Load8(c, a, 0));
+    let isnl = cmp(&mut f, Cond::E, c, nl);
+    f.push(Branch(isnl, found, step));
+    f.switch_to(step);
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(sloop));
+
+    // no newline in the buffer: keep all of it and read more
+    f.switch_to(nofound);
+    let (src, chunk) = (bin(&mut f, BinOp::Add, buf, pos), bin(&mut f, BinOp::Sub, end, pos));
+    f.push(Call(None, "rt_io_append".into(), vec![src, chunk]));
+    f.push(Store(pos_a, 0, end));
+    f.push(Jump(head));
+
+    f.switch_to(found);
+    let (src, chunk) = (bin(&mut f, BinOp::Add, buf, pos), bin(&mut f, BinOp::Sub, i, pos));
+    f.push(Call(None, "rt_io_append".into(), vec![src, chunk]));
+    let next = bin(&mut f, BinOp::Add, i, one);
+    f.push(Store(pos_a, 0, next));
+    f.push(Jump(finish));
+
+    // EOF: a partial last line still counts
+    f.switch_to(eof);
+    let len = load(&mut f, len_a, 0);
+    let (none, finish2) = (f.block(), f.block());
+    f.push(Branch(len, finish2, none));
+    f.switch_to(none);
+    let r = data(&mut f, "opt_none");
+    f.push(Ret(Some(r)));
+    f.switch_to(finish2);
+    f.push(Jump(finish));
+
+    f.switch_to(finish);
+    let (acc_a, cap_a) = (data(&mut f, "io_acc"), data(&mut f, "io_cap"));
+    let (acc, len) = (load(&mut f, acc_a, 0), load(&mut f, len_a, 0));
+    let (strip, mk, n) = (f.block(), f.block(), f.vreg());
+    f.push(Copy(n, len));
+    let has = cmp(&mut f, Cond::G, len, zero);
+    let (peek, _) = (f.block(), 0);
+    f.push(Branch(has, peek, mk));
+    f.switch_to(peek);
+    let (last_a, last) = (bin(&mut f, BinOp::Add, acc, len), f.vreg());
+    f.push(Load8(last, last_a, -1));
+    let cr = k(&mut f, 13);
+    let iscr = cmp(&mut f, Cond::E, last, cr);
+    f.push(Branch(iscr, strip, mk));
+    f.switch_to(strip);
+    f.push(Bin(BinOp::Sub, n, n, one));
+    f.push(Jump(mk));
+    f.switch_to(mk);
+    let s = str_new(&mut f, n);
+    let d = bytes(&mut f, s);
+    f.push(Call(None, "rt_memcpy".into(), vec![d, acc, n]));
+    let (free, done) = (f.block(), f.block());
+    f.push(Branch(acc, free, done));
+    f.switch_to(free);
+    f.push(Call(None, "rt_mem_free".into(), vec![acc]));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Store(acc_a, 0, zero));
+    f.push(Store(cap_a, 0, zero));
+    f.push(Store(len_a, 0, zero));
+    let r = result(&mut f, 1, s);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+pub fn add_fs_runtime(m: &mut Module) {
+    m.funcs.extend([rt_fs_cpath(), rt_fs_fail(), rt_fs_read(), rt_fs_write(), rt_fs_exists(), rt_io_append(), rt_io_read_line()]);
+    for (n, t) in [
+        ("fs_msg_noent", ": file not found"),
+        ("fs_msg_acces", ": permission denied"),
+        ("fs_msg_isdir", ": is a directory"),
+        ("fs_msg_err", ": error "),
+    ] {
+        // an immortal str object, like a string literal
+        m.rodata.push((n.into(), [(-1i64).to_le_bytes(), [0; 8]].concat().into_iter().chain(lp(t.as_bytes())).collect()));
+    }
+    for (n, sz) in [("fs_pathbuf", PATH_MAX), ("io_buf", IO_BUF), ("io_pos", 8), ("io_end", 8), ("io_acc", 8), ("io_cap", 8), ("io_len", 8)] {
+        m.data.push((n.into(), sz as u64));
+    }
+}

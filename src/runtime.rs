@@ -21,7 +21,7 @@ pub(crate) fn bin(f: &mut FnBuilder, op: BinOp, a: V, b: V) -> V {
     v
 }
 
-fn data(f: &mut FnBuilder, sym: &str) -> V {
+pub(crate) fn data(f: &mut FnBuilder, sym: &str) -> V {
     let v = f.vreg();
     f.push(AddrData(v, sym.into()));
     v
@@ -442,7 +442,7 @@ fn rt_memcpy() -> Func {
 }
 
 /// New string object of length n (bytes uninitialised for the caller to fill).
-fn str_new(f: &mut FnBuilder, n: V) -> V {
+pub(crate) fn str_new(f: &mut FnBuilder, n: V) -> V {
     let (hdr, drop) = (k(f, 24), k(f, 0));
     let size = bin(f, BinOp::Add, n, hdr);
     let s = call(f, "rt_alloc", vec![size, drop]);
@@ -450,7 +450,7 @@ fn str_new(f: &mut FnBuilder, n: V) -> V {
     s
 }
 
-fn bytes(f: &mut FnBuilder, s: V) -> V {
+pub(crate) fn bytes(f: &mut FnBuilder, s: V) -> V {
     let c24 = k(f, 24);
     bin(f, BinOp::Add, s, c24)
 }
@@ -1396,6 +1396,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         rt_put_digits(), rt_put_zeros(), rt_float_to_str(), rt_print_float(),
     ]);
     crate::map::add_map_runtime(m);
+    crate::fs::add_fs_runtime(m);
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
     m.rodata.push(("opt_none".into(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));
     // The one shared `ok` of every `-> !` function: immortal, tag 0, no payload.

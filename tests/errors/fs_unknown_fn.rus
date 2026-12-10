@@ -1,0 +1,5 @@
+# error: unknown function 'fs.nope'
+use fs
+
+fn main():
+    let t = fs.nope("x")

@@ -630,6 +630,9 @@ impl<'a> C<'a> {
                 } else if name == "error" {
                     self.args(&[Type::Str], args, l, c)?;
                     Type::Error
+                } else if let Some((ps, ret)) = crate::fs::signature(name) {
+                    self.args(&ps, args, l, c)?;
+                    ret
                 } else if let Some((t, ..)) = self.lookup(name) {
                     let Type::Fn(ps, ret) = t.clone() else {
                         return err(l, c, format!("'{}' is not a function", name));
@@ -685,6 +688,11 @@ impl<'a> C<'a> {
                 }
             }
             ExprKind::Method { recv, name, args } => {
+                if let ExprKind::Name(m) = &recv.kind {
+                    if crate::modules::STD.contains(&m.as_str()) && self.lookup(m).is_none() {
+                        return err(recv.line, recv.col, format!("'{}' is not imported (add 'use {}')", m, m));
+                    }
+                }
                 let tr = self.expr(recv, None)?;
                 let m = name.as_str();
                 match (&tr, m) {

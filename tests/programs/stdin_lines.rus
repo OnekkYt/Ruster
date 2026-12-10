@@ -1,0 +1,14 @@
+use io
+
+fn main():
+    var n = 0
+    while true:
+        match io.read_line():
+            some line:
+                n += 1
+                if line.len() > 100:
+                    print(n.to_str() + ": long " + line.len().to_str())
+                else:
+                    print(n.to_str() + ": [" + line + "]")
+            none: break
+    print("done")

@@ -1016,6 +1016,13 @@ impl<'a> Cx<'a> {
                 self.push(Store(o, 16, m));
                 o
             }
+            ExprKind::Call { name, args } if crate::fs::signature(name).is_some() => {
+                let vs = self.vals(&args.iter().collect::<Vec<_>>());
+                let rt = format!("rt_{}", name.replace('.', "_"));
+                let r = self.call(&rt, vs.clone());
+                for v in vs { self.dec(v); } // string args are borrowed by the runtime
+                return Some(r);
+            }
             ExprKind::Call { name, args } if self.local(name).is_some() => {
                 let slot = self.lookup(name);
                 let mark = self.mark();

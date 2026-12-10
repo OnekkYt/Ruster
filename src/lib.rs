@@ -2,6 +2,7 @@ pub mod ast;
 pub mod elf;
 pub mod codegen;
 pub mod error;
+pub mod fs;
 pub mod ir;
 pub mod lexer;
 pub mod lower;

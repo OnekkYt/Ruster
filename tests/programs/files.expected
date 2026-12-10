@@ -1,0 +1,13 @@
+written
+true
+false
+read 11: hello
+world
+error: /tmp/ruster_no_such_file.txt: file not found
+error: /tmp: is a directory
+error: /tmp/ruster_no_such_dir/x.txt: file not found
+written
+read 0: 
+written
+true
+40000
