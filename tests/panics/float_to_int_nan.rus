@@ -1,0 +1,4 @@
+# panic: float out of range
+fn main():
+    let n = 0.0 / 0.0
+    print(n.to_int())

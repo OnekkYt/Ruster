@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
     Int,
+    Float,
     Bool,
     Str,
     Void,
@@ -98,6 +99,7 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
         TypeExpr::List(e) => Ok(Type::List(Box::new(resolve(prog, e)?))),
         TypeExpr::Name(n) => match n.as_str() {
             "int" => Ok(Type::Int),
+            "float" => Ok(Type::Float),
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
             _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct).ok_or_else(|| n.clone()),
@@ -121,6 +123,7 @@ impl<'a> C<'a> {
     fn show(&self, t: &Type) -> String {
         match t {
             Type::Int => "int".into(),
+            Type::Float => "float".into(),
             Type::Bool => "bool".into(),
             Type::Str => "str".into(),
             Type::Void => "void".into(),
@@ -197,8 +200,8 @@ impl<'a> C<'a> {
                 self.want(&tt, &vt, value.line, value.col)?;
                 match op {
                     None => {}
-                    Some(BinOp::Add) if tt == Type::Int || tt == Type::Str => {}
-                    Some(BinOp::Sub) if tt == Type::Int => {}
+                    Some(BinOp::Add) if matches!(tt, Type::Int | Type::Float | Type::Str) => {}
+                    Some(BinOp::Sub) if matches!(tt, Type::Int | Type::Float) => {}
                     _ => return err(s.line, s.col, format!("cannot apply compound assignment to {}", self.show(&tt))),
                 }
             }
@@ -265,6 +268,7 @@ impl<'a> C<'a> {
         let (l, c) = (e.line, e.col);
         let t = match &e.kind {
             ExprKind::Int(_) => Type::Int,
+            ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
             ExprKind::Name(n) => match self.lookup(n) {
@@ -290,28 +294,37 @@ impl<'a> C<'a> {
             ExprKind::Unary(op, x) => {
                 let want = if *op == UnOp::Neg { Type::Int } else { Type::Bool };
                 let t = self.expr(x, None)?;
+                if *op == UnOp::Neg && t == Type::Float { return self.done(e, t); }
                 self.want(&want, &t, x.line, x.col)?;
                 want
             }
             ExprKind::Binary(op, a, b) => {
                 let ta = self.expr(a, None)?;
                 let tb = self.expr(b, Some(&ta))?;
+                if matches!((&ta, &tb), (Type::Int, Type::Float) | (Type::Float, Type::Int)) {
+                    let verb = match op {
+                        BinOp::Add => "add", BinOp::Sub => "subtract", BinOp::Mul => "multiply", BinOp::Div => "divide",
+                        BinOp::Rem => "take the remainder of", BinOp::And | BinOp::Or => "combine", _ => "compare",
+                    };
+                    return err(l, c, format!("cannot {} {} and {}", verb, self.show(&ta), self.show(&tb)));
+                }
                 self.want(&ta, &tb, b.line, b.col)?;
                 match op {
-                    BinOp::Add if ta == Type::Int || ta == Type::Str => ta,
+                    BinOp::Add if matches!(ta, Type::Int | Type::Float | Type::Str) => ta,
                     BinOp::Add => return err(l, c, format!("cannot add {}", self.show(&ta))),
+                    BinOp::Sub | BinOp::Mul | BinOp::Div if ta == Type::Float => ta,
                     BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                         self.want(&Type::Int, &ta, a.line, a.col)?;
                         Type::Int
                     }
                     BinOp::Eq | BinOp::Ne => {
-                        if !matches!(ta, Type::Int | Type::Bool | Type::Str) {
+                        if !matches!(ta, Type::Int | Type::Float | Type::Bool | Type::Str) {
                             return err(l, c, format!("cannot compare {}", self.show(&ta)));
                         }
                         Type::Bool
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        self.want(&Type::Int, &ta, a.line, a.col)?;
+                        if ta != Type::Float { self.want(&Type::Int, &ta, a.line, a.col)?; }
                         Type::Bool
                     }
                     BinOp::And | BinOp::Or => {
@@ -326,7 +339,7 @@ impl<'a> C<'a> {
                         return err(l, c, format!("expected 1 argument(s), found {}", args.len()));
                     }
                     let t = self.expr(&args[0], None)?;
-                    if !matches!(t, Type::Int | Type::Bool | Type::Str) {
+                    if !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str) {
                         return err(args[0].line, args[0].col, format!("cannot print {}", self.show(&t)));
                     }
                     Type::Void
@@ -380,13 +393,19 @@ impl<'a> C<'a> {
                 let m = name.as_str();
                 match (&tr, m) {
                     (Type::List(_) | Type::Str, "len") => { self.args(&[], args, l, c)?; Type::Int }
-                    (Type::Int, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
+                    (Type::Int, "to_float") => { self.args(&[], args, l, c)?; Type::Float }
+                    (Type::Float, "to_int") => { self.args(&[], args, l, c)?; Type::Int }
+                    (Type::Float | Type::Int, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
                     _ => return err(l, c, format!("no method '{}' on {}", name, self.show(&tr))),
                 }
             }
         };
+        self.done(e, t)
+    }
+
+    fn done(&self, e: &Expr, t: Type) -> R<Type> {
         *e.ty.borrow_mut() = Some(t.clone());
         Ok(t)
     }

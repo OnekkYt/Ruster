@@ -3,6 +3,7 @@ use crate::error::{err, CompileError};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
     Int(u64),
+    Float(f64),
     Str(String),
     Ident(String),
     Kw(&'static str),
@@ -96,13 +97,29 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                 }
             }
             '0'..='9' => {
-                let mut v: u64 = 0;
+                let st = i;
                 while i < c.len() && c[i].is_ascii_digit() {
-                    v = match v.checked_mul(10).and_then(|v| v.checked_add(c[i] as u64 - '0' as u64)) {
+                    i += 1;
+                }
+                // `1.5` is a float; `1.` and `3.to_float()` stay an int followed by `.`.
+                if c.get(i) == Some(&'.') && c.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                    i += 1;
+                    while i < c.len() && c[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let x: f64 = c[st..i].iter().collect::<String>().parse().unwrap();
+                    if !x.is_finite() {
+                        return err(line, col, "float literal too large");
+                    }
+                    out.push(Token { tok: Tok::Float(x), line, col });
+                    continue;
+                }
+                let mut v: u64 = 0;
+                for d in &c[st..i] {
+                    v = match v.checked_mul(10).and_then(|v| v.checked_add(*d as u64 - '0' as u64)) {
                         Some(v) => v,
                         None => return err(line, col, "integer literal too large"),
                     };
-                    i += 1;
                 }
                 out.push(Token { tok: Tok::Int(v), line, col });
             }
@@ -234,6 +251,16 @@ mod tests {
         assert_eq!(lex("!").unwrap_err().msg, "unexpected character '!'");
         assert_eq!(toks("18446744073709551615")[0], Int(u64::MAX));
         assert_eq!(lex("18446744073709551616").unwrap_err().msg, "integer literal too large");
+    }
+
+    #[test]
+    fn floats() {
+        use Tok::*;
+        assert_eq!(toks("1.5"), vec![Float(1.5), Newline, Eof]);
+        assert_eq!(toks("3.to_float"), vec![Int(3), Op("."), Ident("to_float".into()), Newline, Eof]);
+        assert_eq!(toks("1..2"), vec![Int(1), Op(".."), Int(2), Newline, Eof]);
+        assert_eq!(toks(".5"), vec![Op("."), Int(5), Newline, Eof]);
+        assert_eq!(toks("1."), vec![Int(1), Op("."), Newline, Eof]);
     }
 
     #[test]

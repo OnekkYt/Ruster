@@ -1,7 +1,7 @@
 //! IR -> x86-64. Every vreg lives in a stack slot; rax/rcx/rdx are scratch.
 //! Calls: args pushed right-to-left, caller pops; callee reads arg i at [rbp+16+8i]; result in rax.
 use crate::elf;
-use crate::ir::{BinOp, Inst, Module, V};
+use crate::ir::{BinOp, FCond, FOp, Inst, Module, V};
 use crate::x86::{Asm, Cond, Reg, Reg::*};
 use std::collections::HashMap;
 
@@ -136,6 +136,62 @@ fn emit_inst(a: &mut Asm, inst: &Inst, fx: &mut Fixups, jumps: &mut Vec<(usize, 
             ld(a, Rcx, *y);
             a.cmp_rr(Rax, Rcx);
             a.setcc(*c, Rax);
+            st(a, *d, Rax);
+        }
+        Inst::FBin(op, d, x, y) => {
+            ld(a, Rax, *x);
+            a.movq_xr(0, Rax);
+            ld(a, Rax, *y);
+            a.movq_xr(1, Rax);
+            match op {
+                FOp::Add => a.addsd(0, 1),
+                FOp::Sub => a.subsd(0, 1),
+                FOp::Mul => a.mulsd(0, 1),
+                FOp::Div => a.divsd(0, 1),
+            }
+            a.movq_rx(Rax, 0);
+            st(a, *d, Rax);
+        }
+        Inst::FCmp(c, d, x, y) => {
+            // ucomisd sets ZF=PF=CF=1 when unordered; `A`/`Ae` are false then, so < and <= swap operands.
+            let (l, r) = if matches!(c, FCond::Lt | FCond::Le) { (*y, *x) } else { (*x, *y) };
+            ld(a, Rax, l);
+            a.movq_xr(0, Rax);
+            ld(a, Rax, r);
+            a.movq_xr(1, Rax);
+            a.ucomisd(0, 1);
+            match c {
+                FCond::Eq => { a.setcc(Cond::E, Rax); a.setcc(Cond::Np, Rcx); a.and_rr(Rax, Rcx) }
+                FCond::Ne => { a.setcc(Cond::Ne, Rax); a.setcc(Cond::P, Rcx); a.or_rr(Rax, Rcx) }
+                FCond::Lt | FCond::Gt => a.setcc(Cond::A, Rax),
+                FCond::Le | FCond::Ge => a.setcc(Cond::Ae, Rax),
+            }
+            st(a, *d, Rax);
+        }
+        Inst::IntToF(d, x) => {
+            ld(a, Rax, *x);
+            a.cvtsi2sd(0, Rax);
+            a.movq_rx(Rax, 0);
+            st(a, *d, Rax);
+        }
+        Inst::FToInt(d, x, bad) => {
+            ld(a, Rax, *x);
+            a.movq_xr(0, Rax);
+            a.cvttsd2si(Rcx, 0);
+            // cvttsd2si yields i64::MIN for NaN/out of range; that is right only for -2^63 itself.
+            a.mov_ri(Rdx, i64::MIN);
+            a.cmp_rr(Rcx, Rdx);
+            let ok = a.jcc_rel32(Cond::Ne);
+            a.mov_ri(Rdx, (-9223372036854775808f64).to_bits() as i64);
+            a.cmp_rr(Rax, Rdx);
+            jumps.push((a.jcc_rel32(Cond::Ne), *bad));
+            a.patch_rel32(ok, a.code.len());
+            st(a, *d, Rcx);
+        }
+        Inst::FNeg(d, x) => {
+            ld(a, Rax, *x);
+            a.mov_ri(Rcx, i64::MIN);
+            a.xor_rr(Rax, Rcx);
             st(a, *d, Rax);
         }
         Inst::Load(d, b, off) => { ld(a, Rcx, *b); a.load(Rax, Rcx, *off); st(a, *d, Rax) }

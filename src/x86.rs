@@ -4,7 +4,7 @@
 pub enum Reg { Rax = 0, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Cond { O = 0, E = 4, Ne = 5, L = 0xC, Le = 0xE, G = 0xF, Ge = 0xD }
+pub enum Cond { O = 0, E = 4, Ne = 5, L = 0xC, Le = 0xE, G = 0xF, Ge = 0xD, A = 7, Ae = 3, B = 2, Be = 6, P = 0xA, Np = 0xB }
 
 #[derive(Default)]
 pub struct Asm { pub code: Vec<u8> }
@@ -69,6 +69,19 @@ impl Asm {
         self.b(&[0x40 | (n >> 3), 0x0F, 0x90 + c as u8, 0xC0 | (n & 7)]); // REX so sil/dil work
         self.rr(&[0x0F, 0xB6], n, n);
     }
+    // SSE2 scalar double. Operands are xmm register numbers (0-7: no REX needed for xmm-xmm forms).
+    fn sse(&mut self, prefix: u8, op: u8, dst: u8, src: u8) {
+        self.b(&[prefix, 0x0F, op, 0xC0 | dst << 3 | src]);
+    }
+    pub fn movq_xr(&mut self, x: u8, r: Reg) { self.code.push(0x66); self.rr(&[0x0F, 0x6E], x, r as u8) }
+    pub fn movq_rx(&mut self, r: Reg, x: u8) { self.code.push(0x66); self.rr(&[0x0F, 0x7E], x, r as u8) }
+    pub fn addsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x58, d, s) }
+    pub fn mulsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x59, d, s) }
+    pub fn subsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x5C, d, s) }
+    pub fn divsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x5E, d, s) }
+    pub fn ucomisd(&mut self, a: u8, b: u8) { self.sse(0x66, 0x2E, a, b) }
+    pub fn cvtsi2sd(&mut self, x: u8, r: Reg) { self.code.push(0xF2); self.rr(&[0x0F, 0x2A], x, r as u8) }
+    pub fn cvttsd2si(&mut self, r: Reg, x: u8) { self.code.push(0xF2); self.rr(&[0x0F, 0x2C], r as u8, x) }
     pub fn push(&mut self, r: Reg) {
         let n = r as u8;
         if n >= 8 { self.code.push(0x41); }
@@ -179,6 +192,19 @@ mod tests {
         assert_eq!(enc(|a| a.load(Rax, R9, 8)), h(&[0x49,0x8b,0x81,8,0,0,0]));
         assert_eq!(enc(|a| a.store(Rsp, 8, R10)), h(&[0x4c,0x89,0x94,0x24,8,0,0,0]));
         assert_eq!(enc(|a| a.store(R8, 0, R9)), h(&[0x4d,0x89,0x88,0,0,0,0]));
+        assert_eq!(enc(|a| a.movq_xr(0, Rax)), h(&[0x66,0x48,0x0f,0x6e,0xc0]));
+        assert_eq!(enc(|a| a.movq_xr(1, Rcx)), h(&[0x66,0x48,0x0f,0x6e,0xc9]));
+        assert_eq!(enc(|a| a.movq_rx(Rax, 0)), h(&[0x66,0x48,0x0f,0x7e,0xc0]));
+        assert_eq!(enc(|a| a.movq_rx(Rdx, 1)), h(&[0x66,0x48,0x0f,0x7e,0xca]));
+        assert_eq!(enc(|a| a.addsd(0, 1)), h(&[0xf2,0x0f,0x58,0xc1]));
+        assert_eq!(enc(|a| a.subsd(0, 1)), h(&[0xf2,0x0f,0x5c,0xc1]));
+        assert_eq!(enc(|a| a.mulsd(1, 0)), h(&[0xf2,0x0f,0x59,0xc8]));
+        assert_eq!(enc(|a| a.divsd(0, 1)), h(&[0xf2,0x0f,0x5e,0xc1]));
+        assert_eq!(enc(|a| a.ucomisd(0, 1)), h(&[0x66,0x0f,0x2e,0xc1]));
+        assert_eq!(enc(|a| a.cvtsi2sd(0, Rax)), h(&[0xf2,0x48,0x0f,0x2a,0xc0]));
+        assert_eq!(enc(|a| a.cvttsd2si(Rcx, 0)), h(&[0xf2,0x48,0x0f,0x2c,0xc8]));
+        assert_eq!(enc(|a| a.setcc(A, Rax)), h(&[0x40,0x0f,0x97,0xc0,0x48,0x0f,0xb6,0xc0]));
+        assert_eq!(enc(|a| a.setcc(Np, Rcx)), h(&[0x40,0x0f,0x9b,0xc1,0x48,0x0f,0xb6,0xc9]));
         assert_eq!(enc(|a| a.mov_ri(R9, -1)), h(&[0x49,0xb9,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff]));
     }
 }

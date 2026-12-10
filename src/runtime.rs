@@ -1,5 +1,5 @@
 //! Runtime helpers, built as IR functions and appended to the user's module.
-use crate::ir::{BinOp, FnBuilder, Func, Inst::*, Module, V};
+use crate::ir::{BinOp, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::x86::Cond;
 
 /// Length-prefixed rodata blob: 8-byte little-endian length, then the bytes.
@@ -502,6 +502,306 @@ fn rt_int_to_str() -> Func {
     f.finish()
 }
 
+fn kf(f: &mut FnBuilder, x: f64) -> V { k(f, x.to_bits() as i64) }
+
+fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
+    let v = f.vreg();
+    f.push(FBin(op, v, a, b));
+    v
+}
+
+fn fcmp(f: &mut FnBuilder, c: FCond, a: V, b: V) -> V {
+    let v = f.vreg();
+    f.push(FCmp(c, v, a, b));
+    v
+}
+
+/// Append one byte to the float buffer at write pointer `w` (a mutable vreg).
+fn put(f: &mut FnBuilder, w: V, ch: u8) {
+    let (c, one) = (k(f, ch as i64), k(f, 1));
+    f.push(Store8(w, 0, c));
+    f.push(Bin(BinOp::Add, w, w, one));
+}
+
+/// rt_put_digits(w, src, n) -> w + n: copy n bytes.
+fn rt_put_digits() -> Func {
+    let mut f = FnBuilder::new("rt_put_digits", 3);
+    let (w, src, n) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "rt_memcpy".into(), vec![w, src, n]));
+    let r = bin(&mut f, BinOp::Add, w, n);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_put_zeros(w, n) -> w + n: n '0' bytes.
+fn rt_put_zeros() -> Func {
+    let mut f = FnBuilder::new("rt_put_zeros", 2);
+    let (w, n) = (f.param(0), f.param(1));
+    let (head, body, done) = (f.block(), f.block(), f.block());
+    let i = k(&mut f, 0);
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, i, n);
+    f.push(Branch(more, body, done));
+    f.switch_to(body);
+    let (c, one) = (k(&mut f, 48), k(&mut f, 1));
+    let p = bin(&mut f, BinOp::Add, w, i);
+    f.push(Store8(p, 0, c));
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(done);
+    let r = bin(&mut f, BinOp::Add, w, n);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// `pow10 + 8 * kk`, loaded: 10^kk as a float (kk in 0..=22, all exactly representable).
+fn pow10(f: &mut FnBuilder, kk: V) -> V {
+    let (t, three) = (data(f, "pow10"), k(f, 3));
+    let off = bin(f, BinOp::Shl, kk, three);
+    let p = bin(f, BinOp::Add, t, off);
+    load(f, p, 0)
+}
+
+/// rt_float_to_str(bits) -> str: `nan`, `inf`, `-inf`, else 15 significant digits with trailing zeros
+/// trimmed: plain (`0.3`, `2.0`, `123456.789`) or `<d.ddd>e<exp>` when the exponent is >= 15 or < -5.
+/// shortcut: scaling by powers of ten rounds once or twice, so the 15th digit can be off by one for
+/// extreme magnitudes; switch to exact big-integer scaling if that ever matters.
+fn rt_float_to_str() -> Func {
+    let mut f = FnBuilder::new("rt_float_to_str", 1);
+    let bits = f.param(0);
+    let buf = data(&mut f, "fltbuf");
+    let w = f.vreg();
+    f.push(Copy(w, buf));
+    let (fin, not_nan, finite, general) = (f.block(), f.block(), f.block(), f.block());
+    let (absm, sh, inf_bits) = (k(&mut f, i64::MAX), k(&mut f, 63), k(&mut f, 0x7FF0_0000_0000_0000));
+    let (abs, sign) = (bin(&mut f, BinOp::And, bits, absm), bin(&mut f, BinOp::Shr, bits, sh));
+    let is_nan = cmp(&mut f, Cond::G, abs, inf_bits);
+    let nan = f.block();
+    f.push(Branch(is_nan, nan, not_nan));
+    f.switch_to(nan);
+    for ch in *b"nan" { put(&mut f, w, ch); }
+    f.push(Jump(fin));
+    f.switch_to(not_nan);
+    let (neg, done_sign) = (f.block(), f.block());
+    f.push(Branch(sign, neg, done_sign));
+    f.switch_to(neg);
+    put(&mut f, w, b'-');
+    f.push(Jump(done_sign));
+    f.switch_to(done_sign);
+    let is_inf = cmp(&mut f, Cond::E, abs, inf_bits);
+    let inf = f.block();
+    f.push(Branch(is_inf, inf, finite));
+    f.switch_to(inf);
+    for ch in *b"inf" { put(&mut f, w, ch); }
+    f.push(Jump(fin));
+    f.switch_to(finite);
+    let zero = k(&mut f, 0);
+    let is_zero = cmp(&mut f, Cond::E, abs, zero);
+    let zblk = f.block();
+    f.push(Branch(is_zero, zblk, general));
+    f.switch_to(zblk);
+    for ch in *b"0.0" { put(&mut f, w, ch); }
+    f.push(Jump(fin));
+
+    // Scale x = |value| into [1e14, 1e15) by x * 10^-e, in steps of 1e22 then one exact power.
+    f.switch_to(general);
+    let x = f.vreg();
+    f.push(Copy(x, abs));
+    let e = k(&mut f, 0);
+    let (hi, up, scaled) = (f.block(), f.block(), f.block());
+    let (c15, c14) = (kf(&mut f, 1e15), kf(&mut f, 1e14));
+    let (p22, one, c22) = (kf(&mut f, 1e22), k(&mut f, 1), k(&mut f, 22));
+    let ge = fcmp(&mut f, FCond::Ge, x, c15);
+    let lo_chk = f.block();
+    f.push(Branch(ge, hi, lo_chk));
+    // too big: divide
+    f.switch_to(hi);
+    let (big_h, big_b, srch, srch_b, srch_done) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    let c37 = kf(&mut f, 1e37);
+    let kk = k(&mut f, 0);
+    f.push(Jump(big_h));
+    f.switch_to(big_h);
+    let g = fcmp(&mut f, FCond::Ge, x, c37);
+    f.push(Branch(g, big_b, srch));
+    f.switch_to(big_b);
+    let q = fbin(&mut f, FOp::Div, x, p22);
+    f.push(Copy(x, q));
+    f.push(Bin(BinOp::Add, e, e, c22));
+    f.push(Jump(big_h));
+    f.switch_to(srch);
+    let p = pow10(&mut f, kk);
+    let lim = fbin(&mut f, FOp::Mul, c15, p);
+    let g = fcmp(&mut f, FCond::Ge, x, lim);
+    f.push(Branch(g, srch_b, srch_done));
+    f.switch_to(srch_b);
+    f.push(Bin(BinOp::Add, kk, kk, one));
+    f.push(Jump(srch));
+    f.switch_to(srch_done);
+    let p = pow10(&mut f, kk);
+    let q = fbin(&mut f, FOp::Div, x, p);
+    f.push(Copy(x, q));
+    f.push(Bin(BinOp::Add, e, e, kk));
+    f.push(Jump(scaled));
+    // too small: multiply
+    f.switch_to(lo_chk);
+    let lt = fcmp(&mut f, FCond::Lt, x, c14);
+    f.push(Branch(lt, up, scaled));
+    f.switch_to(up);
+    let (sm_h, sm_b, usrch, usrch_b, usrch_done) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    let c8 = kf(&mut f, 1e-8);
+    let uk = k(&mut f, 0);
+    f.push(Jump(sm_h));
+    f.switch_to(sm_h);
+    let l = fcmp(&mut f, FCond::Lt, x, c8);
+    f.push(Branch(l, sm_b, usrch));
+    f.switch_to(sm_b);
+    let q = fbin(&mut f, FOp::Mul, x, p22);
+    f.push(Copy(x, q));
+    f.push(Bin(BinOp::Sub, e, e, c22));
+    f.push(Jump(sm_h));
+    f.switch_to(usrch);
+    let p = pow10(&mut f, uk);
+    let t = fbin(&mut f, FOp::Mul, x, p);
+    let l = fcmp(&mut f, FCond::Lt, t, c14);
+    f.push(Branch(l, usrch_b, usrch_done));
+    f.switch_to(usrch_b);
+    f.push(Bin(BinOp::Add, uk, uk, one));
+    f.push(Jump(usrch));
+    f.switch_to(usrch_done);
+    let p = pow10(&mut f, uk);
+    let q = fbin(&mut f, FOp::Mul, x, p);
+    f.push(Copy(x, q));
+    f.push(Bin(BinOp::Sub, e, e, uk));
+    f.push(Jump(scaled));
+
+    // m = round(x); a carry to 1e15 becomes 1e14 with e + 1; then trim trailing zeros.
+    f.switch_to(scaled);
+    let (never, carry, strip, strip_b, sdone) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    let half = kf(&mut f, 0.5);
+    let y = fbin(&mut f, FOp::Add, x, half);
+    let m = f.vreg();
+    f.push(FToInt(m, y, never));
+    let lim = k(&mut f, 1_000_000_000_000_000);
+    let over = cmp(&mut f, Cond::Ge, m, lim);
+    f.push(Branch(over, carry, strip));
+    f.switch_to(never);
+    f.push(Jump(never));
+    f.switch_to(carry);
+    let d14 = k(&mut f, 100_000_000_000_000);
+    f.push(Copy(m, d14));
+    f.push(Bin(BinOp::Add, e, e, one));
+    f.push(Jump(strip));
+    f.switch_to(strip);
+    let (ten, z) = (k(&mut f, 10), k(&mut f, 0));
+    let r = f.vreg();
+    f.push(Rem(r, m, ten));
+    let rz = cmp(&mut f, Cond::E, r, z);
+    f.push(Branch(rz, strip_b, sdone));
+    f.switch_to(strip_b);
+    f.push(Div(m, m, ten));
+    f.push(Bin(BinOp::Add, e, e, one));
+    f.push(Jump(strip));
+
+    // digits at [pos, pos+nd); ex = exponent of the leading digit.
+    f.switch_to(sdone);
+    let pos = call(&mut f, "rt_fmt_int", vec![m]);
+    let end = num_end(&mut f);
+    let nd = bin(&mut f, BinOp::Sub, end, pos);
+    let t = bin(&mut f, BinOp::Add, e, nd);
+    let ex = bin(&mut f, BinOp::Sub, t, one);
+    let (c14i, m5) = (k(&mut f, 14), k(&mut f, -5));
+    let (a1, a2) = (cmp(&mut f, Cond::G, ex, c14i), cmp(&mut f, Cond::L, ex, m5));
+    let sci_c = bin(&mut f, BinOp::Or, a1, a2);
+    let (sci, plain) = (f.block(), f.block());
+    f.push(Branch(sci_c, sci, plain));
+
+    f.switch_to(sci);
+    let (frac, expo) = (f.block(), f.block());
+    let d0 = f.vreg();
+    f.push(Load8(d0, pos, 0));
+    f.push(Store8(w, 0, d0));
+    f.push(Bin(BinOp::Add, w, w, one));
+    let multi = cmp(&mut f, Cond::G, nd, one);
+    f.push(Branch(multi, frac, expo));
+    f.switch_to(frac);
+    put(&mut f, w, b'.');
+    let (p1, n1) = (bin(&mut f, BinOp::Add, pos, one), bin(&mut f, BinOp::Sub, nd, one));
+    let w2 = call(&mut f, "rt_put_digits", vec![w, p1, n1]);
+    f.push(Copy(w, w2));
+    f.push(Jump(expo));
+    f.switch_to(expo);
+    put(&mut f, w, b'e');
+    let ps = call(&mut f, "rt_fmt_int", vec![ex]); // reuses numbuf: the digits were copied out above
+    let pe = num_end(&mut f);
+    let ln = bin(&mut f, BinOp::Sub, pe, ps);
+    let w2 = call(&mut f, "rt_put_digits", vec![w, ps, ln]);
+    f.push(Copy(w, w2));
+    f.push(Jump(fin));
+
+    f.switch_to(plain);
+    let (below, atleast) = (f.block(), f.block());
+    let z = k(&mut f, 0);
+    let isneg = cmp(&mut f, Cond::L, ex, z);
+    f.push(Branch(isneg, below, atleast));
+    f.switch_to(below); // 0.000ddd
+    put(&mut f, w, b'0');
+    put(&mut f, w, b'.');
+    let nz = k(&mut f, 0);
+    let t = bin(&mut f, BinOp::Sub, nz, ex);
+    let nzeros = bin(&mut f, BinOp::Sub, t, one);
+    let w2 = call(&mut f, "rt_put_zeros", vec![w, nzeros]);
+    let w3 = call(&mut f, "rt_put_digits", vec![w2, pos, nd]);
+    f.push(Copy(w, w3));
+    f.push(Jump(fin));
+    f.switch_to(atleast); // ddd.ddd, ddd000.0
+    let ip = bin(&mut f, BinOp::Add, ex, one);
+    let ipd = f.vreg();
+    f.push(Copy(ipd, ip));
+    let (short, join, rest, none) = (f.block(), f.block(), f.block(), f.block());
+    let sh = cmp(&mut f, Cond::L, nd, ip);
+    f.push(Branch(sh, short, join));
+    f.switch_to(short);
+    f.push(Copy(ipd, nd));
+    f.push(Jump(join));
+    f.switch_to(join);
+    let w2 = call(&mut f, "rt_put_digits", vec![w, pos, ipd]);
+    let padn = bin(&mut f, BinOp::Sub, ip, ipd);
+    let w3 = call(&mut f, "rt_put_zeros", vec![w2, padn]);
+    f.push(Copy(w, w3));
+    put(&mut f, w, b'.');
+    let more = cmp(&mut f, Cond::G, nd, ip);
+    f.push(Branch(more, rest, none));
+    f.switch_to(rest);
+    let (src, cnt) = (bin(&mut f, BinOp::Add, pos, ip), bin(&mut f, BinOp::Sub, nd, ip));
+    let w2 = call(&mut f, "rt_put_digits", vec![w, src, cnt]);
+    f.push(Copy(w, w2));
+    f.push(Jump(fin));
+    f.switch_to(none);
+    put(&mut f, w, b'0');
+    f.push(Jump(fin));
+
+    f.switch_to(fin);
+    let buf = data(&mut f, "fltbuf");
+    let len = bin(&mut f, BinOp::Sub, w, buf);
+    let s = str_new(&mut f, len);
+    let d = bytes(&mut f, s);
+    f.push(Call(None, "rt_memcpy".into(), vec![d, buf, len]));
+    f.push(Ret(Some(s)));
+    f.finish()
+}
+
+/// rt_print_float(bits): the float and a newline to stdout.
+fn rt_print_float() -> Func {
+    let mut f = FnBuilder::new("rt_print_float", 1);
+    let p0 = f.param(0);
+    let s = call(&mut f, "rt_float_to_str", vec![p0]);
+    f.push(Call(None, "rt_print_str".into(), vec![s]));
+    f.push(Call(None, "rt_dec".into(), vec![s]));
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// rt_print_str(s): the bytes and a newline to stdout. [s+16] is length-prefixed, as rt_write wants.
 fn rt_print_str() -> Func {
     let mut f = FnBuilder::new("rt_print_str", 1);
@@ -751,7 +1051,10 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(),
+        rt_put_digits(), rt_put_zeros(), rt_float_to_str(), rt_print_float(),
     ]);
+    let table: Vec<u8> = (0..=22).flat_map(|i| format!("1e{i}").parse::<f64>().unwrap().to_le_bytes()).collect();
+    m.rodata.push(("pow10".into(), table));
     for (n, b) in [
         ("panic_pre", &b"panic at "[..]),
         ("str_colon", b":"),
@@ -770,6 +1073,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         m.rodata.push((n.into(), lp(b)));
     }
     m.data.push(("numbuf".into(), 40));
+    m.data.push(("fltbuf".into(), 64));
     m.data.push(("sigaltstack_buf".into(), 24));
     m.data.push(("sigaction_buf".into(), 32));
     m.data.push(("free_lists".into(), 8 * (SMALL_MAX as u64 / 16 + 1)));

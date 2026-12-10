@@ -1,0 +1,29 @@
+fn main():
+    print(1.5 + 2.25)
+    print(10.0 / 4.0)
+    print(2.0)
+    print(0.1 + 0.2)
+    print(-0.0)
+    print(100000000000000000000.0 * 10.0)
+    var big = 1.0
+    for i in 0..400:
+        big += big * 9.0
+    print(big)
+    let n = 0.0 / 0.0
+    print(n == n)
+    print(n != n)
+    print(n.to_str())
+    print(7.9.to_int())
+    print((-7.9).to_int())
+    print(3.to_float() / 2.0)
+    print(0.000001)
+    print(123456.789)
+    print(1.0 < 2.0 and 2.0 <= 2.0 and 3.0 > 2.5 and 3.0 >= 3.0 and 1.0 != 2.0 and 2.0 == 2.0)
+    print(n < 1.0 or n > 1.0 or n <= 1.0 or n >= 1.0)
+    print(-big)
+    print(1.5.to_str() + "x")
+    print(1500000000000000.0)
+    print(0.00001)
+    print(12345678901234567890.0)
+    print(100.0)
+    print(-2.5 == -2.5)

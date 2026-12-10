@@ -1,6 +1,6 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
 use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Program, Stmt, StmtKind, UnOp};
-use crate::ir::{BinOp, BlockId, FnBuilder, Inst::*, Module, V};
+use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Inst::*, Module, V};
 use crate::runtime::lp;
 use crate::types::Type;
 use crate::x86::Cond;
@@ -12,6 +12,7 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
     for (n, s) in [
         ("msg_overflow", "integer overflow"),
         ("msg_divzero", "division by zero"),
+        ("msg_float_range", "float out of range"),
     ] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
     }
@@ -345,6 +346,13 @@ impl<'a> Cx<'a> {
         r
     }
 
+    fn fbin(&mut self, op: B, a: V, b: V) -> V {
+        let r = self.f.vreg();
+        let op = match op { B::Add => FOp::Add, B::Sub => FOp::Sub, B::Mul => FOp::Mul, _ => FOp::Div };
+        self.push(FBin(op, r, a, b));
+        r
+    }
+
     /// New value for `target op= v`: `v` itself for plain `=`; `cur` (the old value) is borrowed, `v` owned.
     fn combine(&mut self, op: Option<B>, cur: V, v: V, t: &Type, line: u32) -> V {
         match op {
@@ -354,6 +362,7 @@ impl<'a> Cx<'a> {
                 self.dec(v);
                 r
             }
+            Some(op) if *t == Type::Float => self.fbin(op, cur, v),
             Some(op) => self.arith(op, cur, v, line),
         }
     }
@@ -387,6 +396,7 @@ impl<'a> Cx<'a> {
     fn expr(&mut self, e: &Expr) -> Option<V> {
         Some(match &e.kind {
             ExprKind::Int(n) => self.konst(*n),
+            ExprKind::Float(x) => self.konst(x.to_bits() as i64),
             ExprKind::Bool(b) => self.konst(*b as i64),
             ExprKind::Name(n) => {
                 let slot = self.lookup(n);
@@ -399,6 +409,11 @@ impl<'a> Cx<'a> {
             ExprKind::Unary(UnOp::Not, x) => {
                 let (v, zero) = (self.val(x), self.konst(0));
                 self.cmp(Cond::E, v, zero)
+            }
+            ExprKind::Unary(UnOp::Neg, x) if ty(x) == Type::Float => {
+                let (v, r) = (self.val(x), self.f.vreg());
+                self.push(FNeg(r, v));
+                r
             }
             ExprKind::Unary(UnOp::Neg, x) => {
                 let (v, r, ovf) = (self.val(x), self.f.vreg(), self.panic_block("msg_overflow", e.line));
@@ -429,6 +444,17 @@ impl<'a> Cx<'a> {
                     _ => unreachable!("checker allows only + == != on str"),
                 }
             }
+            ExprKind::Binary(op, a, b) if ty(a) == Type::Float => {
+                let (x, y) = (self.val(a), self.val(b));
+                let c = match op {
+                    B::Eq => FCond::Eq, B::Ne => FCond::Ne, B::Lt => FCond::Lt,
+                    B::Le => FCond::Le, B::Gt => FCond::Gt, B::Ge => FCond::Ge,
+                    _ => return Some(self.fbin(*op, x, y)),
+                };
+                let r = self.f.vreg();
+                self.push(FCmp(c, r, x, y));
+                r
+            }
             ExprKind::Binary(op, a, b) => {
                 let (x, y) = (self.val(a), self.val(b));
                 match op {
@@ -446,6 +472,7 @@ impl<'a> Cx<'a> {
             ExprKind::Call { name, args } if name == "print" => {
                 let rt = match ty(&args[0]) {
                     Type::Int => "rt_print_int",
+                    Type::Float => "rt_print_float",
                     Type::Bool => "rt_print_bool",
                     Type::Str => "rt_print_str",
                     _ => unreachable!("checker rejects printing lists and structs"),
@@ -474,6 +501,20 @@ impl<'a> Cx<'a> {
             ExprKind::Method { recv, name, .. } if ty(recv) == Type::Str && name == "len" => {
                 let s = self.val(recv);
                 self.call_rt("rt_str_len", vec![s])
+            }
+            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Int && name == "to_float" => {
+                let (n, r) = (self.val(recv), self.f.vreg());
+                self.push(IntToF(r, n));
+                r
+            }
+            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Float && name == "to_int" => {
+                let (x, r, bad) = (self.val(recv), self.f.vreg(), self.panic_block("msg_float_range", e.line));
+                self.push(FToInt(r, x, bad));
+                r
+            }
+            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Float && name == "to_str" => {
+                let x = self.val(recv);
+                self.call("rt_float_to_str", vec![x])
             }
             ExprKind::Method { recv, name, .. } if ty(recv) == Type::Int && name == "to_str" => {
                 let n = self.val(recv);

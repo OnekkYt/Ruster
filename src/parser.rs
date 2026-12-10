@@ -372,6 +372,7 @@ impl<'a> P<'a> {
                     Err(_) => err(line, col, "integer literal too large"),
                 }
             }
+            Tok::Float(x) => { self.i += 1; Ok(mk(ExprKind::Float(x), line, col)) }
             Tok::Str(s) => { self.i += 1; Ok(mk(ExprKind::Str(s), line, col)) }
             Tok::Kw("true") => { self.i += 1; Ok(mk(ExprKind::Bool(true), line, col)) }
             Tok::Kw("false") => { self.i += 1; Ok(mk(ExprKind::Bool(false), line, col)) }
@@ -422,6 +423,7 @@ impl<'a> P<'a> {
 fn show(t: &Tok) -> String {
     match t {
         Tok::Int(n) => format!("`{}`", n),
+        Tok::Float(x) => format!("`{}`", x),
         Tok::Str(_) => "a string".into(),
         Tok::Ident(s) => format!("`{}`", s),
         Tok::Kw(k) | Tok::Op(k) => format!("`{}`", k),

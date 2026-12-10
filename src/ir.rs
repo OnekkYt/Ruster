@@ -8,6 +8,13 @@ pub type BlockId = u32;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BinOp { Add, Sub, And, Or, Xor, Shl, Shr }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FOp { Add, Sub, Mul, Div }
+
+/// Float comparison; false when either side is NaN, except `Ne` (true).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FCond { Eq, Ne, Lt, Le, Gt, Ge }
+
 #[derive(Clone, Debug)]
 pub enum Inst {
     Const(V, i64),
@@ -24,6 +31,14 @@ pub enum Inst {
     Rem(V, V, V),
     /// dst = (a cond b) signed ? 1 : 0
     Cmp(Cond, V, V, V),
+    /// Floats are raw f64 bits in ordinary vregs.
+    FBin(FOp, V, V, V),
+    FCmp(FCond, V, V, V),
+    IntToF(V, V),
+    /// dst, src, block to jump to when src is NaN or outside [-2^63, 2^63)
+    FToInt(V, V, BlockId),
+    /// flips the sign bit
+    FNeg(V, V),
     /// dst = [base + off]
     Load(V, V, i32),
     /// [base + off] = src
