@@ -1,0 +1,38 @@
+fn show(o: int?):
+    match o:
+        some x: print(x)
+        none: print("none")
+
+fn main():
+    let s = "hello world"
+    print(s.slice(0, 5))
+    print(s.slice(6, 11))
+    print(s.slice(3, 3).len())
+    print(s.contains("lo w"))
+    print(s.contains("xyz"))
+    print(s.contains(""))
+    show(s.find("o"))
+    show(s.find("world"))
+    show(s.find("zz"))
+    show(s.find(""))
+    show("-42".to_int())
+    show("17".to_int())
+    show("4x".to_int())
+    show("".to_int())
+    show("-".to_int())
+    show("99999999999999999999".to_int())
+    show("9223372036854775807".to_int())
+    show("-9223372036854775808".to_int())
+    show("9223372036854775808".to_int())
+    let parts = "a,b,,c".split(",")
+    print(parts.len())
+    for p in parts:
+        print("[" + p + "]")
+    let e = "".split(",")
+    print(e.len())
+    print("[" + e[0] + "]")
+    let t = "x--y--".split("--")
+    print(t.len())
+    print("[" + t[2] + "]")
+    print("abc".split("abc").len())
+    print("abc".split("x")[0])

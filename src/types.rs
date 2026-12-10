@@ -603,6 +603,19 @@ impl<'a> C<'a> {
                     (Type::Float | Type::Int, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
+                    (Type::Str, "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; Type::Str }
+                    (Type::Str, "contains") => { self.args(&[Type::Str], args, l, c)?; Type::Bool }
+                    (Type::Str, "find") => { self.args(&[Type::Str], args, l, c)?; Type::Option(Box::new(Type::Int)) }
+                    (Type::Str, "to_int") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Int)) }
+                    (Type::Str, "split") => { self.args(&[Type::Str], args, l, c)?; Type::List(Box::new(Type::Str)) }
+                    (Type::List(t), "join") if **t == Type::Str => { self.args(&[Type::Str], args, l, c)?; Type::Str }
+                    (Type::List(_), "join") => return err(l, c, "join needs list[str]"),
+                    (Type::List(_), "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; tr.clone() }
+                    (Type::List(t), "contains") if matches!(**t, Type::Int | Type::Bool | Type::Float | Type::Str) => {
+                        self.args(&[(**t).clone()], args, l, c)?;
+                        Type::Bool
+                    }
+                    (Type::List(_), "contains") => return err(l, c, format!("cannot search {}", self.show(&tr))),
                     (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => return err(l, c, format!("no method '{}' on {}", name, self.show(&tr))),
                 }

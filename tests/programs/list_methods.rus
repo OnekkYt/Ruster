@@ -1,0 +1,27 @@
+fn main():
+    let xs = [1, 2, 3, 4]
+    print(xs.slice(1, 3).len())
+    print(xs.slice(1, 3)[0])
+    print(xs.slice(1, 1).len())
+    print(xs.slice(0, 4).len())
+    print(xs.contains(3))
+    print(xs.contains(9))
+    let bs = [true, false]
+    print(bs.contains(false))
+    let ss = ["a" + "b", "c"]
+    print(ss.contains("ab"))
+    print(ss.contains("b"))
+    let sub = ss.slice(0, 1)
+    ss.push("z")
+    print(sub.len())
+    print(sub[0])
+    print(ss.join(", "))
+    print(sub.join("--"))
+    let nothing: list[str] = []
+    print("[" + nothing.join(",") + "]")
+    let fs = [1.5, 0.0 / 0.0, 2.0]
+    print(fs.contains(2.0))
+    print(fs.contains(0.0 / 0.0))
+    print(fs.slice(1, 3).len())
+    let ps = ["a,b", "c"].join("|").split("|")
+    print(ps.len())

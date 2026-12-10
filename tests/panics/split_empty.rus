@@ -1,0 +1,3 @@
+# panic: :3: empty separator
+fn main():
+    print("abc".split("").len())

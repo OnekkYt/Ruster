@@ -1000,6 +1000,307 @@ fn rt_list_len() -> Func {
     f.finish()
 }
 
+// ---- str and list methods ----
+
+/// Return an `int?` holding n when `ok` is nonzero, else the shared none (ends the function).
+fn ret_int_opt(f: &mut FnBuilder, n: V, ok: V) {
+    let (some, none) = (f.block(), f.block());
+    f.push(Branch(ok, some, none));
+    f.switch_to(none);
+    let nv = data(f, "opt_none");
+    f.push(Ret(Some(nv)));
+    f.switch_to(some);
+    let (size, zero, one) = (k(f, 32), k(f, 0), k(f, 1));
+    let o = call(f, "rt_alloc", vec![size, zero]);
+    f.push(Store(o, 16, one));
+    f.push(Store(o, 24, n));
+    f.push(Ret(Some(o)));
+}
+
+/// rt_str_find_from(s, t, from) -> first index >= from where t occurs in s, or -1.
+fn rt_str_find_from() -> Func {
+    let mut f = FnBuilder::new("rt_str_find_from", 3);
+    let (s, t, from) = (f.param(0), f.param(1), f.param(2));
+    let (ls, lt, one, zero) = (load(&mut f, s, 16), load(&mut f, t, 16), k(&mut f, 1), k(&mut f, 0));
+    let (i, j) = (f.vreg(), f.vreg());
+    let (head, inner, inhead, inbody, adv, step, hit, miss) =
+        (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Copy(i, from));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let end = bin(&mut f, BinOp::Add, i, lt);
+    let past = cmp(&mut f, Cond::G, end, ls);
+    f.push(Branch(past, miss, inner));
+    f.switch_to(inner);
+    f.push(Copy(j, zero));
+    f.push(Jump(inhead));
+    f.switch_to(inhead);
+    let more = cmp(&mut f, Cond::L, j, lt);
+    f.push(Branch(more, inbody, hit));
+    f.switch_to(inbody);
+    let (pi, x, y) = (bin(&mut f, BinOp::Add, i, j), f.vreg(), f.vreg());
+    let (ps, pt) = (bin(&mut f, BinOp::Add, s, pi), bin(&mut f, BinOp::Add, t, j));
+    f.push(Load8(x, ps, 24));
+    f.push(Load8(y, pt, 24));
+    let eq = cmp(&mut f, Cond::E, x, y);
+    f.push(Branch(eq, adv, step));
+    f.switch_to(adv);
+    f.push(Bin(BinOp::Add, j, j, one));
+    f.push(Jump(inhead));
+    f.switch_to(step);
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(hit);
+    f.push(Ret(Some(i)));
+    f.switch_to(miss);
+    let m1 = k(&mut f, -1);
+    f.push(Ret(Some(m1)));
+    f.finish()
+}
+
+/// rt_str_find(s, t) -> int?
+fn rt_str_find() -> Func {
+    let mut f = FnBuilder::new("rt_str_find", 2);
+    let (s, t) = (f.param(0), f.param(1));
+    let zero = k(&mut f, 0);
+    let n = call(&mut f, "rt_str_find_from", vec![s, t, zero]);
+    let ok = cmp(&mut f, Cond::Ge, n, zero);
+    ret_int_opt(&mut f, n, ok);
+    f.finish()
+}
+
+/// rt_str_slice(s, a, b, line) -> new str of bytes [a, b); panics unless 0 <= a <= b <= len.
+fn rt_str_slice() -> Func {
+    let mut f = FnBuilder::new("rt_str_slice", 4);
+    let (s, a, b, line) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    let (zero, len) = (k(&mut f, 0), load(&mut f, s, 16));
+    let (c1, c2, c3) = (cmp(&mut f, Cond::L, a, zero), cmp(&mut f, Cond::L, b, a), cmp(&mut f, Cond::G, b, len));
+    let c = bin(&mut f, BinOp::Or, c1, c2);
+    let bad = bin(&mut f, BinOp::Or, c, c3);
+    panic_if(&mut f, bad, "msg_bounds", line);
+    let n = bin(&mut f, BinOp::Sub, b, a);
+    let r = str_new(&mut f, n);
+    let (d, sb) = (bytes(&mut f, r), bytes(&mut f, s));
+    let src = bin(&mut f, BinOp::Add, sb, a);
+    f.push(Call(None, "rt_memcpy".into(), vec![d, src, n]));
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_str_split(s, sep, line) -> list[str]; an empty sep panics.
+fn rt_str_split() -> Func {
+    let mut f = FnBuilder::new("rt_str_split", 3);
+    let (s, sep, line) = (f.param(0), f.param(1), f.param(2));
+    let (ls, lsep, zero, one) = (load(&mut f, s, 16), load(&mut f, sep, 16), k(&mut f, 0), k(&mut f, 1));
+    let empty = cmp(&mut f, Cond::E, lsep, zero);
+    panic_if(&mut f, empty, "msg_empty_sep", line);
+    let (four, pos) = (k(&mut f, 4), f.vreg());
+    let out = call(&mut f, "rt_list_new", vec![four, one]);
+    f.push(Copy(pos, zero));
+    let (head, found, last) = (f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let idx = call(&mut f, "rt_str_find_from", vec![s, sep, pos]);
+    let miss = cmp(&mut f, Cond::L, idx, zero);
+    f.push(Branch(miss, last, found));
+    f.switch_to(found);
+    let piece = call(&mut f, "rt_str_slice", vec![s, pos, idx, line]);
+    f.push(Call(None, "rt_list_push".into(), vec![out, piece]));
+    let next = bin(&mut f, BinOp::Add, idx, lsep);
+    f.push(Copy(pos, next));
+    f.push(Jump(head));
+    f.switch_to(last);
+    let piece = call(&mut f, "rt_str_slice", vec![s, pos, ls, line]);
+    f.push(Call(None, "rt_list_push".into(), vec![out, piece]));
+    f.push(Ret(Some(out)));
+    f.finish()
+}
+
+/// rt_str_to_int(s) -> int?: an optional `-`, then digits only; overflow is none.
+fn rt_str_to_int() -> Func {
+    let mut f = FnBuilder::new("rt_str_to_int", 1);
+    let s = f.param(0);
+    let (len, zero, one) = (load(&mut f, s, 16), k(&mut f, 0), k(&mut f, 1));
+    let (i, acc, neg, c) = (f.vreg(), f.vreg(), f.vreg(), f.vreg());
+    let (fail, sign, head, body, mul, step, done, flip, fin) =
+        (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Copy(acc, zero));
+    let none_len = cmp(&mut f, Cond::E, len, zero);
+    f.push(Branch(none_len, fail, sign));
+    f.switch_to(sign);
+    f.push(Load8(c, s, 24));
+    let m = k(&mut f, b'-' as i64);
+    let is_neg = cmp(&mut f, Cond::E, c, m);
+    f.push(Copy(neg, is_neg));
+    f.push(Copy(i, is_neg));
+    let only = cmp(&mut f, Cond::E, i, len); // a lone `-`
+    f.push(Branch(only, fail, head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, i, len);
+    f.push(Branch(more, body, done));
+    f.switch_to(body);
+    let p = bin(&mut f, BinOp::Add, s, i);
+    f.push(Load8(c, p, 24));
+    let (c0, c9, ten) = (k(&mut f, 48), k(&mut f, 9), k(&mut f, 10));
+    let d = bin(&mut f, BinOp::Sub, c, c0);
+    let (lo, hi) = (cmp(&mut f, Cond::L, d, zero), cmp(&mut f, Cond::G, d, c9));
+    let bad = bin(&mut f, BinOp::Or, lo, hi);
+    f.push(Branch(bad, fail, mul));
+    f.switch_to(mul);
+    // Accumulate negatively so that i64::MIN fits.
+    f.push(MulO(acc, acc, ten, fail));
+    f.push(SubO(acc, acc, d, fail));
+    f.push(Jump(step));
+    f.switch_to(step);
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Branch(neg, fin, flip));
+    f.switch_to(flip);
+    f.push(NegO(acc, acc, fail));
+    f.push(Jump(fin));
+    f.switch_to(fin);
+    ret_int_opt(&mut f, acc, one);
+    f.switch_to(fail);
+    let nv = data(&mut f, "opt_none");
+    f.push(Ret(Some(nv)));
+    f.finish()
+}
+
+/// Emit a loop over list l with index vreg i; `body(f, element_address)` may end in a different block.
+fn each_elem(f: &mut FnBuilder, l: V, i: V, mut body: impl FnMut(&mut FnBuilder, V)) {
+    let (head, bod, done) = (f.block(), f.block(), f.block());
+    let (n, zero, one, three) = (load(f, l, 16), k(f, 0), k(f, 1), k(f, 3));
+    f.push(Copy(i, zero));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(f, Cond::L, i, n);
+    f.push(Branch(more, bod, done));
+    f.switch_to(bod);
+    let (buf, off) = (load(f, l, 32), bin(f, BinOp::Shl, i, three));
+    let a = bin(f, BinOp::Add, buf, off);
+    body(f, a);
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(done);
+}
+
+/// `lsep` for every element but the first (index i), else 0.
+fn gap(f: &mut FnBuilder, i: V, lsep: V) -> V {
+    let zero = k(f, 0);
+    let later = cmp(f, Cond::G, i, zero);
+    let mask = bin(f, BinOp::Sub, zero, later);
+    bin(f, BinOp::And, lsep, mask)
+}
+
+/// rt_list_join(l, sep) -> str: the elements (all strs) separated by sep.
+fn rt_list_join() -> Func {
+    let mut f = FnBuilder::new("rt_list_join", 2);
+    let (l, sep) = (f.param(0), f.param(1));
+    let (lsep, zero, total, i, dst) = (load(&mut f, sep, 16), k(&mut f, 0), f.vreg(), f.vreg(), f.vreg());
+    f.push(Copy(total, zero));
+    each_elem(&mut f, l, i, |f, a| {
+        let e = load(f, a, 0);
+        let le = load(f, e, 16);
+        let g = gap(f, i, lsep);
+        f.push(Bin(BinOp::Add, total, total, le));
+        f.push(Bin(BinOp::Add, total, total, g));
+    });
+    let r = str_new(&mut f, total);
+    let d0 = bytes(&mut f, r);
+    f.push(Copy(dst, d0));
+    let sb = bytes(&mut f, sep);
+    each_elem(&mut f, l, i, |f, a| {
+        let g = gap(f, i, lsep);
+        f.push(Call(None, "rt_memcpy".into(), vec![dst, sb, g]));
+        f.push(Bin(BinOp::Add, dst, dst, g));
+        let e = load(f, a, 0);
+        let (le, eb) = (load(f, e, 16), bytes(f, e));
+        f.push(Call(None, "rt_memcpy".into(), vec![dst, eb, le]));
+        f.push(Bin(BinOp::Add, dst, dst, le));
+    });
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_list_slice(l, a, b, line) -> new list of elements [a, b) (refs inc'd); panics unless 0 <= a <= b <= len.
+fn rt_list_slice() -> Func {
+    let mut f = FnBuilder::new("rt_list_slice", 4);
+    let (l, a, b, line) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    let (zero, len) = (k(&mut f, 0), load(&mut f, l, 16));
+    let (c1, c2, c3) = (cmp(&mut f, Cond::L, a, zero), cmp(&mut f, Cond::L, b, a), cmp(&mut f, Cond::G, b, len));
+    let c = bin(&mut f, BinOp::Or, c1, c2);
+    let bad = bin(&mut f, BinOp::Or, c, c3);
+    panic_if(&mut f, bad, "msg_bounds", line);
+    // Whether the elements are refs is told by the list's drop fn.
+    let (drop, refs_fn, n) = (load(&mut f, l, 8), f.vreg(), bin(&mut f, BinOp::Sub, b, a));
+    f.push(AddrFunc(refs_fn, "rt_list_drop_refs".into()));
+    let refs = cmp(&mut f, Cond::E, drop, refs_fn);
+    let out = call(&mut f, "rt_list_new", vec![n, refs]);
+    let (i, one, three) = (f.vreg(), k(&mut f, 1), k(&mut f, 3));
+    let (head, body, incb, store, done) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Copy(i, a));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, i, b);
+    f.push(Branch(more, body, done));
+    f.switch_to(body);
+    let (buf, off) = (load(&mut f, l, 32), bin(&mut f, BinOp::Shl, i, three));
+    let sa = bin(&mut f, BinOp::Add, buf, off);
+    let e = load(&mut f, sa, 0);
+    f.push(Branch(refs, incb, store));
+    f.switch_to(incb);
+    f.push(Call(None, "rt_inc".into(), vec![e]));
+    f.push(Jump(store));
+    f.switch_to(store);
+    f.push(Call(None, "rt_list_push".into(), vec![out, e]));
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Ret(Some(out)));
+    f.finish()
+}
+
+/// rt_list_contains(l, x, kind) -> bool; kind 0 compares the words (int, bool), 1 str contents, 2 floats with `==`.
+fn rt_list_contains() -> Func {
+    let mut f = FnBuilder::new("rt_list_contains", 3);
+    let (l, x, kind) = (f.param(0), f.param(1), f.param(2));
+    let (i, r) = (f.vreg(), f.vreg());
+    let (zero, one) = (k(&mut f, 0), k(&mut f, 1));
+    let (found, notfound) = (f.block(), f.block());
+    each_elem(&mut f, l, i, |f, a| {
+        let e = load(f, a, 0);
+        let (words, other, strs, floats, join, next) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+        let is0 = cmp(f, Cond::E, kind, zero);
+        f.push(Branch(is0, words, other));
+        f.switch_to(words);
+        let q = cmp(f, Cond::E, e, x);
+        f.push(Copy(r, q));
+        f.push(Jump(join));
+        f.switch_to(other);
+        let is1 = cmp(f, Cond::E, kind, one);
+        f.push(Branch(is1, strs, floats));
+        f.switch_to(strs);
+        let q = call(f, "rt_str_eq", vec![e, x]);
+        f.push(Copy(r, q));
+        f.push(Jump(join));
+        f.switch_to(floats);
+        let q = f.vreg();
+        f.push(FCmp(FCond::Eq, q, e, x));
+        f.push(Copy(r, q));
+        f.push(Jump(join));
+        f.switch_to(join);
+        f.push(Branch(r, found, next));
+        f.switch_to(next);
+    });
+    f.push(Jump(notfound));
+    f.switch_to(found);
+    f.push(Ret(Some(one)));
+    f.switch_to(notfound);
+    f.push(Ret(Some(zero)));
+    f.finish()
+}
+
 /// Handler for SIGSEGV/SIGBUS (runs on the alternate stack): `panic: stack overflow`, exit 101.
 /// shortcut: every SIGSEGV is reported as stack overflow; distinguish via si_addr vs stack bounds if compiler bugs start hiding behind it.
 fn rt_overflow_handler() -> Func {
@@ -1071,6 +1372,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(), rt_drop_payload(), rt_error_drop(),
+        rt_str_find_from(), rt_str_find(), rt_str_slice(), rt_str_split(), rt_str_to_int(), rt_list_join(), rt_list_slice(), rt_list_contains(),
         rt_put_digits(), rt_put_zeros(), rt_float_to_str(), rt_print_float(),
     ]);
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
@@ -1091,6 +1393,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         ("msg_uaf", b"use after free (compiler bug)"),
         ("msg_bounds", b"index out of bounds"),
         ("msg_pop_empty", b"pop from empty list"),
+        ("msg_empty_sep", b"empty separator"),
         ("leak_pre", b"leak: "),
         ("leak_post", b" objects\n"),
     ] {

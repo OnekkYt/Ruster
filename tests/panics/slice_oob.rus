@@ -1,0 +1,3 @@
+# panic: :3: index out of bounds
+fn main():
+    print("abc".slice(2, 5))

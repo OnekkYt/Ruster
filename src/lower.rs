@@ -794,12 +794,50 @@ impl<'a> Cx<'a> {
                 self.goto(ok);
                 return self.take_payload(r, &ty(e));
             }
+            ExprKind::Method { recv, name, args } if ty(recv) == Type::Str => {
+                let mut parts = vec![&**recv];
+                parts.extend(args);
+                let vs = self.vals(&parts);
+                let line = self.konst(e.line as i64);
+                let r = match name.as_str() {
+                    "slice" => self.call("rt_str_slice", vec![vs[0], vs[1], vs[2], line]),
+                    "split" => self.call("rt_str_split", vec![vs[0], vs[1], line]),
+                    "find" => self.call("rt_str_find", vs.clone()),
+                    "to_int" => self.call("rt_str_to_int", vs.clone()),
+                    "contains" => {
+                        let (from, zero) = (self.konst(0), self.konst(0));
+                        let i = self.call("rt_str_find_from", vec![vs[0], vs[1], from]);
+                        self.cmp(Cond::Ge, i, zero)
+                    }
+                    _ => unreachable!("checker rejects other str methods"),
+                };
+                for (v, p) in vs.into_iter().zip(&parts) {
+                    if vty(p).is_ref() { self.dec(v); } // args are borrowed by the helpers
+                }
+                return Some(r);
+            }
             ExprKind::Method { recv, name, args } => {
                 let mut parts = vec![&**recv];
                 parts.extend(args);
                 let vs = self.vals(&parts);
                 let l = vs[0]; // a list: str/int/optional methods are matched above
                 let r = match name.as_str() {
+                    "join" => {
+                        let r = self.call("rt_list_join", vec![l, vs[1]]);
+                        self.dec(vs[1]);
+                        Some(r)
+                    }
+                    "slice" => {
+                        let line = self.konst(e.line as i64);
+                        Some(self.call("rt_list_slice", vec![l, vs[1], vs[2], line]))
+                    }
+                    "contains" => {
+                        let Type::List(et) = ty(recv) else { unreachable!() };
+                        let kind = self.konst(match *et { Type::Str => 1, Type::Float => 2, _ => 0 });
+                        let r = self.call("rt_list_contains", vec![l, vs[1], kind]);
+                        if et.is_ref() { self.dec(vs[1]); }
+                        Some(r)
+                    }
                     "len" => Some(self.call("rt_list_len", vec![l])),
                     "pop" => {
                         let line = self.konst(e.line as i64);

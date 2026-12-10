@@ -1,0 +1,4 @@
+# error: error: cannot search list[list[int]]
+fn main():
+    let x = [[1]]
+    print(x.contains([1]))
