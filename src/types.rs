@@ -6,6 +6,8 @@ pub enum Type {
     Str,
     Void,
     List(Box<Type>),
+    /// `map[K, V]`, K is int or str; runtime object in `map.rs`.
+    Map(Box<Type>, Box<Type>),
     Struct(usize),
     Enum(usize),
     /// `T?`: a built-in enum, tag 0 = none, tag 1 = some (payload at `[24]`).
@@ -20,7 +22,7 @@ pub enum Type {
 impl Type {
     /// Heap (reference-counted) types.
     pub fn is_ref(&self) -> bool {
-        matches!(self, Type::Str | Type::List(_) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error)
+        matches!(self, Type::Str | Type::List(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error)
     }
 }
 
@@ -140,6 +142,10 @@ pub fn check(prog: &Program) -> R<()> {
 pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
     match t {
         TypeExpr::List(e) => Ok(Type::List(Box::new(resolve(prog, e)?))),
+        TypeExpr::Map(k, v) => match resolve(prog, k)? {
+            k @ (Type::Int | Type::Str) => Ok(Type::Map(Box::new(k), Box::new(resolve(prog, v)?))),
+            _ => Err("map key must be int or str".into()),
+        },
         TypeExpr::Option(e) => match resolve(prog, e)? {
             Type::Option(_) => Err("nested optional".into()),
             Type::Result(_) => Err("nested result".into()),
@@ -209,6 +215,7 @@ impl<'a> C<'a> {
             Type::Str => "str".into(),
             Type::Void => "void".into(),
             Type::List(e) => format!("list[{}]", self.show(e)),
+            Type::Map(k, v) => format!("map[{}, {}]", self.show(k), self.show(v)),
             Type::Struct(i) => self.prog.structs[*i].name.clone(),
             Type::Enum(i) => self.prog.enums[*i].name.clone(),
             Type::Option(t) => format!("{}?", self.show(t)),
@@ -330,7 +337,7 @@ impl<'a> C<'a> {
                 r?;
             }
             StmtKind::ForIn { var, iter, body } => match self.expr(iter, None)? {
-                Type::List(e) => self.loop_body(var, *e, body, s.line, s.col)?,
+                Type::List(e) | Type::Map(e, _) => self.loop_body(var, *e, body, s.line, s.col)?,
                 t => return err(iter.line, iter.col, format!("cannot iterate over {}", self.show(&t))),
             },
             StmtKind::ForRange { var, start, end, body } => {
@@ -493,6 +500,25 @@ impl<'a> C<'a> {
                 }
                 Type::List(Box::new(elem))
             }
+            ExprKind::MapLit(items) => {
+                // Like a list literal: the expected type (through a wrap) or the first entry decides.
+                let (kt, vt) = match (items.first(), expect.map(payload).map(payload)) {
+                    (_, Some(Type::Map(k, v))) => ((**k).clone(), (**v).clone()),
+                    (None, _) => return err(l, c, "cannot infer type of empty map"),
+                    (Some((k, v)), _) => (self.expr(k, None)?, self.expr(v, None)?),
+                };
+                if !matches!(kt, Type::Int | Type::Str) {
+                    return err(l, c, "map key must be int or str");
+                }
+                if let (Type::Void, Some((_, v))) = (&vt, items.first()) {
+                    return err(v.line, v.col, "cannot use a void value");
+                }
+                for (k, v) in items {
+                    self.coerce(&kt, k)?;
+                    self.coerce(&vt, v)?;
+                }
+                Type::Map(Box::new(kt), Box::new(vt))
+            }
             ExprKind::Unary(op, x) => {
                 let want = if *op == UnOp::Neg { Type::Int } else { Type::Bool };
                 let t = self.expr(x, None)?;
@@ -585,6 +611,10 @@ impl<'a> C<'a> {
             },
             ExprKind::Index(x, i) => {
                 let tx = self.expr(x, None)?;
+                if let Type::Map(k, v) = &tx {
+                    self.coerce(k, i)?;
+                    return self.done(e, (**v).clone());
+                }
                 let ti = self.expr(i, None)?;
                 self.want(&Type::Int, &ti, i.line, i.col)?;
                 match tx {
@@ -616,6 +646,13 @@ impl<'a> C<'a> {
                         Type::Bool
                     }
                     (Type::List(_), "contains") => return err(l, c, format!("cannot search {}", self.show(&tr))),
+                    (Type::Map(..), "len") => { self.args(&[], args, l, c)?; Type::Int }
+                    (Type::Map(k, _), "keys") => { self.args(&[], args, l, c)?; Type::List(k.clone()) }
+                    (Type::Map(k, _), "contains" | "remove") => { self.args(&[(**k).clone()], args, l, c)?; Type::Bool }
+                    (Type::Map(_, v), "get") if matches!(**v, Type::Option(_) | Type::Result(_)) => {
+                        return err(l, c, format!("get on {} would nest an optional; use contains and [ ]", self.show(&tr)));
+                    }
+                    (Type::Map(k, v), "get") => { self.args(&[(**k).clone()], args, l, c)?; Type::Option(v.clone()) }
                     (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => return err(l, c, format!("no method '{}' on {}", name, self.show(&tr))),
                 }

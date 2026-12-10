@@ -102,6 +102,12 @@ impl<'a> P<'a> {
             let t = self.type_expr()?;
             self.expect_op("]")?;
             TypeExpr::List(Box::new(t))
+        } else if n == "map" && self.eat_op("[") {
+            let k = self.type_expr()?;
+            self.expect_op(",")?;
+            let v = self.type_expr()?;
+            self.expect_op("]")?;
+            TypeExpr::Map(Box::new(k), Box::new(v))
         } else {
             TypeExpr::Name(n)
         };
@@ -513,6 +519,18 @@ impl<'a> P<'a> {
                 self.expect_op("]")?;
                 Ok(mk(ExprKind::List(v), line, col))
             }
+            Tok::Op("{") => {
+                self.i += 1;
+                let mut v = vec![];
+                while !self.is_op("}") {
+                    let k = self.expr()?;
+                    self.expect_op(":")?;
+                    v.push((k, self.expr()?));
+                    if !self.eat_op(",") { break; }
+                }
+                self.expect_op("}")?;
+                Ok(mk(ExprKind::MapLit(v), line, col))
+            }
             Tok::Ident(name) => {
                 self.i += 1;
                 let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
@@ -660,6 +678,15 @@ mod tests {
         assert_eq!(body_err("let b = 1 < 2 < 3"), "comparisons cannot be chained");
         assert_eq!(body_err("let b = f(1)(2)"), "can only call a function by name");
         assert!(body_err("let = 1").starts_with("expected a name, found `=`"));
+    }
+
+    #[test]
+    fn map_type_and_literal() {
+        let s = body("let m: map[str, list[int]] = {\"a\": [], \"b\": [1]}");
+        let StmtKind::Let { ty, value, .. } = &s[0].kind else { panic!() };
+        let list_int = TypeExpr::List(Box::new(TypeExpr::Name("int".into())));
+        assert_eq!(ty.clone().unwrap(), TypeExpr::Map(Box::new(TypeExpr::Name("str".into())), Box::new(list_int)));
+        assert!(matches!(&value.kind, ExprKind::MapLit(items) if items.len() == 2));
     }
 
     #[test]

@@ -59,6 +59,8 @@ pub struct FnDecl {
 pub enum TypeExpr {
     Name(String),
     List(Box<TypeExpr>),
+    /// `map[K, V]`
+    Map(Box<TypeExpr>, Box<TypeExpr>),
     /// `T?`
     Option(Box<TypeExpr>),
     /// `T!`; `-> !` is `Result(Void)`.
@@ -122,6 +124,8 @@ pub enum ExprKind {
     None,
     Name(String),
     List(Vec<Expr>),
+    /// `{k: v, ...}`
+    MapLit(Vec<(Expr, Expr)>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call { name: String, args: Vec<Expr> },

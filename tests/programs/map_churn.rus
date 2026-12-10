@@ -1,0 +1,46 @@
+# Review Focus 3: 10,000 inserts, remove every other key, re-insert; lookups and order hold, no leak.
+fn main():
+    let m: map[int, int] = {}
+    for i in 0..10000:
+        m[i] = i * 2
+    for i in 0..10000:
+        if i % 2 == 0:
+            m.remove(i)
+    print(m.len())
+    for i in 0..5000:
+        m[i * 2] = 0 - i * 2
+    print(m.len())
+    var good = true
+    for i in 0..10000:
+        if i % 2 == 1 and m[i] != i * 2:
+            good = false
+        if i % 2 == 0 and m[i] != 0 - i:
+            good = false
+    let keys = m.keys()
+    for j in 0..5000:
+        if keys[j] != j * 2 + 1 or keys[5000 + j] != j * 2:
+            good = false
+    print(good)
+
+    let s: map[str, str] = {}
+    for i in 0..10000:
+        s["k" + i.to_str()] = "v" + i.to_str()
+    for i in 0..10000:
+        if i % 2 == 0:
+            s.remove("k" + i.to_str())
+    for i in 0..5000:
+        s["k" + (i * 2).to_str()] = "w" + i.to_str()
+    var sok = s.len() == 10000
+    for i in 0..10000:
+        let want = if_odd(i)
+        if s["k" + i.to_str()] != want:
+            sok = false
+    let sk = s.keys()
+    if sk[0] != "k1" or sk[4999] != "k9999" or sk[5000] != "k0" or sk[9999] != "k9998":
+        sok = false
+    print(sok)
+
+fn if_odd(i: int) -> str:
+    if i % 2 == 1:
+        return "v" + i.to_str()
+    return "w" + (i / 2).to_str()

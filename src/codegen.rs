@@ -99,6 +99,7 @@ fn emit_inst(a: &mut Asm, inst: &Inst, fx: &mut Fixups, jumps: &mut Vec<(usize, 
             match op {
                 BinOp::Add => a.add_rr(Rax, Rcx),
                 BinOp::Sub => a.sub_rr(Rax, Rcx),
+                BinOp::Mul => a.imul_rr(Rax, Rcx),
                 BinOp::And => a.and_rr(Rax, Rcx),
                 BinOp::Or => a.or_rr(Rax, Rcx),
                 BinOp::Xor => a.xor_rr(Rax, Rcx),

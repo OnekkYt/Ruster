@@ -1,0 +1,71 @@
+fn main():
+    # word count over a split sentence (heap str keys)
+    let words = "the cat and the dog and the bird".split(" ")
+    let counts: map[str, int] = {}
+    for w in words:
+        if counts.contains(w):
+            counts[w] += 1
+        else:
+            counts[w] = 1
+    for k in counts:
+        print(k + " " + counts[k].to_str())
+    print(counts.len())
+
+    # get / contains / remove
+    let ages = {"ann": 31, "bob": 42}
+    match ages.get("ann"):
+        some a: print(a)
+        none: print("no ann")
+    match ages.get("zed"):
+        some a: print(a)
+        none: print("no zed")
+    if let b = ages.get("bob"): print(b)
+    print(ages.contains("bob"))
+    print(ages.remove("bob"))
+    print(ages.remove("bob"))
+    print(ages.contains("bob"))
+    print(ages.len())
+
+    # ref values, mutated through m[k]
+    let groups: map[int, list[str]] = {}
+    for w in words:
+        let n = w.len()
+        if not groups.contains(n):
+            groups[n] = []
+        groups[n].push(w)
+    for n in groups:
+        print(n.to_str() + ": " + groups[n].join(","))
+    match groups.get(4):
+        some g: print(g.len())
+        none: print("none")
+
+    # overwriting a str value releases the old one
+    let names: map[int, str] = {1: "one", 2: "tw" + "o"}
+    names[2] = "deux"
+    names[1] += "!"
+    names[1] = names[1] + "?"
+    print(names[1] + " " + names[2])
+
+    # keys order after removes and re-inserts; overwrite keeps the position
+    let order = {"a": 1, "b": 2, "c": 3, "d": 4}
+    order.remove("b")
+    order["e"] = 5
+    order["b"] = 6
+    order["a"] = 7
+    for k in order:
+        print(k + "=" + order[k].to_str())
+    print(order.keys().join(""))
+
+    # the loop iterates a snapshot, so removing inside it is safe
+    for k in order:
+        order.remove(k)
+    print(order.len())
+    print(order.keys().len())
+
+    # a literal may span lines; a repeated key keeps its first place and last value
+    let multi = {
+        "x": 1,
+        "y": 2,
+        "x": 3,
+    }
+    print(multi.keys().join(",") + " " + multi["x"].to_str())

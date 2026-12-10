@@ -27,7 +27,7 @@ const KEYWORDS: &[&str] = &[
 ];
 // Longest first, so `..` beats `.`, `->` beats `-`, `==` beats `=`.
 const OPS: &[&str] = &[
-    "..", "->", "+=", "-=", "==", "!=", "<=", ">=", "(", ")", "[", "]", ",", ":", ".", "+", "-",
+    "..", "->", "+=", "-=", "==", "!=", "<=", ">=", "(", ")", "[", "]", "{", "}", ",", ":", ".", "+", "-",
     "*", "/", "%", "=", "<", ">", "?", "!",
 ];
 
@@ -171,8 +171,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                     return err(line, col, format!("unexpected character '{ch}'"));
                 };
                 match *op {
-                    "(" | "[" => depth += 1,
-                    ")" | "]" => depth = depth.saturating_sub(1),
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
                     _ => {}
                 }
                 i += op.len();
@@ -215,6 +215,15 @@ mod tests {
         assert_eq!(
             toks("x = [1,\n  2]\n"),
             vec![Ident("x".into()), Op("="), Op("["), Int(1), Op(","), Int(2), Op("]"), Newline, Eof]
+        );
+    }
+
+    #[test]
+    fn braces_ignore_newlines() {
+        use Tok::*;
+        assert_eq!(
+            toks("m = {1:\n  2}\n"),
+            vec![Ident("m".into()), Op("="), Op("{"), Int(1), Op(":"), Int(2), Op("}"), Newline, Eof]
         );
     }
 

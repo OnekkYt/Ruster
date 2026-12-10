@@ -1,0 +1,3 @@
+# error: :3:5: error: map key must be int or str
+fn main():
+    let m: map[float, int] = {}

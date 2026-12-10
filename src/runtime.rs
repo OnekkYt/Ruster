@@ -9,13 +9,13 @@ pub fn lp(s: &[u8]) -> Vec<u8> {
     v
 }
 
-fn k(f: &mut FnBuilder, n: i64) -> V {
+pub(crate) fn k(f: &mut FnBuilder, n: i64) -> V {
     let v = f.vreg();
     f.push(Const(v, n));
     v
 }
 
-fn bin(f: &mut FnBuilder, op: BinOp, a: V, b: V) -> V {
+pub(crate) fn bin(f: &mut FnBuilder, op: BinOp, a: V, b: V) -> V {
     let v = f.vreg();
     f.push(Bin(op, v, a, b));
     v
@@ -27,19 +27,19 @@ fn data(f: &mut FnBuilder, sym: &str) -> V {
     v
 }
 
-fn load(f: &mut FnBuilder, base: V, off: i32) -> V {
+pub(crate) fn load(f: &mut FnBuilder, base: V, off: i32) -> V {
     let v = f.vreg();
     f.push(Load(v, base, off));
     v
 }
 
-fn cmp(f: &mut FnBuilder, c: Cond, a: V, b: V) -> V {
+pub(crate) fn cmp(f: &mut FnBuilder, c: Cond, a: V, b: V) -> V {
     let v = f.vreg();
     f.push(Cmp(c, v, a, b));
     v
 }
 
-fn call(f: &mut FnBuilder, name: &str, args: Vec<V>) -> V {
+pub(crate) fn call(f: &mut FnBuilder, name: &str, args: Vec<V>) -> V {
     let v = f.vreg();
     f.push(Call(Some(v), name.into(), args));
     v
@@ -1375,6 +1375,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
         rt_str_find_from(), rt_str_find(), rt_str_slice(), rt_str_split(), rt_str_to_int(), rt_list_join(), rt_list_slice(), rt_list_contains(),
         rt_put_digits(), rt_put_zeros(), rt_float_to_str(), rt_print_float(),
     ]);
+    crate::map::add_map_runtime(m);
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
     m.rodata.push(("opt_none".into(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));
     // The one shared `ok` of every `-> !` function: immortal, tag 0, no payload.

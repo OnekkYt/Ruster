@@ -14,6 +14,7 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
         ("msg_divzero", "division by zero"),
         ("msg_float_range", "float out of range"),
         ("msg_unwrap_none", "unwrapped a missing value"),
+        ("msg_key_missing", "key not found"),
     ] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
     }
@@ -309,6 +310,23 @@ impl<'a> Cx<'a> {
                         if t.is_ref() { self.dec(old); }
                         self.dec(o);
                     }
+                    ExprKind::Index(x, i) if matches!(ty(x), Type::Map(..)) => {
+                        let mark = self.mark();
+                        let pv = if op.is_none() { Some(self.val_held(value)) } else { None }; // plain `=`: value first
+                        let (m, k) = (self.val_held(x), self.val_held(i));
+                        let v = match op {
+                            None => pv.unwrap(),
+                            Some(op) => {
+                                let slot = self.map_slot(m, k, s.line); // compound reads first: a missing key panics
+                                let cur = self.f.vreg();
+                                self.push(Load(cur, slot, 0));
+                                self.compound(*op, cur, value, &t, s.line)
+                            }
+                        };
+                        self.unhold(mark);
+                        self.map_store(m, k, v, &ty(x)); // looks the key up again: `value` may have changed the map
+                        self.dec(m);
+                    }
                     ExprKind::Index(x, i) => {
                         let mark = self.mark();
                         let pv = if op.is_none() { Some(self.val_held(value)) } else { None }; // plain `=`: value first
@@ -382,9 +400,15 @@ impl<'a> Cx<'a> {
                 self.goto(done);
             }
             StmtKind::ForIn { var, iter, body } => {
-                let Type::List(et) = ty(iter) else { unreachable!("checker allows for-in only over lists") };
+                let (et, l) = match ty(iter) { // evaluated once; the hidden scope owns the list for the whole loop
+                    Type::List(et) => (*et, self.val(iter)),
+                    Type::Map(kt, _) => {
+                        let m = self.val(iter);
+                        (*kt, self.call_rt("rt_map_keys", vec![m])) // a snapshot: the body may change the map
+                    }
+                    t => unreachable!("checker allows for-in only over lists and maps, found {t:?}"),
+                };
                 let elem_ref = et.is_ref();
-                let l = self.val(iter); // evaluated once; the hidden scope owns it for the whole loop
                 self.scopes.push(Scope { names: HashMap::new(), owned: vec![l] });
                 let i = self.konst(0);
                 let (head, bod, step, done) = (self.f.block(), self.f.block(), self.f.block(), self.f.block());
@@ -580,6 +604,11 @@ impl<'a> Cx<'a> {
             WrapKind::Ok => (0, ty(e).is_ref()),
             WrapKind::Err => (1, true), // the payload is the error
         };
+        Some(self.wrapper(tag, v, payload_ref))
+    }
+
+    /// New `some`/`ok`/`err` object with `tag`, holding owned `v` as its payload.
+    fn wrapper(&mut self, tag: i64, v: V, payload_ref: bool) -> V {
         let (size, drop) = (self.konst(payload_off(1) as i64), self.f.vreg());
         if payload_ref {
             self.push(AddrFunc(drop, "rt_drop_payload".into()));
@@ -590,7 +619,36 @@ impl<'a> Cx<'a> {
         let tag = self.konst(tag);
         self.push(Store(o, 16, tag));
         self.push(Store(o, payload_off(0), v)); // moved into the payload
-        Some(o)
+        o
+    }
+
+    /// Address of key `k`'s value in map `m` (both borrowed); panics `key not found` at `line`.
+    fn map_slot(&mut self, m: V, k: V, line: u32) -> V {
+        let slot = self.call("rt_map_slot", vec![m, k]);
+        let (bad, ok) = (self.panic_block("msg_key_missing", line), self.f.block());
+        self.push(Branch(slot, ok, bad));
+        self.goto(ok);
+        slot
+    }
+
+    /// `m[k] = v` on map `m` (borrowed, of type `mt`) with `k` and `v` owned: overwrite in place,
+    /// releasing the old value and the spare key, or insert (both move in).
+    fn map_store(&mut self, m: V, k: V, v: V, mt: &Type) {
+        let Type::Map(kt, vt) = mt else { unreachable!("map expected, found {mt:?}") };
+        let slot = self.call("rt_map_slot", vec![m, k]);
+        let (hit, miss, end) = (self.f.block(), self.f.block(), self.f.block());
+        self.push(Branch(slot, hit, miss));
+        self.goto(hit);
+        let old = self.f.vreg();
+        self.push(Load(old, slot, 0));
+        self.push(Store(slot, 0, v));
+        if vt.is_ref() { self.dec(old); }
+        if kt.is_ref() { self.dec(k); }
+        self.push(Jump(end));
+        self.goto(miss);
+        self.push(Call(None, "rt_map_insert".into(), vec![m, k, v]));
+        self.push(Jump(end));
+        self.goto(end);
     }
 
     /// Move the payload of owned `some`/`ok` object `o` out (none for `!`), releasing `o`.
@@ -794,6 +852,44 @@ impl<'a> Cx<'a> {
                 self.goto(ok);
                 return self.take_payload(r, &ty(e));
             }
+            ExprKind::Method { recv, name, args } if matches!(ty(recv), Type::Map(..)) => {
+                let Type::Map(_, vt) = ty(recv) else { unreachable!() };
+                let mut parts = vec![&**recv];
+                parts.extend(args);
+                let vs = self.vals(&parts);
+                let m = vs[0];
+                let r = match name.as_str() {
+                    "len" => self.call("rt_map_len", vec![m]),
+                    "keys" => self.call("rt_map_keys", vec![m]),
+                    "remove" => self.call("rt_map_remove", vec![m, vs[1]]),
+                    "contains" => {
+                        let (slot, zero) = (self.call("rt_map_slot", vec![m, vs[1]]), self.konst(0));
+                        self.cmp(Cond::Ne, slot, zero)
+                    }
+                    "get" => {
+                        let slot = self.call("rt_map_slot", vec![m, vs[1]]);
+                        let (r, hit, miss, end) = (self.f.vreg(), self.f.block(), self.f.block(), self.f.block());
+                        self.push(Branch(slot, hit, miss));
+                        self.goto(hit);
+                        let v = self.f.vreg();
+                        self.push(Load(v, slot, 0));
+                        if vt.is_ref() { self.inc(v); }
+                        let o = self.wrapper(1, v, vt.is_ref());
+                        self.push(Copy(r, o));
+                        self.push(Jump(end));
+                        self.goto(miss);
+                        self.push(AddrData(r, "opt_none".into())); // the shared immortal none
+                        self.push(Jump(end));
+                        self.goto(end);
+                        r
+                    }
+                    _ => unreachable!("checker rejects other map methods"),
+                };
+                for (v, p) in vs.into_iter().zip(&parts) {
+                    if vty(p).is_ref() { self.dec(v); } // args are borrowed by the helpers
+                }
+                return Some(r);
+            }
             ExprKind::Method { recv, name, args } if ty(recv) == Type::Str => {
                 let mut parts = vec![&**recv];
                 parts.extend(args);
@@ -864,6 +960,31 @@ impl<'a> Cx<'a> {
                 }
                 self.unhold(mark);
                 l
+            }
+            ExprKind::MapLit(items) => {
+                let t = ty(e);
+                let Type::Map(kt, vt) = &t else { unreachable!() };
+                let flags = self.konst(kt.is_ref() as i64 | (vt.is_ref() as i64) << 1);
+                let m = self.call("rt_map_new", vec![flags]);
+                let mark = self.mark();
+                self.hold(m);
+                for (k, v) in items {
+                    let kv = self.vals(&[k, v]);
+                    self.map_store(m, kv[0], kv[1], &t); // a repeated key keeps its first place and last value
+                }
+                self.unhold(mark);
+                m
+            }
+            ExprKind::Index(x, i) if matches!(ty(x), Type::Map(..)) => {
+                let v = self.vals(&[x, i]);
+                let (m, k) = (v[0], v[1]);
+                let slot = self.map_slot(m, k, e.line);
+                let r = self.f.vreg();
+                self.push(Load(r, slot, 0));
+                if ty(e).is_ref() { self.inc(r); } // before the map may go
+                self.dec(m);
+                if ty(i).is_ref() { self.dec(k); }
+                r
             }
             ExprKind::Index(x, i) => {
                 let (v, line) = (self.vals(&[x, i]), self.konst(e.line as i64));

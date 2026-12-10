@@ -6,7 +6,7 @@ pub type V = u32;
 pub type BlockId = u32;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum BinOp { Add, Sub, And, Or, Xor, Shl, Shr }
+pub enum BinOp { Add, Sub, Mul, And, Or, Xor, Shl, Shr }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum FOp { Add, Sub, Mul, Div }
@@ -19,7 +19,7 @@ pub enum FCond { Eq, Ne, Lt, Le, Gt, Ge }
 pub enum Inst {
     Const(V, i64),
     Copy(V, V),
-    /// dst, a, b; wrapping; `Shr` is logical
+    /// dst, a, b; wrapping (`Mul` too); `Shr` is logical
     Bin(BinOp, V, V, V),
     /// dst, a, b, overflow block: jump there on signed overflow, else fall through
     AddO(V, V, V, BlockId),
