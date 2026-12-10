@@ -79,12 +79,13 @@ fn header(path: &Path, key: &str) -> Option<String> {
     std::fs::read_to_string(path).unwrap().lines().find_map(|l| l.strip_prefix(&pre).map(|s| s.trim().to_string()))
 }
 
-/// Each `tests/programs/x.rus` must exit 0 with stdout equal to `x.out` and no stderr (no leak report).
+/// Each `tests/programs/x.rus` must exit 0 with stdout equal to `x.expected` and no stderr (no leak report).
 #[test]
 fn programs() {
     for p in rus_files("programs") {
         let (code, out, err) = run_program(&p);
-        let want = std::fs::read_to_string(p.with_extension("out")).unwrap_or_default();
+        let want = std::fs::read_to_string(p.with_extension("expected"))
+            .unwrap_or_else(|_| panic!("{}: missing .expected file", p.display()));
         assert_eq!(code, 0, "{}: stderr {}", p.display(), err);
         assert_eq!(out, want, "{}", p.display());
         assert_eq!(err, "", "{}", p.display());
