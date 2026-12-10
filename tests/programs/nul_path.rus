@@ -8,8 +8,8 @@ fn main():
             print(fs.exists(p))
             match fs.read(p):
                 ok t: print(t)
-                err e: print(e.message.slice(e.message.len() - 13, e.message.len()))
+                err e: print(e.message.slice(e.message.len() - 14, e.message.len()))
             match fs.write(p, "x"):
                 ok: print("written")
-                err e: print(e.message.slice(e.message.len() - 13, e.message.len()))
+                err e: print(e.message.slice(e.message.len() - 14, e.message.len()))
         none: print("no input")
