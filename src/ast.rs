@@ -1,0 +1,84 @@
+use crate::types::Type;
+use std::cell::RefCell;
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub structs: Vec<StructDecl>,
+    pub fns: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<(String, TypeExpr)>,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnDecl {
+    pub name: String,
+    pub params: Vec<(String, TypeExpr)>,
+    pub ret: Option<TypeExpr>,
+    pub body: Vec<Stmt>,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExpr {
+    Name(String),
+    List(Box<TypeExpr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnOp { Neg, Not }
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Let { mutable: bool, name: String, ty: Option<TypeExpr>, value: Expr },
+    Assign { target: Expr, op: Option<BinOp>, value: Expr },
+    If { branches: Vec<(Expr, Vec<Stmt>)>, els: Option<Vec<Stmt>> },
+    While { cond: Expr, body: Vec<Stmt> },
+    ForIn { var: String, iter: Expr, body: Vec<Stmt> },
+    ForRange { var: String, start: Expr, end: Expr, body: Vec<Stmt> },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub line: u32,
+    pub col: u32,
+    /// Filled in by the type checker.
+    pub ty: RefCell<Option<Type>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    Name(String),
+    List(Vec<Expr>),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Call { name: String, args: Vec<Expr> },
+    StructLit { name: String, fields: Vec<(String, Expr)> },
+    Field(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Method { recv: Box<Expr>, name: String, args: Vec<Expr> },
+}
