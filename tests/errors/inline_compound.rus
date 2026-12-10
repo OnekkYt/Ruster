@@ -1,0 +1,4 @@
+# error: expected a simple statement or end of line
+fn main():
+    let x = true
+    if x: while x: print(1)

@@ -8,10 +8,16 @@ type R<T> = Result<T, CompileError>;
 struct P<'a> {
     t: &'a [Token],
     i: usize,
+    /// Names declared by `enum`; only these make `Name.Variant` an enum literal.
+    enums: Vec<String>,
 }
 
 pub fn parse(tokens: &[Token]) -> R<Program> {
-    let mut p = P { t: tokens, i: 0 };
+    let enums = tokens.windows(2).filter_map(|w| match (&w[0].tok, &w[1].tok) {
+        (Tok::Kw("enum"), Tok::Ident(n)) => Some(n.clone()),
+        _ => None,
+    }).collect();
+    let mut p = P { t: tokens, i: 0, enums };
     let mut prog = Program { structs: vec![], enums: vec![], fns: vec![] };
     loop {
         match p.peek().clone() {
@@ -171,7 +177,6 @@ impl<'a> P<'a> {
             }
             return Ok(vec![self.stmt()?]);
         }
-        if *self.peek() != Tok::Newline { return self.unexpected("end of line"); }
         self.i += 1;
         if *self.peek() != Tok::Indent { return self.unexpected("an indented block"); }
         self.i += 1;
@@ -244,10 +249,15 @@ impl<'a> P<'a> {
                     let pat = if name == "_" {
                         Pattern::Wildcard
                     } else {
-                        let mut binds = vec![];
+                        let mut binds: Vec<String> = vec![];
                         if self.eat_op("(") {
                             while !self.is_op(")") {
-                                binds.push(self.ident()?);
+                                let (bl, bc) = self.pos();
+                                let b = self.ident()?;
+                                if binds.contains(&b) {
+                                    return err(bl, bc, format!("duplicate bind '{}'", b));
+                                }
+                                binds.push(b);
                                 if !self.eat_op(",") { break; }
                             }
                             self.expect_op(")")?;
@@ -457,7 +467,7 @@ impl<'a> P<'a> {
             Tok::Ident(name) => {
                 self.i += 1;
                 let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
-                if upper && self.is_op(".") && matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Ident(_))) {
+                if self.enums.contains(&name) && self.is_op(".") && matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Ident(_))) {
                     self.i += 1;
                     let variant = self.ident()?;
                     let mut fields = vec![];

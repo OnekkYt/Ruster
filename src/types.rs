@@ -183,6 +183,7 @@ impl<'a> C<'a> {
         self.loops = 0;
         let mut scope = HashMap::new();
         for ((n, _), t) in f.params.iter().zip(ps) {
+            self.not_enum(n, f.line, f.col)?;
             scope.insert(n.clone(), (t, false, false));
         }
         self.scopes = vec![scope];
@@ -203,7 +204,8 @@ impl<'a> C<'a> {
     }
 
     /// Check `b` as a loop body with `var` (immutable) bound to `t`.
-    fn loop_body(&mut self, var: &str, t: Type, b: &[Stmt]) -> R<()> {
+    fn loop_body(&mut self, var: &str, t: Type, b: &[Stmt], l: u32, c: u32) -> R<()> {
+        self.not_enum(var, l, c)?;
         self.scopes.push(HashMap::from([(var.to_string(), (t, false, false))]));
         self.loops += 1;
         let r = self.block(b);
@@ -225,6 +227,7 @@ impl<'a> C<'a> {
                 if vt == Type::Void {
                     return err(value.line, value.col, "cannot bind a void value");
                 }
+                self.not_enum(name, s.line, s.col)?;
                 self.scopes.last_mut().unwrap().insert(name.clone(), (vt, *mutable, true));
             }
             StmtKind::Assign { target, op, value } => {
@@ -263,7 +266,7 @@ impl<'a> C<'a> {
                 r?;
             }
             StmtKind::ForIn { var, iter, body } => match self.expr(iter, None)? {
-                Type::List(e) => self.loop_body(var, *e, body)?,
+                Type::List(e) => self.loop_body(var, *e, body, s.line, s.col)?,
                 t => return err(iter.line, iter.col, format!("cannot iterate over {}", self.show(&t))),
             },
             StmtKind::ForRange { var, start, end, body } => {
@@ -271,7 +274,7 @@ impl<'a> C<'a> {
                     let t = self.expr(e, None)?;
                     self.want(&Type::Int, &t, e.line, e.col)?;
                 }
-                self.loop_body(var, Type::Int, body)?;
+                self.loop_body(var, Type::Int, body, s.line, s.col)?;
             }
             StmtKind::Match { subject, arms } => self.match_stmt(subject, arms, s)?,
             StmtKind::Return(v) => {
@@ -324,6 +327,7 @@ impl<'a> C<'a> {
                     if binds.len() != fields.len() {
                         return err(a.line, a.col, format!("variant '{}' has {} fields", name, fields.len()));
                     }
+                    for b in binds { self.not_enum(b, a.line, a.col)?; }
                     binds.iter().zip(fields).map(|(b, (_, t))| (b.clone(), (t.clone(), false, false))).collect()
                 }
             };
@@ -338,6 +342,29 @@ impl<'a> C<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Check `name: value` fields of a struct literal or enum variant against `decl`; `what` names the owner.
+    fn named_fields(&self, decl: &[(String, Type)], fields: &[(String, Expr)], what: &str, l: u32, c: u32) -> R<()> {
+        for (k, (f, v)) in fields.iter().enumerate() {
+            if fields[..k].iter().any(|(g, _)| g == f) {
+                return err(v.line, v.col, format!("duplicate field '{}'", f));
+            }
+            let Some((_, ft)) = decl.iter().find(|(g, _)| g == f) else {
+                return err(v.line, v.col, format!("{} has no field '{}'", what, f));
+            };
+            let t = self.expr(v, Some(ft))?;
+            self.want(ft, &t, v.line, v.col)?;
+        }
+        if let Some((f, _)) = decl.iter().find(|(f, _)| !fields.iter().any(|(g, _)| g == f)) {
+            return err(l, c, format!("missing field '{}'", f));
+        }
+        Ok(())
+    }
+
+    /// Variables may not reuse an enum's name (`Name.Variant` would be ambiguous).
+    fn not_enum(&self, n: &str, l: u32, c: u32) -> R<()> {
+        if self.prog.enums.iter().any(|e| e.name == n) { err(l, c, format!("'{}' is an enum name", n)) } else { Ok(()) }
     }
 
     /// Check `args` against param types `ps`.
@@ -443,20 +470,7 @@ impl<'a> C<'a> {
                 let Some(i) = self.prog.structs.iter().position(|s| &s.name == name) else {
                     return err(l, c, format!("unknown struct '{}'", name));
                 };
-                let decl = &self.structs[i];
-                for (k, (f, v)) in fields.iter().enumerate() {
-                    if fields[..k].iter().any(|(g, _)| g == f) {
-                        return err(v.line, v.col, format!("duplicate field '{}'", f));
-                    }
-                    let Some((_, ft)) = decl.iter().find(|(g, _)| g == f) else {
-                        return err(v.line, v.col, format!("struct '{}' has no field '{}'", name, f));
-                    };
-                    let t = self.expr(v, Some(ft))?;
-                    self.want(ft, &t, v.line, v.col)?;
-                }
-                if let Some((f, _)) = decl.iter().find(|(f, _)| !fields.iter().any(|(g, _)| g == f)) {
-                    return err(l, c, format!("missing field '{}'", f));
-                }
+                self.named_fields(&self.structs[i], fields, &format!("struct '{}'", name), l, c)?;
                 Type::Struct(i)
             }
             ExprKind::EnumLit { enum_name, variant, fields } => {
@@ -466,19 +480,7 @@ impl<'a> C<'a> {
                 let Some((_, decl)) = self.enums[i].iter().find(|(v, _)| v == variant) else {
                     return err(l, c, format!("enum '{}' has no variant '{}'", enum_name, variant));
                 };
-                for (k, (f, v)) in fields.iter().enumerate() {
-                    if fields[..k].iter().any(|(g, _)| g == f) {
-                        return err(v.line, v.col, format!("duplicate field '{}'", f));
-                    }
-                    let Some((_, ft)) = decl.iter().find(|(g, _)| g == f) else {
-                        return err(v.line, v.col, format!("variant '{}' has no field '{}'", variant, f));
-                    };
-                    let t = self.expr(v, Some(ft))?;
-                    self.want(ft, &t, v.line, v.col)?;
-                }
-                if let Some((f, _)) = decl.iter().find(|(f, _)| !fields.iter().any(|(g, _)| g == f)) {
-                    return err(l, c, format!("missing field '{}'", f));
-                }
+                self.named_fields(decl, fields, &format!("variant '{}'", variant), l, c)?;
                 Type::Enum(i)
             }
             ExprKind::Field(x, f) => match self.expr(x, None)? {

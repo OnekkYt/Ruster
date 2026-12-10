@@ -1,0 +1,5 @@
+# error: 'Shape' is an enum name
+enum Shape:
+    Empty
+fn main():
+    let Shape = 1

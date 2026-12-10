@@ -1,0 +1,6 @@
+# error: duplicate bind 'a'
+enum Shape:
+    Rect(w: float, h: float)
+fn main():
+    match Shape.Rect(w: 1.0, h: 2.0):
+        Rect(a, a): print(a)
