@@ -399,7 +399,7 @@ impl<'a> P<'a> {
                 let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
                 let named = matches!(self.peek(), Tok::Ident(_))
                     && matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Op(":")));
-                if upper && named {
+                if upper && (named || self.is_op(")")) {
                     let mut fields = vec![];
                     while !self.is_op(")") {
                         let f = self.ident()?;
@@ -504,6 +504,16 @@ mod tests {
         let StmtKind::Let { value, .. } = &s[0].kind else { panic!() };
         assert!(matches!(value.kind, ExprKind::Int(i64::MIN)));
         assert_eq!(body_err("let x = 9223372036854775808"), "integer literal too large");
+    }
+
+    #[test]
+    fn empty_struct_literal() {
+        let s = body("let p = P()");
+        let StmtKind::Let { value, .. } = &s[0].kind else { panic!() };
+        assert!(matches!(&value.kind, ExprKind::StructLit { name, fields } if name == "P" && fields.is_empty()));
+        let s = body("let p = f()");
+        let StmtKind::Let { value, .. } = &s[0].kind else { panic!() };
+        assert!(matches!(value.kind, ExprKind::Call { .. }));
     }
 
     #[test]
