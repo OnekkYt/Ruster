@@ -1,0 +1,5 @@
+# error: enum 'Shape' has no variant 'Square'
+enum Shape:
+    Circle(r: float)
+fn main():
+    let s = Shape.Square

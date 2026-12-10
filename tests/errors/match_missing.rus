@@ -1,0 +1,8 @@
+# error: match is missing 'Empty'
+enum Shape:
+    Circle(r: float)
+    Empty
+fn main():
+    let s = Shape.Empty
+    match s:
+        Circle(r): print(r)

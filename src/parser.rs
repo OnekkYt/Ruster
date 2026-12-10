@@ -12,14 +12,15 @@ struct P<'a> {
 
 pub fn parse(tokens: &[Token]) -> R<Program> {
     let mut p = P { t: tokens, i: 0 };
-    let mut prog = Program { structs: vec![], fns: vec![] };
+    let mut prog = Program { structs: vec![], enums: vec![], fns: vec![] };
     loop {
         match p.peek().clone() {
             Tok::Eof => return Ok(prog),
             Tok::Newline => p.i += 1,
             Tok::Kw("struct") => prog.structs.push(p.struct_decl()?),
+            Tok::Kw("enum") => prog.enums.push(p.enum_decl()?),
             Tok::Kw("fn") => prog.fns.push(p.fn_decl()?),
-            _ => return p.unexpected("`fn` or `struct`"),
+            _ => return p.unexpected("`fn`, `struct` or `enum`"),
         }
     }
 }
@@ -112,6 +113,33 @@ impl<'a> P<'a> {
         Ok(StructDecl { name, fields, line, col })
     }
 
+    fn enum_decl(&mut self) -> R<EnumDecl> {
+        let (line, col) = self.pos();
+        self.expect_kw("enum")?;
+        let name = self.ident()?;
+        self.expect_op(":")?;
+        self.newline()?;
+        if self.next() != Tok::Indent { self.i -= 1; return self.unexpected("an indented block"); }
+        let mut variants = vec![];
+        while *self.peek() != Tok::Dedent && *self.peek() != Tok::Eof {
+            let v = self.ident()?;
+            let mut fields = vec![];
+            if self.eat_op("(") {
+                while !self.is_op(")") {
+                    let f = self.ident()?;
+                    self.expect_op(":")?;
+                    fields.push((f, self.type_expr()?));
+                    if !self.eat_op(",") { break; }
+                }
+                self.expect_op(")")?;
+            }
+            variants.push((v, fields));
+            self.newline()?;
+        }
+        self.eat_dedent();
+        Ok(EnumDecl { name, variants, line, col })
+    }
+
     fn eat_dedent(&mut self) {
         if *self.peek() == Tok::Dedent { self.i += 1; }
     }
@@ -134,9 +162,15 @@ impl<'a> P<'a> {
         Ok(FnDecl { name, params, ret, body, line, col })
     }
 
-    /// `:` Newline Indent stmt+ Dedent
+    /// `:` Newline Indent stmt+ Dedent, or `:` one simple statement on the same line
     fn block(&mut self) -> R<Vec<Stmt>> {
         self.expect_op(":")?;
+        if !matches!(self.peek(), Tok::Newline) {
+            if matches!(self.peek(), Tok::Kw("if" | "while" | "for" | "match")) {
+                return self.unexpected("a simple statement or end of line");
+            }
+            return Ok(vec![self.stmt()?]);
+        }
         if *self.peek() != Tok::Newline { return self.unexpected("end of line"); }
         self.i += 1;
         if *self.peek() != Tok::Indent { return self.unexpected("an indented block"); }
@@ -196,6 +230,34 @@ impl<'a> P<'a> {
                 } else {
                     StmtKind::ForIn { var, iter: a, body: self.block()? }
                 }
+            }
+            Tok::Kw("match") => {
+                self.i += 1;
+                let subject = self.expr()?;
+                self.expect_op(":")?;
+                self.newline()?;
+                if self.next() != Tok::Indent { self.i -= 1; return self.unexpected("an indented block"); }
+                let mut arms = vec![];
+                while *self.peek() != Tok::Dedent && *self.peek() != Tok::Eof {
+                    let (line, col) = self.pos();
+                    let name = self.ident()?;
+                    let pat = if name == "_" {
+                        Pattern::Wildcard
+                    } else {
+                        let mut binds = vec![];
+                        if self.eat_op("(") {
+                            while !self.is_op(")") {
+                                binds.push(self.ident()?);
+                                if !self.eat_op(",") { break; }
+                            }
+                            self.expect_op(")")?;
+                        }
+                        Pattern::Variant { name, binds }
+                    };
+                    arms.push(MatchArm { pat, body: self.block()?, line, col });
+                }
+                self.eat_dedent();
+                StmtKind::Match { subject, arms }
             }
             Tok::Kw("return") => {
                 self.i += 1;
@@ -394,10 +456,25 @@ impl<'a> P<'a> {
             }
             Tok::Ident(name) => {
                 self.i += 1;
+                let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
+                if upper && self.is_op(".") && matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Ident(_))) {
+                    self.i += 1;
+                    let variant = self.ident()?;
+                    let mut fields = vec![];
+                    if self.eat_op("(") {
+                        while !self.is_op(")") {
+                            let f = self.ident()?;
+                            self.expect_op(":")?;
+                            fields.push((f, self.expr()?));
+                            if !self.eat_op(",") { break; }
+                        }
+                        self.expect_op(")")?;
+                    }
+                    return Ok(mk(ExprKind::EnumLit { enum_name: name, variant, fields }, line, col));
+                }
                 if !self.eat_op("(") {
                     return Ok(mk(ExprKind::Name(name), line, col));
                 }
-                let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
                 let named = matches!(self.peek(), Tok::Ident(_))
                     && matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Op(":")));
                 if upper && (named || self.is_op(")")) {

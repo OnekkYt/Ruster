@@ -1,5 +1,5 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
-use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, Program, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp as B, Expr, ExprKind, FnDecl, MatchArm, Pattern, Program, Stmt, StmtKind, UnOp};
 use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Inst::*, Module, V};
 use crate::runtime::lp;
 use crate::types::Type;
@@ -30,6 +30,44 @@ pub fn lower(prog: &Program, file: &str, leak_check: bool) -> Module {
         f.push(Ret(None));
         m.funcs.push(f.finish());
     }
+    for (ei, ed) in prog.enums.iter().enumerate() {
+        for (vi, (vn, fields)) in ed.variants.iter().enumerate() {
+            if fields.is_empty() {
+                // Immortal payload-less variant: rc = -1, drop = 0, tag.
+                let b = [(-1i64).to_le_bytes(), [0; 8], (vi as i64).to_le_bytes()].concat();
+                m.rodata.push((format!("enum_{}_{}", ed.name, vn), b));
+            }
+        }
+        if enum_has_refs(prog, ei) {
+            // Switch on the tag; like struct drops this only decs.
+            let mut f = FnBuilder::new(&format!("drop_enum_{}", ed.name), 1);
+            let p = f.param(0);
+            let tag = f.vreg();
+            f.push(Load(tag, p, 16));
+            let end = f.block();
+            for (vi, _) in ed.variants.iter().enumerate() {
+                let offs = variant_ref_fields(prog, ei, vi);
+                if offs.is_empty() { continue; }
+                let (hit, next, k) = (f.block(), f.block(), f.vreg());
+                let c = f.vreg();
+                f.push(Const(k, vi as i64));
+                f.push(Cmp(Cond::E, c, tag, k));
+                f.push(Branch(c, hit, next));
+                f.switch_to(hit);
+                for off in offs {
+                    let v = f.vreg();
+                    f.push(Load(v, p, off));
+                    f.push(Call(None, "rt_dec".into(), vec![v]));
+                }
+                f.push(Jump(end));
+                f.switch_to(next);
+            }
+            f.push(Jump(end));
+            f.switch_to(end);
+            f.push(Ret(None));
+            m.funcs.push(f.finish());
+        }
+    }
     let mut lits = vec![];
     for f in &prog.fns {
         let func = Cx::new(prog, f, &mut lits).func(f);
@@ -57,6 +95,22 @@ fn ref_fields(prog: &Program, si: usize) -> Vec<i32> {
         .filter(|&k| crate::types::resolve(prog, &fs[k].1).expect("checker resolved field types").is_ref())
         .map(|k| 16 + 8 * k as i32)
         .collect()
+}
+
+/// Enum objects: header, `[16]` tag (variant index), then payload field i at `[24 + 8i]`.
+fn payload_off(i: usize) -> i32 { 24 + 8 * i as i32 }
+
+/// Offsets of the ref payload fields of variant `vi` of enum `ei`.
+fn variant_ref_fields(prog: &Program, ei: usize, vi: usize) -> Vec<i32> {
+    let fs = &prog.enums[ei].variants[vi].1;
+    (0..fs.len())
+        .filter(|&k| crate::types::resolve(prog, &fs[k].1).expect("checker resolved field types").is_ref())
+        .map(|k| payload_off(k))
+        .collect()
+}
+
+fn enum_has_refs(prog: &Program, ei: usize) -> bool {
+    (0..prog.enums[ei].variants.len()).any(|vi| !variant_ref_fields(prog, ei, vi).is_empty())
 }
 
 fn struct_index(e: &Expr) -> usize {
@@ -311,6 +365,7 @@ impl<'a> Cx<'a> {
                 self.release_scopes(self.scopes.len() - 1);
                 self.scopes.pop();
             }
+            StmtKind::Match { subject, arms } => self.match_stmt(subject, arms),
             StmtKind::Return(v) => {
                 let v = v.as_ref().and_then(|e| self.expr(e)); // owned (none for a void call); evaluated before the locals go
                 self.release_scopes(0);
@@ -329,6 +384,57 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+    }
+
+    /// Works on any object with a tag at `[16]` and payload slots at `[24 + 8i]`.
+    fn match_stmt(&mut self, subject: &Expr, arms: &[MatchArm]) {
+        let Type::Enum(ei) = ty(subject) else { unreachable!("checker allows matching only enums") };
+        let s = self.val(subject); // evaluated once; the hidden scope owns it until the match ends
+        self.scopes.push(Scope { names: HashMap::new(), owned: vec![s] });
+        let tag = self.f.vreg();
+        self.push(Load(tag, s, 16));
+        let end = self.f.block();
+        for a in arms {
+            let mut binds: Vec<(String, i32, bool)> = vec![]; // name, payload offset, is ref
+            if let Pattern::Variant { name, binds: names } = &a.pat {
+                let vi = self.prog.enums[ei].variants.iter().position(|(v, _)| v == name).expect("checker resolved variant");
+                let k = self.konst(vi as i64);
+                let c = self.cmp(Cond::E, tag, k);
+                let (hit, next) = (self.f.block(), self.f.block());
+                self.push(Branch(c, hit, next));
+                self.goto(hit);
+                for (i, n) in names.iter().enumerate() {
+                    let t = &self.prog.enums[ei].variants[vi].1[i].1;
+                    let r = crate::types::resolve(self.prog, t).expect("checker resolved field types").is_ref();
+                    binds.push((n.clone(), payload_off(i), r));
+                }
+                self.arm_body(s, &binds, &a.body);
+                self.push(Jump(end));
+                self.goto(next);
+            } else {
+                self.arm_body(s, &binds, &a.body);
+                self.push(Jump(end));
+                self.dead_block();
+            }
+        }
+        self.push(Jump(end)); // exhaustive: only reached through the unreachable fall-through
+        self.goto(end);
+        self.release_scopes(self.scopes.len() - 1);
+        self.scopes.pop();
+    }
+
+    /// Bind the payload slots (owned: refs are inc'd) in a fresh scope and run the arm body.
+    fn arm_body(&mut self, s: V, binds: &[(String, i32, bool)], body: &[Stmt]) {
+        self.scopes.push(Scope::default());
+        for (n, off, r) in binds {
+            let x = self.f.vreg();
+            self.push(Load(x, s, *off));
+            if *r { self.inc(x); }
+            self.declare(n, x, *r);
+        }
+        self.block(body);
+        self.release_scopes(self.scopes.len() - 1);
+        self.scopes.pop();
     }
 
     // ---- expressions ----
@@ -568,6 +674,31 @@ impl<'a> Cx<'a> {
                     let off = field_off(self.prog, si, name);
                     let x = self.val(v); // moved into the field
                     self.push(Store(o, off, x));
+                }
+                o
+            }
+            ExprKind::EnumLit { enum_name, variant, fields } => {
+                let Type::Enum(ei) = ty(e) else { unreachable!() };
+                let vi = self.prog.enums[ei].variants.iter().position(|(v, _)| v == variant).expect("checker resolved variant");
+                let decl = &self.prog.enums[ei].variants[vi].1;
+                let v = self.f.vreg();
+                if decl.is_empty() {
+                    self.push(AddrData(v, format!("enum_{enum_name}_{variant}")));
+                    return Some(v);
+                }
+                let (size, drop) = (self.konst(payload_off(decl.len()) as i64), self.f.vreg());
+                if enum_has_refs(self.prog, ei) {
+                    self.push(AddrFunc(drop, format!("drop_enum_{enum_name}")));
+                } else {
+                    self.push(Const(drop, 0));
+                }
+                let o = self.call("rt_alloc", vec![size, drop]);
+                let tag = self.konst(vi as i64);
+                self.push(Store(o, 16, tag));
+                for (name, val) in fields {
+                    let i = decl.iter().position(|(n, _)| n == name).expect("checker resolved field");
+                    let x = self.val(val); // moved into the payload slot
+                    self.push(Store(o, payload_off(i), x));
                 }
                 o
             }

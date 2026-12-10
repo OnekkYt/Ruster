@@ -7,12 +7,13 @@ pub enum Type {
     Void,
     List(Box<Type>),
     Struct(usize),
+    Enum(usize),
 }
 
 impl Type {
     /// Heap (reference-counted) types.
     pub fn is_ref(&self) -> bool {
-        matches!(self, Type::Str | Type::List(_) | Type::Struct(_))
+        matches!(self, Type::Str | Type::List(_) | Type::Struct(_) | Type::Enum(_))
     }
 }
 
@@ -25,6 +26,8 @@ type R<T> = Result<T, CompileError>;
 struct C<'a> {
     prog: &'a Program,
     structs: Vec<Vec<(String, Type)>>,
+    /// Per enum: (variant, payload fields).
+    enums: Vec<Vec<(String, Vec<(String, Type)>)>>,
     fns: HashMap<&'a str, (Vec<Type>, Type)>,
     /// Block scopes: name -> (type, mutable, declared by let).
     scopes: Vec<HashMap<String, (Type, bool, bool)>>,
@@ -34,7 +37,7 @@ struct C<'a> {
 
 /// Type-check `prog`, filling `Expr.ty` on every expression.
 pub fn check(prog: &Program) -> R<()> {
-    let mut c = C { prog, structs: vec![], fns: HashMap::new(), scopes: vec![], ret: Type::Void, loops: 0 };
+    let mut c = C { prog, structs: vec![], enums: vec![], fns: HashMap::new(), scopes: vec![], ret: Type::Void, loops: 0 };
     // Register all struct names first so fields may refer to any struct (via list or directly).
     for (i, s) in prog.structs.iter().enumerate() {
         if prog.structs[..i].iter().any(|o| o.name == s.name) {
@@ -51,18 +54,51 @@ pub fn check(prog: &Program) -> R<()> {
         }
         c.structs.push(fs);
     }
-    // A struct holding itself directly (not through a list) has no finite size.
-    for (i, s) in prog.structs.iter().enumerate() {
-        let mut seen = vec![false; prog.structs.len()];
+    for (i, e) in prog.enums.iter().enumerate() {
+        if prog.enums[..i].iter().any(|o| o.name == e.name) || prog.structs.iter().any(|o| o.name == e.name) {
+            return err(e.line, e.col, format!("duplicate enum '{}'", e.name));
+        }
+    }
+    for e in &prog.enums {
+        let mut vs: Vec<(String, Vec<(String, Type)>)> = vec![];
+        for (v, fields) in &e.variants {
+            if vs.iter().any(|(w, _)| w == v) {
+                return err(e.line, e.col, format!("duplicate variant '{}' in enum '{}'", v, e.name));
+            }
+            let mut fs: Vec<(String, Type)> = vec![];
+            for (n, t) in fields {
+                if fs.iter().any(|(m, _)| m == n) {
+                    return err(e.line, e.col, format!("duplicate field '{}' in variant '{}'", n, v));
+                }
+                fs.push((n.clone(), c.resolve(t, e.line, e.col)?));
+            }
+            vs.push((v.clone(), fs));
+        }
+        c.enums.push(vs);
+    }
+    // A struct or enum holding itself directly (not through a list) has no finite size.
+    // Nodes: structs first, then enums.
+    let ns = prog.structs.len();
+    let direct = |t: &Type| match t { Type::Struct(j) => Some(*j), Type::Enum(j) => Some(ns + *j), _ => None };
+    for i in 0..ns + prog.enums.len() {
+        let mut seen = vec![false; ns + prog.enums.len()];
         let mut stack = vec![i];
         while let Some(k) = stack.pop() {
-            for (_, t) in &c.structs[k] {
-                if let Type::Struct(j) = t {
-                    if *j == i {
-                        return err(s.line, s.col, format!("struct '{}' contains itself", s.name));
-                    }
-                    if !seen[*j] { seen[*j] = true; stack.push(*j); }
+            let fields: Vec<&Type> = if k < ns {
+                c.structs[k].iter().map(|(_, t)| t).collect()
+            } else {
+                c.enums[k - ns].iter().flat_map(|(_, fs)| fs.iter().map(|(_, t)| t)).collect()
+            };
+            for j in fields.into_iter().filter_map(direct) {
+                if j == i {
+                    return if i < ns {
+                        err(prog.structs[i].line, prog.structs[i].col, format!("struct '{}' contains itself", prog.structs[i].name))
+                    } else {
+                        let e = &prog.enums[i - ns];
+                        err(e.line, e.col, format!("enum '{}' contains itself", e.name))
+                    };
                 }
+                if !seen[j] { seen[j] = true; stack.push(j); }
             }
         }
     }
@@ -102,7 +138,9 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             "float" => Ok(Type::Float),
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
-            _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct).ok_or_else(|| n.clone()),
+            _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct)
+                .or_else(|| prog.enums.iter().position(|e| &e.name == n).map(Type::Enum))
+                .ok_or_else(|| n.clone()),
         },
     }
 }
@@ -111,6 +149,8 @@ fn terminates(b: &[Stmt]) -> bool {
     b.iter().any(|s| match &s.kind {
         StmtKind::Return(_) => true,
         StmtKind::If { branches, els: Some(e) } => branches.iter().all(|(_, b)| terminates(b)) && terminates(e),
+        // The checker makes every match exhaustive.
+        StmtKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| terminates(&a.body)),
         _ => false,
     })
 }
@@ -129,6 +169,7 @@ impl<'a> C<'a> {
             Type::Void => "void".into(),
             Type::List(e) => format!("list[{}]", self.show(e)),
             Type::Struct(i) => self.prog.structs[*i].name.clone(),
+            Type::Enum(i) => self.prog.enums[*i].name.clone(),
         }
     }
 
@@ -232,6 +273,7 @@ impl<'a> C<'a> {
                 }
                 self.loop_body(var, Type::Int, body)?;
             }
+            StmtKind::Match { subject, arms } => self.match_stmt(subject, arms, s)?,
             StmtKind::Return(v) => {
                 let ret = self.ret.clone();
                 match v {
@@ -248,6 +290,52 @@ impl<'a> C<'a> {
             }
             StmtKind::Break | StmtKind::Continue => {}
             StmtKind::Expr(e) => { self.expr(e, None)?; }
+        }
+        Ok(())
+    }
+
+    fn match_stmt(&mut self, subject: &Expr, arms: &[MatchArm], s: &Stmt) -> R<()> {
+        let st = self.expr(subject, None)?;
+        let Type::Enum(ei) = st else {
+            let t = st;
+            return err(subject.line, subject.col, format!("cannot match on {}", self.show(&t)));
+        };
+        let ename = &self.prog.enums[ei].name;
+        let variants = self.enums[ei].clone();
+        let mut covered: Vec<&str> = vec![];
+        let mut wild = false;
+        for a in arms {
+            if wild {
+                return err(a.line, a.col, "'_' must be the last arm");
+            }
+            let binds: Vec<(String, (Type, bool, bool))> = match &a.pat {
+                Pattern::Wildcard => {
+                    wild = true;
+                    vec![]
+                }
+                Pattern::Variant { name, binds } => {
+                    let Some((_, fields)) = variants.iter().find(|(v, _)| v == name) else {
+                        return err(a.line, a.col, format!("enum '{}' has no variant '{}'", ename, name));
+                    };
+                    if covered.contains(&name.as_str()) {
+                        return err(a.line, a.col, format!("duplicate arm for '{}'", name));
+                    }
+                    covered.push(name);
+                    if binds.len() != fields.len() {
+                        return err(a.line, a.col, format!("variant '{}' has {} fields", name, fields.len()));
+                    }
+                    binds.iter().zip(fields).map(|(b, (_, t))| (b.clone(), (t.clone(), false, false))).collect()
+                }
+            };
+            self.scopes.push(binds.into_iter().collect());
+            let r = self.block(&a.body);
+            self.scopes.pop();
+            r?;
+        }
+        if !wild {
+            if let Some((v, _)) = variants.iter().find(|(v, _)| !covered.contains(&v.as_str())) {
+                return err(s.line, s.col, format!("match is missing '{}'", v));
+            }
         }
         Ok(())
     }
@@ -370,6 +458,28 @@ impl<'a> C<'a> {
                     return err(l, c, format!("missing field '{}'", f));
                 }
                 Type::Struct(i)
+            }
+            ExprKind::EnumLit { enum_name, variant, fields } => {
+                let Some(i) = self.prog.enums.iter().position(|e| &e.name == enum_name) else {
+                    return err(l, c, format!("unknown enum '{}'", enum_name));
+                };
+                let Some((_, decl)) = self.enums[i].iter().find(|(v, _)| v == variant) else {
+                    return err(l, c, format!("enum '{}' has no variant '{}'", enum_name, variant));
+                };
+                for (k, (f, v)) in fields.iter().enumerate() {
+                    if fields[..k].iter().any(|(g, _)| g == f) {
+                        return err(v.line, v.col, format!("duplicate field '{}'", f));
+                    }
+                    let Some((_, ft)) = decl.iter().find(|(g, _)| g == f) else {
+                        return err(v.line, v.col, format!("variant '{}' has no field '{}'", variant, f));
+                    };
+                    let t = self.expr(v, Some(ft))?;
+                    self.want(ft, &t, v.line, v.col)?;
+                }
+                if let Some((f, _)) = decl.iter().find(|(f, _)| !fields.iter().any(|(g, _)| g == f)) {
+                    return err(l, c, format!("missing field '{}'", f));
+                }
+                Type::Enum(i)
             }
             ExprKind::Field(x, f) => match self.expr(x, None)? {
                 Type::Struct(i) => match self.structs[i].iter().find(|(g, _)| g == f) {

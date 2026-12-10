@@ -1,0 +1,6 @@
+# error: variant 'Rect' has 2 fields
+enum Shape:
+    Rect(w: float, h: float)
+fn main():
+    match Shape.Rect(w: 1.0, h: 2.0):
+        Rect(w): print(w)

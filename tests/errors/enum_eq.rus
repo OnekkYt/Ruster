@@ -1,0 +1,5 @@
+# error: cannot compare Shape
+enum Shape:
+    Empty
+fn main():
+    print(Shape.Empty == Shape.Empty)

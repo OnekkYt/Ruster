@@ -4,6 +4,7 @@ use std::cell::RefCell;
 #[derive(Debug, Clone)]
 pub struct Program {
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub fns: Vec<FnDecl>,
 }
 
@@ -13,6 +14,29 @@ pub struct StructDecl {
     pub fields: Vec<(String, TypeExpr)>,
     pub line: u32,
     pub col: u32,
+}
+
+/// `variants`: (name, payload fields); an enum object stores the variant index as its tag.
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<(String, Vec<(String, TypeExpr)>)>,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pat: Pattern,
+    pub body: Vec<Stmt>,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Variant { name: String, binds: Vec<String> },
+    Wildcard,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +76,7 @@ pub enum StmtKind {
     While { cond: Expr, body: Vec<Stmt> },
     ForIn { var: String, iter: Expr, body: Vec<Stmt> },
     ForRange { var: String, start: Expr, end: Expr, body: Vec<Stmt> },
+    Match { subject: Expr, arms: Vec<MatchArm> },
     Return(Option<Expr>),
     Break,
     Continue,
@@ -79,6 +104,7 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call { name: String, args: Vec<Expr> },
     StructLit { name: String, fields: Vec<(String, Expr)> },
+    EnumLit { enum_name: String, variant: String, fields: Vec<(String, Expr)> },
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Method { recv: Box<Expr>, name: String, args: Vec<Expr> },

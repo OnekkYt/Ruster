@@ -1,0 +1,8 @@
+# error: '_' must be the last arm
+enum Shape:
+    Circle(r: float)
+    Empty
+fn main():
+    match Shape.Empty:
+        _: print(1)
+        Empty: print(2)

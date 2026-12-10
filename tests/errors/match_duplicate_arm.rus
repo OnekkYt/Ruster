@@ -1,0 +1,9 @@
+# error: duplicate arm for 'Empty'
+enum Shape:
+    Circle(r: float)
+    Empty
+fn main():
+    match Shape.Empty:
+        Empty: print(1)
+        Empty: print(2)
+        _: print(3)
