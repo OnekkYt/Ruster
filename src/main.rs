@@ -37,6 +37,7 @@ fn main() {
     });
     let bin = codegen::compile(&lower::lower(&prog, &file, leak), "_start");
     let run = cmd == "run";
+    let keep = out.is_some();
     let out = match out {
         Some(o) => o,
         None if run => std::env::temp_dir().join(format!("ruster_run_{}", std::process::id())).to_string_lossy().into_owned(),
@@ -50,7 +51,9 @@ fn main() {
     }
     if run {
         let status = std::process::Command::new(&out).status();
-        let _ = std::fs::remove_file(&out);
+        if !keep {
+            let _ = std::fs::remove_file(&out);
+        }
         let status = status.unwrap_or_else(|e| {
             eprintln!("{}: cannot run: {}", out, e);
             exit(1)

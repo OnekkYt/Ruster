@@ -20,3 +20,7 @@ fn main():
         if k == 4:
             break
         print(k * 100)
+    var n = 3
+    for i in 0..n:
+        n -= 1
+        print(i)

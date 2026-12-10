@@ -137,7 +137,9 @@ impl Cx {
                 self.goto(end);
             }
             StmtKind::ForRange { var, start, end, body } => {
-                let (s0, hi) = (self.val(start), self.val(end));
+                let (s0, hi0) = (self.val(start), self.val(end));
+                let hi = self.f.vreg(); // the bound is evaluated once: copy, in case `end` names a variable
+                self.push(Copy(hi, hi0));
                 let i = self.f.vreg(); // the loop variable is immutable, so the counter doubles as it
                 self.push(Copy(i, s0));
                 let (head, bod, step, done) = (self.f.block(), self.f.block(), self.f.block(), self.f.block());
