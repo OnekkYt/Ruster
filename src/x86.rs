@@ -131,4 +131,44 @@ mod tests {
         a.patch_rel32(at, a.code.len());
         assert_eq!(a.code, [0xe9, 2, 0, 0, 0, 0x0f, 0x0b]);
     }
+
+    #[test]
+    fn objdump_verified() {
+        use Cond::*;
+        let h = |v: &[u8]| v.to_vec();
+        assert_eq!(enc(|a| a.setcc(E, Rax)), h(&[0x40,0x0f,0x94,0xc0,0x48,0x0f,0xb6,0xc0]));
+        assert_eq!(enc(|a| a.setcc(L, Rsi)), h(&[0x40,0x0f,0x9c,0xc6,0x48,0x0f,0xb6,0xf6]));
+        assert_eq!(enc(|a| a.setcc(Ne, R9)), h(&[0x41,0x0f,0x95,0xc1,0x4d,0x0f,0xb6,0xc9]));
+        assert_eq!(enc(|a| { a.lea_rip(Rcx); }), h(&[0x48,0x8d,0x0d,0,0,0,0]));
+        assert_eq!(enc(|a| { a.lea_rip(R10); }), h(&[0x4c,0x8d,0x15,0,0,0,0]));
+        assert_eq!(enc(|a| a.load8(Rax, Rbx, 4)), h(&[0x48,0x0f,0xb6,0x83,4,0,0,0]));
+        assert_eq!(enc(|a| a.load8(R9, R11, 0)), h(&[0x4d,0x0f,0xb6,0x8b,0,0,0,0]));
+        assert_eq!(enc(|a| a.store8(Rbx, 4, Rsi)), h(&[0x48,0x88,0xb3,4,0,0,0]));
+        assert_eq!(enc(|a| a.store8(R8, -1, Rdi)), h(&[0x49,0x88,0xb8,0xff,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.store8(Rbp, 0, R9)), h(&[0x4c,0x88,0x8d,0,0,0,0]));
+        assert_eq!(enc(|a| a.and_ri32(Rax, 255)), h(&[0x48,0x81,0xe0,0xff,0,0,0]));
+        assert_eq!(enc(|a| a.add_ri32(Rcx, -5)), h(&[0x48,0x81,0xc1,0xfb,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.sub_ri32(R9, 16)), h(&[0x49,0x81,0xe9,0x10,0,0,0]));
+        assert_eq!(enc(|a| a.neg(Rdx)), h(&[0x48,0xf7,0xda]));
+        assert_eq!(enc(|a| a.neg(R8)), h(&[0x49,0xf7,0xd8]));
+        assert_eq!(enc(|a| a.test_rr(Rax, Rcx)), h(&[0x48,0x85,0xc8]));
+        assert_eq!(enc(|a| a.cmp_rr(Rax, Rcx)), h(&[0x48,0x39,0xc8]));
+        assert_eq!(enc(|a| a.cmp_rr(R8, Rcx)), h(&[0x49,0x39,0xc8]));
+        assert_eq!(enc(|a| a.add_rr(Rax, Rcx)), h(&[0x48,0x01,0xc8]));
+        assert_eq!(enc(|a| a.sub_rr(Rdx, R9)), h(&[0x4c,0x29,0xca]));
+        assert_eq!(enc(|a| a.pop(Rbp)), h(&[0x5d]));
+        assert_eq!(enc(|a| a.pop(R8)), h(&[0x41,0x58]));
+        assert_eq!(enc(|a| a.push(R9)), h(&[0x41,0x51]));
+        assert_eq!(enc(|a| a.leave()), h(&[0xc9]));
+        assert_eq!(enc(|a| a.ud2()), h(&[0x0f,0x0b]));
+        assert_eq!(enc(|a| { a.jmp_rel32(); }), h(&[0xe9,0,0,0,0]));
+        assert_eq!(enc(|a| { a.jcc_rel32(Ne); }), h(&[0x0f,0x85,0,0,0,0]));
+        assert_eq!(enc(|a| { a.call_rel32(); }), h(&[0xe8,0,0,0,0]));
+        assert_eq!(enc(|a| a.call_reg(R11)), h(&[0x41,0xff,0xd3]));
+        assert_eq!(enc(|a| a.load(R8, Rbp, -8)), h(&[0x4c,0x8b,0x85,0xf8,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.load(Rax, R9, 8)), h(&[0x49,0x8b,0x81,8,0,0,0]));
+        assert_eq!(enc(|a| a.store(Rsp, 8, R10)), h(&[0x4c,0x89,0x94,0x24,8,0,0,0]));
+        assert_eq!(enc(|a| a.store(R8, 0, R9)), h(&[0x4d,0x89,0x88,0,0,0,0]));
+        assert_eq!(enc(|a| a.mov_ri(R9, -1)), h(&[0x49,0xb9,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff]));
+    }
 }
