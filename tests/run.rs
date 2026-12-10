@@ -120,7 +120,7 @@ mod ir_tests {
     use ruster::x86::Cond;
     use std::os::unix::fs::PermissionsExt;
 
-    fn run_elf(bin: Vec<u8>) -> (i32, Vec<u8>) {
+    fn run_elf(bin: Vec<u8>) -> (i32, Vec<u8>, Vec<u8>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!("ruster_ir_{}_{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
@@ -137,7 +137,7 @@ mod ir_tests {
             }
         };
         let _ = std::fs::remove_file(&path);
-        (r.status.code().unwrap_or(-1), r.stdout)
+        (r.status.code().unwrap_or(-1), r.stdout, r.stderr)
     }
 
     fn module(funcs: Vec<ruster::ir::Func>) -> Module {
@@ -204,7 +204,7 @@ mod ir_tests {
             rodata: vec![("a".into(), b"xyz".to_vec()), ("b".into(), b"hello\n".to_vec())],
             data: vec![],
         };
-        let (code, out) = run_elf(codegen::compile(&m, "_start"));
+        let (code, out, _) = run_elf(codegen::compile(&m, "_start"));
         assert_eq!((code, out), (0, b"hello\n".to_vec()));
     }
 
@@ -247,5 +247,40 @@ mod ir_tests {
         s.push(Jump(ovf));
         let m = Module { funcs: vec![s.finish()], rodata: vec![], data: vec![("x".into(), 16), ("y".into(), 4)] };
         assert_eq!(run_elf(codegen::compile(&m, "_start")).0, 5);
+    }
+
+    /// User module whose `u_main` allocates one 24-byte object, then runs `then` on it; runtime added.
+    fn heap_program(leak_check: bool, then: &[&str]) -> Module {
+        let mut f = FnBuilder::new("u_main", 0);
+        let (size, drop, p) = (f.vreg(), f.vreg(), f.vreg());
+        f.push(Const(size, 24));
+        f.push(Const(drop, 0));
+        f.push(Call(Some(p), "rt_alloc".into(), vec![size, drop]));
+        for name in then {
+            f.push(Call(None, name.to_string(), vec![p]));
+        }
+        f.push(Ret(None));
+        let mut m = module(vec![f.finish()]);
+        m.rodata.push(("file_name".into(), ruster::runtime::lp(b"t.rus")));
+        ruster::runtime::add_runtime(&mut m, leak_check);
+        m
+    }
+
+    #[test]
+    fn leak_check_reports_unfreed_object() {
+        let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &[]), "_start"));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (102, "leak: 1 objects\n"));
+    }
+
+    #[test]
+    fn freed_object_is_not_a_leak() {
+        let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &["rt_inc", "rt_dec", "rt_dec"]), "_start"));
+        assert_eq!((code, err), (0, vec![]));
+    }
+
+    #[test]
+    fn inc_after_free_panics() {
+        let (code, _, err) = run_elf(codegen::compile(&heap_program(false, &["rt_dec", "rt_inc"]), "_start"));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (101, "panic at t.rus:0: use after free (compiler bug)\n"));
     }
 }

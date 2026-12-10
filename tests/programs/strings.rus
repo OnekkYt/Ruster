@@ -1,0 +1,13 @@
+fn greet(name: str) -> str:
+    return "hi " + name
+
+fn main():
+    let s = greet("bob")
+    print(s)
+    print(s.len())
+    print(s == "hi bob")
+    print((12 * -3).to_str() + "!")
+    var acc = ""
+    for i in 0..1000:
+        acc = acc + "x"
+    print(acc.len())

@@ -1,0 +1,50 @@
+# Ownership edge cases; the harness's --leak-check run proves nothing leaks.
+fn first_match(n: int) -> str:
+    for i in 0..n:
+        let s = "item " + i.to_str()
+        var t = s + "!"
+        if i == 3:
+            return t
+    return "none"
+
+fn make(n: int) -> str:
+    return n.to_str()
+
+fn ignore(s: str, k: int) -> int:
+    return k + 1
+
+fn show(s: str):
+    print(s)
+
+fn main():
+    show("a" + "b")
+    var total = 0
+    for i in 0..100:
+        let a = i.to_str()
+        let b = a + a
+        total += b.len()
+        if i == 50:
+            continue
+        if i == 98:
+            break
+    print(total)
+    print(first_match(10))
+    make(7)
+    print(ignore("x" + "y", 1))
+    let h = "h" + "i"
+    print(ignore(h, 2))
+    print(h)
+    print(h != "hi")
+    var big = ""
+    for i in 0..5000:
+        big = big + "y"
+    print(big.len())
+    big += "z"
+    print(big.len())
+    var j = 0
+    while j < 3:
+        let s = j.to_str()
+        print(s)
+        j += 1
+    let h = "shadow " + h
+    print(h)

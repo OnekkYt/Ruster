@@ -21,6 +21,30 @@ fn bin(f: &mut FnBuilder, op: BinOp, a: V, b: V) -> V {
     v
 }
 
+fn data(f: &mut FnBuilder, sym: &str) -> V {
+    let v = f.vreg();
+    f.push(AddrData(v, sym.into()));
+    v
+}
+
+fn load(f: &mut FnBuilder, base: V, off: i32) -> V {
+    let v = f.vreg();
+    f.push(Load(v, base, off));
+    v
+}
+
+fn cmp(f: &mut FnBuilder, c: Cond, a: V, b: V) -> V {
+    let v = f.vreg();
+    f.push(Cmp(c, v, a, b));
+    v
+}
+
+fn call(f: &mut FnBuilder, name: &str, args: Vec<V>) -> V {
+    let v = f.vreg();
+    f.push(Call(Some(v), name.into(), args));
+    v
+}
+
 fn exit_group(f: &mut FnBuilder, code: i64) {
     let (nr, c, r) = (k(f, 231), k(f, code), f.vreg());
     f.push(Syscall(r, vec![nr, c]));
@@ -39,10 +63,10 @@ fn rt_write() -> Func {
     f.finish()
 }
 
-/// rt_write_int(fd, n, nl): decimal `n` (any i64) to `fd`, plus a newline when `nl` is 1.
-fn rt_write_int() -> Func {
-    let mut f = FnBuilder::new("rt_write_int", 3);
-    let (fd, n, nl) = (f.param(0), f.param(1), f.param(2));
+/// rt_fmt_int(n) -> start: decimal `n` (any i64) in `numbuf`, ending at numbuf+32.
+fn rt_fmt_int() -> Func {
+    let mut f = FnBuilder::new("rt_fmt_int", 1);
+    let n = f.param(0);
     let (zero, one, ten) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 10));
     let (join, flip, head, after, minus, out) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let (neg, m) = (f.vreg(), f.vreg());
@@ -54,12 +78,7 @@ fn rt_write_int() -> Func {
     f.push(Bin(BinOp::Sub, m, zero, m));
     f.push(Jump(join));
     f.switch_to(join);
-    let (buf, thirty2, nlch, end0) = (f.vreg(), k(&mut f, 32), k(&mut f, 10), f.vreg());
-    f.push(AddrData(buf, "numbuf".into()));
-    f.push(Bin(BinOp::Add, end0, buf, thirty2));
-    f.push(Store8(end0, 0, nlch));
-    let (end, pos) = (bin(&mut f, BinOp::Add, end0, nl), f.vreg());
-    f.push(Copy(pos, end0));
+    let pos = num_end(&mut f);
     f.push(Jump(head));
     f.switch_to(head);
     let (r, d, c) = (f.vreg(), f.vreg(), f.vreg());
@@ -80,6 +99,24 @@ fn rt_write_int() -> Func {
     f.push(Store8(pos, 0, c45));
     f.push(Jump(out));
     f.switch_to(out);
+    f.push(Ret(Some(pos)));
+    f.finish()
+}
+
+/// numbuf+32: one past the last digit rt_fmt_int writes.
+fn num_end(f: &mut FnBuilder) -> V {
+    let (buf, thirty2) = (data(f, "numbuf"), k(f, 32));
+    bin(f, BinOp::Add, buf, thirty2)
+}
+
+/// rt_write_int(fd, n, nl): decimal `n` to `fd`, plus a newline when `nl` is 1.
+fn rt_write_int() -> Func {
+    let mut f = FnBuilder::new("rt_write_int", 3);
+    let (fd, n, nl) = (f.param(0), f.param(1), f.param(2));
+    let pos = call(&mut f, "rt_fmt_int", vec![n]);
+    let (end0, nlch) = (num_end(&mut f), k(&mut f, 10));
+    f.push(Store8(end0, 0, nlch));
+    let end = bin(&mut f, BinOp::Add, end0, nl);
     let (len, nr, res) = (bin(&mut f, BinOp::Sub, end, pos), k(&mut f, 1), f.vreg());
     f.push(Syscall(res, vec![nr, fd, pos, len]));
     f.push(Ret(None));
@@ -130,12 +167,362 @@ fn rt_panic() -> Func {
     f.finish()
 }
 
-pub fn add_runtime(m: &mut Module, _leak_check: bool) {
+// ---- heap ----
+// Blocks: [b] = block size (a multiple of 16), user memory p = b + 8. Sizes <= SMALL_MAX come from
+// per-size free lists (`free_lists` + size/2, linked through [b]) refilled from 64 KiB chunks;
+// bigger blocks are their own mmap, rounded to pages.
+const SMALL_MAX: i64 = 4096;
+const CHUNK: i64 = 65536;
+/// Written into the rc of a freed object.
+const FREED: i64 = 0x0BAD;
+
+fn mmap(f: &mut FnBuilder, len: V) -> V {
+    let (nr, z, prot, flags, fd, r) = (k(f, 9), k(f, 0), k(f, 3), k(f, 0x22), k(f, -1), f.vreg());
+    f.push(Syscall(r, vec![nr, z, len, prot, flags, fd, z]));
+    r
+}
+
+/// shortcut: mmap failure (out of memory) is not checked; add an `out of memory` panic when it matters.
+fn rt_mem_alloc() -> Func {
+    let mut f = FnBuilder::new("rt_mem_alloc", 1);
+    let n = f.param(0);
+    let (big, small, reuse, zero_loop, fresh, refill, bump) =
+        (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let (c23, m16, max, eight) = (k(&mut f, 23), k(&mut f, -16), k(&mut f, SMALL_MAX), k(&mut f, 8));
+    let t0 = bin(&mut f, BinOp::Add, n, c23);
+    let size = bin(&mut f, BinOp::And, t0, m16); // n + 8 rounded up to 16
+    let is_big = cmp(&mut f, Cond::G, size, max);
+    f.push(Branch(is_big, big, small));
+
+    f.switch_to(big);
+    let (pg, mpg) = (k(&mut f, 4095 + 8), k(&mut f, -4096));
+    let t = bin(&mut f, BinOp::Add, n, pg);
+    let len = bin(&mut f, BinOp::And, t, mpg);
+    let b = mmap(&mut f, len);
+    f.push(Store(b, 0, len));
+    let p = bin(&mut f, BinOp::Add, b, eight);
+    f.push(Ret(Some(p)));
+
+    f.switch_to(small);
+    let (lists, one) = (data(&mut f, "free_lists"), k(&mut f, 1));
+    let off = bin(&mut f, BinOp::Shr, size, one);
+    let slot = bin(&mut f, BinOp::Add, lists, off);
+    let head = load(&mut f, slot, 0);
+    f.push(Branch(head, reuse, fresh));
+
+    // Reused memory is dirty: zero it (size - 8 >= 8 bytes, a multiple of 8).
+    f.switch_to(reuse);
+    let next = load(&mut f, head, 0);
+    f.push(Store(slot, 0, next));
+    f.push(Store(head, 0, size));
+    let (p, q, z) = (bin(&mut f, BinOp::Add, head, eight), f.vreg(), k(&mut f, 0));
+    let end = bin(&mut f, BinOp::Add, head, size);
+    f.push(Copy(q, p));
+    f.push(Jump(zero_loop));
+    f.switch_to(zero_loop);
+    f.push(Store(q, 0, z));
+    f.push(Bin(BinOp::Add, q, q, eight));
+    let more = cmp(&mut f, Cond::L, q, end);
+    let done = f.block();
+    f.push(Branch(more, zero_loop, done));
+    f.switch_to(done);
+    f.push(Ret(Some(p)));
+
+    // Fresh chunk memory is still zero from mmap.
+    f.switch_to(fresh);
+    let (cp, ce) = (data(&mut f, "chunk_ptr"), data(&mut f, "chunk_end"));
+    let cur = load(&mut f, cp, 0);
+    let lim = load(&mut f, ce, 0);
+    let nxt = bin(&mut f, BinOp::Add, cur, size);
+    let full = cmp(&mut f, Cond::G, nxt, lim);
+    f.push(Branch(full, refill, bump));
+    f.switch_to(refill);
+    let ck = k(&mut f, CHUNK);
+    let c = mmap(&mut f, ck);
+    let cend = bin(&mut f, BinOp::Add, c, ck);
+    f.push(Store(cp, 0, c));
+    f.push(Store(ce, 0, cend));
+    f.push(Jump(bump));
+    f.switch_to(bump);
+    let b = load(&mut f, cp, 0);
+    let nb = bin(&mut f, BinOp::Add, b, size);
+    f.push(Store(cp, 0, nb));
+    f.push(Store(b, 0, size));
+    let p = bin(&mut f, BinOp::Add, b, eight);
+    f.push(Ret(Some(p)));
+    f.finish()
+}
+
+fn rt_mem_free() -> Func {
+    let mut f = FnBuilder::new("rt_mem_free", 1);
+    let (big, small) = (f.block(), f.block());
+    let (eight, max, one) = (k(&mut f, 8), k(&mut f, SMALL_MAX), k(&mut f, 1));
+    let p = f.param(0);
+    let b = bin(&mut f, BinOp::Sub, p, eight);
+    let size = load(&mut f, b, 0);
+    let is_big = cmp(&mut f, Cond::G, size, max);
+    f.push(Branch(is_big, big, small));
+    f.switch_to(big);
+    let (nr, r) = (k(&mut f, 11), f.vreg());
+    f.push(Syscall(r, vec![nr, b, size]));
+    f.push(Ret(None));
+    f.switch_to(small);
+    let lists = data(&mut f, "free_lists");
+    let off = bin(&mut f, BinOp::Shr, size, one);
+    let slot = bin(&mut f, BinOp::Add, lists, off);
+    let head = load(&mut f, slot, 0);
+    f.push(Store(b, 0, head));
+    f.push(Store(slot, 0, b));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// `live_objects += d` when leak checking.
+fn count_live(f: &mut FnBuilder, leak_check: bool, d: i64) {
+    if leak_check {
+        let (lo, dv) = (data(f, "live_objects"), k(f, d));
+        let n = load(f, lo, 0);
+        let n2 = bin(f, BinOp::Add, n, dv);
+        f.push(Store(lo, 0, n2));
+    }
+}
+
+fn rt_alloc(leak_check: bool) -> Func {
+    let mut f = FnBuilder::new("rt_alloc", 2);
+    let size = f.param(0);
+    let p = call(&mut f, "rt_mem_alloc", vec![size]);
+    let one = k(&mut f, 1);
+    f.push(Store(p, 0, one));
+    f.push(Store(p, 8, f.param(1)));
+    count_live(&mut f, leak_check, 1);
+    f.push(Ret(Some(p)));
+    f.finish()
+}
+
+/// Shared head of rt_inc/rt_dec: returns to `ret` when p is 0 or immortal, panics on a freed object;
+/// otherwise leaves the builder in a fresh block and returns p's rc.
+fn rc_guard(f: &mut FnBuilder, p: V, ret: crate::ir::BlockId) -> V {
+    let (live, chk, uaf, ok) = (f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(p, live, ret));
+    f.switch_to(live);
+    let zero = k(f, 0);
+    let rc = load(f, p, 0);
+    let imm = cmp(f, Cond::L, rc, zero);
+    f.push(Branch(imm, ret, chk));
+    f.switch_to(chk);
+    let freed = k(f, FREED);
+    let is_freed = cmp(f, Cond::E, rc, freed);
+    f.push(Branch(is_freed, uaf, ok));
+    f.switch_to(uaf);
+    let (msg, line) = (data(f, "msg_uaf"), k(f, 0));
+    f.push(Call(None, "rt_panic".into(), vec![msg, line]));
+    f.push(Jump(uaf)); // rt_panic never returns
+    f.switch_to(ok);
+    rc
+}
+
+fn rt_inc() -> Func {
+    let mut f = FnBuilder::new("rt_inc", 1);
+    let (p, ret) = (f.param(0), f.block());
+    let rc = rc_guard(&mut f, p, ret);
+    let one = k(&mut f, 1);
+    let rc1 = bin(&mut f, BinOp::Add, rc, one);
+    f.push(Store(p, 0, rc1));
+    f.push(Jump(ret));
+    f.switch_to(ret);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// Iterative release: dead objects are pushed on `pending` (linked through their rc field) and only
+/// the outermost rt_dec drains it, so drop functions that dec children never recurse.
+fn rt_dec(leak_check: bool) -> Func {
+    let mut f = FnBuilder::new("rt_dec", 1);
+    let (p, ret) = (f.param(0), f.block());
+    let (dead, start, head, body, drop, free, done) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let rc = rc_guard(&mut f, p, ret);
+    let one = k(&mut f, 1);
+    let rc1 = bin(&mut f, BinOp::Sub, rc, one);
+    f.push(Store(p, 0, rc1));
+    f.push(Branch(rc1, ret, dead));
+
+    f.switch_to(dead);
+    let (pend, freeing) = (data(&mut f, "pending"), data(&mut f, "freeing"));
+    let old = load(&mut f, pend, 0);
+    f.push(Store(p, 0, old));
+    f.push(Store(pend, 0, p));
+    let busy = load(&mut f, freeing, 0);
+    f.push(Branch(busy, ret, start));
+
+    f.switch_to(start);
+    f.push(Store(freeing, 0, one));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let q = load(&mut f, pend, 0);
+    f.push(Branch(q, body, done));
+    f.switch_to(body);
+    let rest = load(&mut f, q, 0);
+    f.push(Store(pend, 0, rest));
+    let freed = k(&mut f, FREED);
+    f.push(Store(q, 0, freed));
+    let d = load(&mut f, q, 8);
+    f.push(Branch(d, drop, free));
+    f.switch_to(drop);
+    f.push(CallInd(None, d, vec![q])); // decs children: may push more onto pending
+    f.push(Jump(free));
+    f.switch_to(free);
+    count_live(&mut f, leak_check, -1);
+    f.push(Call(None, "rt_mem_free".into(), vec![q]));
+    f.push(Jump(head));
+    f.switch_to(done);
+    let zero = k(&mut f, 0);
+    f.push(Store(freeing, 0, zero));
+    f.push(Jump(ret));
+    f.switch_to(ret);
+    f.push(Ret(None));
+    f.finish()
+}
+
+// ---- strings: header, [16] len, [24..] bytes ----
+
+/// rt_memcpy(dst, src, n): copy n bytes.
+fn rt_memcpy() -> Func {
+    let mut f = FnBuilder::new("rt_memcpy", 3);
+    let (dst, src, n) = (f.param(0), f.param(1), f.param(2));
+    let (head, body, done) = (f.block(), f.block(), f.block());
+    let (i, one) = (k(&mut f, 0), k(&mut f, 1));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, i, n);
+    f.push(Branch(more, body, done));
+    f.switch_to(body);
+    let (s, d, c) = (bin(&mut f, BinOp::Add, src, i), bin(&mut f, BinOp::Add, dst, i), f.vreg());
+    f.push(Load8(c, s, 0));
+    f.push(Store8(d, 0, c));
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// New string object of length n (bytes uninitialised for the caller to fill).
+fn str_new(f: &mut FnBuilder, n: V) -> V {
+    let (hdr, drop) = (k(f, 24), k(f, 0));
+    let size = bin(f, BinOp::Add, n, hdr);
+    let s = call(f, "rt_alloc", vec![size, drop]);
+    f.push(Store(s, 16, n));
+    s
+}
+
+fn bytes(f: &mut FnBuilder, s: V) -> V {
+    let c24 = k(f, 24);
+    bin(f, BinOp::Add, s, c24)
+}
+
+fn rt_str_concat() -> Func {
+    let mut f = FnBuilder::new("rt_str_concat", 2);
+    let (a, b) = (f.param(0), f.param(1));
+    let (la, lb) = (load(&mut f, a, 16), load(&mut f, b, 16));
+    let n = bin(&mut f, BinOp::Add, la, lb);
+    let s = str_new(&mut f, n);
+    let (d, sa, sb) = (bytes(&mut f, s), bytes(&mut f, a), bytes(&mut f, b));
+    f.push(Call(None, "rt_memcpy".into(), vec![d, sa, la]));
+    let d2 = bin(&mut f, BinOp::Add, d, la);
+    f.push(Call(None, "rt_memcpy".into(), vec![d2, sb, lb]));
+    f.push(Ret(Some(s)));
+    f.finish()
+}
+
+fn rt_str_eq() -> Func {
+    let mut f = FnBuilder::new("rt_str_eq", 2);
+    let (a, b) = (f.param(0), f.param(1));
+    let (cmp_len, head, body, step, yes, no) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let same = cmp(&mut f, Cond::E, a, b);
+    f.push(Branch(same, yes, cmp_len));
+    f.switch_to(cmp_len);
+    let (la, lb) = (load(&mut f, a, 16), load(&mut f, b, 16));
+    let eq_len = cmp(&mut f, Cond::E, la, lb);
+    let (i, one) = (k(&mut f, 0), k(&mut f, 1));
+    f.push(Branch(eq_len, head, no));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, i, la);
+    f.push(Branch(more, body, yes));
+    f.switch_to(body);
+    let (pa, pb, x, y) = (bin(&mut f, BinOp::Add, a, i), bin(&mut f, BinOp::Add, b, i), f.vreg(), f.vreg());
+    f.push(Load8(x, pa, 24));
+    f.push(Load8(y, pb, 24));
+    let eq = cmp(&mut f, Cond::E, x, y);
+    f.push(Branch(eq, step, no));
+    f.switch_to(step);
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    for (blk, r) in [(yes, 1), (no, 0)] {
+        f.switch_to(blk);
+        let v = k(&mut f, r);
+        f.push(Ret(Some(v)));
+    }
+    f.finish()
+}
+
+fn rt_str_len() -> Func {
+    let mut f = FnBuilder::new("rt_str_len", 1);
+    let s = f.param(0);
+    let n = load(&mut f, s, 16);
+    f.push(Ret(Some(n)));
+    f.finish()
+}
+
+fn rt_int_to_str() -> Func {
+    let mut f = FnBuilder::new("rt_int_to_str", 1);
+    let n = f.param(0);
+    let pos = call(&mut f, "rt_fmt_int", vec![n]);
+    let end = num_end(&mut f);
+    let n = bin(&mut f, BinOp::Sub, end, pos);
+    let s = str_new(&mut f, n);
+    let d = bytes(&mut f, s);
+    f.push(Call(None, "rt_memcpy".into(), vec![d, pos, n]));
+    f.push(Ret(Some(s)));
+    f.finish()
+}
+
+/// rt_print_str(s): the bytes and a newline to stdout. [s+16] is length-prefixed, as rt_write wants.
+fn rt_print_str() -> Func {
+    let mut f = FnBuilder::new("rt_print_str", 1);
+    let (fd, c16) = (k(&mut f, 1), k(&mut f, 16));
+    let s = f.param(0);
+    let lp = bin(&mut f, BinOp::Add, s, c16);
+    f.push(Call(None, "rt_write".into(), vec![fd, lp]));
+    let nl = data(&mut f, "str_nl");
+    f.push(Call(None, "rt_write".into(), vec![fd, nl]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+pub fn add_runtime(m: &mut Module, leak_check: bool) {
     let mut s = FnBuilder::new("_start", 0);
     s.push(Call(None, "u_main".into(), vec![]));
+    if leak_check {
+        let (leak, ok) = (s.block(), s.block());
+        let lo = data(&mut s, "live_objects");
+        let n = load(&mut s, lo, 0);
+        s.push(Branch(n, leak, ok));
+        s.switch_to(leak);
+        let (fd, zero, pre, post) = (k(&mut s, 2), k(&mut s, 0), data(&mut s, "leak_pre"), data(&mut s, "leak_post"));
+        s.push(Call(None, "rt_write".into(), vec![fd, pre]));
+        s.push(Call(None, "rt_write_int".into(), vec![fd, n, zero]));
+        s.push(Call(None, "rt_write".into(), vec![fd, post]));
+        exit_group(&mut s, 102);
+        s.push(Ret(None));
+        s.switch_to(ok);
+    }
     exit_group(&mut s, 0);
     s.push(Ret(None)); // unreachable: exit_group never returns
-    m.funcs.extend([s.finish(), rt_write(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic()]);
+    m.funcs.extend([
+        s.finish(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
+        rt_mem_alloc(), rt_mem_free(), rt_alloc(leak_check), rt_inc(), rt_dec(leak_check),
+        rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
+    ]);
     for (n, b) in [
         ("panic_pre", &b"panic at "[..]),
         ("str_colon", b":"),
@@ -143,8 +530,15 @@ pub fn add_runtime(m: &mut Module, _leak_check: bool) {
         ("str_nl", b"\n"),
         ("str_true", b"true\n"),
         ("str_false", b"false\n"),
+        ("msg_uaf", b"use after free (compiler bug)"),
+        ("leak_pre", b"leak: "),
+        ("leak_post", b" objects\n"),
     ] {
         m.rodata.push((n.into(), lp(b)));
     }
     m.data.push(("numbuf".into(), 40));
+    m.data.push(("free_lists".into(), 8 * (SMALL_MAX as u64 / 16 + 1)));
+    for n in ["chunk_ptr", "chunk_end", "pending", "freeing", "live_objects"] {
+        m.data.push((n.into(), 8));
+    }
 }
