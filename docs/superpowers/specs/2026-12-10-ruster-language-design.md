@@ -1,6 +1,6 @@
 # Ruster — language and compiler design
 
-Date: 2026-12-10 · Status: draft, awaiting approval
+Date: 2026-12-10 · Status: draft, reviewed, awaiting approval
 
 ## 1. Intent
 
@@ -98,6 +98,7 @@ fn main():
   `map[K, V]`. Generic only for built-ins.
 - User types: `struct` (fields) and `enum` (variants that may carry data, like Rust).
 - `T?` = maybe-missing value. There is no null. Must be unwrapped with `if let x = maybe:` or `match`.
+- A function with no `->` returns nothing. `-> !` = returns nothing but can fail.
 - `T!` = value or error (functions that can fail). `try expr` returns the error to the caller.
   `error` is a built-in struct with `message: str`.
 - Static types with local inference: `let x = 5` infers `int`. Function parameters and return
@@ -112,24 +113,49 @@ fn main():
   variables are moved into a refcounted heap box by the compiler.
 - `use name` imports `name.rus` from the same folder, or a std module.
 
+**Indentation inside brackets**: like Python, newlines/indentation are ignored inside `()[]{}`,
+**except** that `fn(...):` at end of line opens an indented block even inside brackets; the
+lexer pushes a new indentation context and pops it at the matching DEDENT before the `)`.
+
 **Control flow**: `if/elif/else`, `while`, `for x in list`, `for i in 0..n`, `match`, `return`,
 `break`, `continue`.
 
 **Errors at runtime ("panic")**: out-of-bounds index, integer overflow, division by zero,
-unwrapping a missing value → print message + location, exit code 101. Never undefined behaviour.
+unwrapping a missing value, **stack overflow** → print message + location, exit code 101.
+Never undefined behaviour. Required to make that true:
+- Before every `idiv` (`/` and `%`), test for divisor 0 and for `INT_MIN / -1`; branch to panic.
+- Stack overflow is caught: Linux `sigaltstack` + SIGSEGV handler; Windows vectored exception
+  handler. Frames larger than 4 KB get stack probes (touch each page, like `__chkstk`) on both OSes.
+- Freeing a long chain (e.g. a linked list built from an enum) is done iteratively, not recursively.
 
 ## 6. Memory model
 
 - `int/float/bool` are copied. Everything else (str, list, map, struct, enum with data, closure)
   lives on the heap with a reference count; the object is freed when the count hits zero.
+- **Retain rule** (prevents use-after-free through aliasing): a value read from a heap location
+  (field, list element, map value, captured box) and then used as a call argument, method
+  receiver or `for` source is retained for the whole call/loop and released after. Every store
+  retains the new value before releasing the old one.
+- String literals and other static objects are **immortal**: a reserved count value makes
+  inc/dec skip them (they live in read-only memory).
+- Object header: strong count + weak count. A `weak` field reads as missing once the strong count
+  hits zero; the memory is freed only when both counts are zero.
+- `copy(x)` keeps a visited map, so cyclic graphs copy correctly instead of recursing forever.
 - Counts are **non-atomic** (fast), which is safe because heap objects never cross threads (below).
 - Cycles: a struct field can be marked `weak`; a weak field reads as `T?` and does not keep the
   object alive. Cycles without `weak` leak (documented limit, no cycle collector in v1).
 - Threads (later milestone): `spawn(fn)` + typed channels. Values sent over a channel **and
   everything a `spawn` closure captures** are deep-copied (my call), so no two threads ever see
-  the same object and counts can stay non-atomic.
-- Raw memory access, syscalls and calls into OS libraries exist only as compiler intrinsics usable
-  inside the standard library (`std/`), never in user code.
+  the same object and counts can stay non-atomic. A `spawn` closure that captures a `var` is a
+  compile error (the copy would silently stop sharing). UI widget types cannot be sent to or
+  captured by another thread (compile error), since GTK/Win32 must be called from the UI thread.
+- Raw memory access, syscalls and calls into OS libraries exist only inside the standard
+  library (`std/`), never in user code. Std-only features:
+  - `extern "user32.dll" fn MessageBoxW(...)` / `extern "libgtk-3.so.0" fn ...` declarations;
+    the PE import table and ELF DT_NEEDED/relocations are built from these.
+  - An opaque `ptr` type for OS handles and buffers.
+  - Compiler-generated C-ABI trampolines so a Ruster closure can be passed as an OS callback
+    (WndProc, `g_signal_connect_data`), with the closure pointer as the user-data argument.
 
 ## 7. Compiler architecture
 
@@ -156,18 +182,27 @@ per element type used. Map keys in v1: `int` and `str` only. Allocator sits on `
 
 **OS access**
 - Linux console/file programs: **static ELF using raw syscalls**, no libc.
-- Linux UI programs: **dynamic ELF** that loads `libgtk-3.so` (needs PT_INTERP, DT_NEEDED,
-  GOT relocations). Only programs that `use ui` become dynamic.
+- Linux UI programs: **dynamic ELF** with PT_INTERP `/lib64/ld-linux-x86-64.so.2`, DT_NEEDED
+  `libgtk-3.so.0` and `libc.so.6` (not `libgtk-3.so`, which only exists with -dev packages),
+  GOT relocations. Entry goes through `__libc_start_main` and exit through `exit()` so libc/GLib
+  start-up and shutdown run. Only programs that `use ui` become dynamic.
 - Windows: PE with an import table for `kernel32.dll` (always), `user32.dll` + `gdi32.dll`
-  (when `use ui`). Windows does not allow direct syscalls, so all OS access goes through imports.
+  (when `use ui`). Programs that `use ui` set the WINDOWS_GUI subsystem (no extra console window). Windows does not allow direct syscalls, so all OS access goes through imports.
 
 ## 8. Standard library v1
 
 - `io`: `print`, `read_line`
-- `fs`: `read(path) -> str!`, `write(path, text) -> bool!` (return type: my call), `exists(path)`
+- `fs`: `read(path) -> str!`, `write(path, text) -> !`, `exists(path) -> bool`
 - `ui`: `window(title, w, h)`, `.textbox()`, `.button(label)`, `.canvas(w, h)`, `.on_click(fn)`,
   `.text()`, `.set_text(s)`, `alert(msg)`, `.run()`; canvas: `line`, `rect`, `fill_rect`, `text`, `color`,
-  redraw callback. Layout v1: widgets stacked vertically, canvas/textbox fill remaining space (my call).
+  redraw callback.
+  - Widget handles own a reference to the native object (GTK: `g_object_ref_sink`, released with
+    `g_object_unref` when the Ruster count hits zero). Using a widget whose window was destroyed
+    panics with a clear message instead of touching freed memory.
+  - Strings are UTF-8 in Ruster; converted to/from UTF-16 at every Win32 `...W` call.
+  - Text from text boxes is normalised to `\n` line endings on both OSes.
+  - Windows text box: send `EM_SETLIMITTEXT` so it is not capped at ~30,000 characters.
+  Layout v1: widgets stacked vertically, canvas/textbox fill remaining space (my call).
 - `str`, `list`, `map` methods: length, index, slice, push, pop, contains, split, join, to_int, to_str.
 
 ## 9. Milestones (each ends with working, tested programs)
@@ -176,7 +211,8 @@ per element type used. Map keys in v1: `int` and `str` only. Allocator sits on `
    `print`, ARC, panics. Static ELF. Test: fizzbuzz, list-sorting program.
 2. **Rest of the core language** — enums, `T?`, `T!`/`try`, `match`, maps, closures, modules,
    `fs`. Test: a program that reads, edits and writes a file.
-3. **Windows output** — PE writer, Win64 calling convention, kernel32 imports. Same test suite
+3. **Windows output + OS calls** — PE writer, Win64 calling convention, std-only `extern fn`,
+   `ptr`, C-ABI callback trampolines, kernel32 imports. Same test suite
    passes under Wine.
 4. **UI on Windows** — `ui` module on user32/gdi32. Test: the notes app.
 5. **UI on Linux** — dynamic ELF + GTK 3. Test: the same notes app source, unchanged.
