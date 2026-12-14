@@ -40,7 +40,7 @@ fn real_main() {
         }
         exit(1)
     });
-    let bin = codegen::compile(&lower::lower(&prog, &files, leak), "_start");
+    let bin = codegen::compile(&lower::lower(&prog, &files, leak), "_start", codegen::Target::Linux);
     let run = cmd == "run";
     let keep = out.is_some();
     let out = match out {

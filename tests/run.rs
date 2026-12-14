@@ -130,7 +130,7 @@ fn errors() {
 }
 
 mod ir_tests {
-    use ruster::codegen;
+    use ruster::{codegen, elf};
     use ruster::ir::{BinOp, FnBuilder, Inst::*, Module};
     use ruster::x86::Cond;
     use std::os::unix::fs::PermissionsExt;
@@ -164,7 +164,7 @@ mod ir_tests {
     fn ir_trap_kills_with_sigill() {
         let mut s = FnBuilder::new("_start", 0);
         s.push(Trap);
-        assert_eq!(run_elf(codegen::compile(&module(vec![s.finish()]), "_start")).0, -4);
+        assert_eq!(run_elf(codegen::compile(&module(vec![s.finish()]), "_start", codegen::Target::Linux)).0, -4);
     }
 
     #[test]
@@ -182,7 +182,7 @@ mod ir_tests {
         s.push(Syscall(r, vec![nr, r]));
         s.push(Jump(0));
         let m = module(vec![add.finish(), s.finish()]);
-        assert_eq!(run_elf(codegen::compile(&m, "_start")).0, 42);
+        assert_eq!(run_elf(codegen::compile(&m, "_start", codegen::Target::Linux)).0, 42);
     }
 
     #[test]
@@ -206,7 +206,7 @@ mod ir_tests {
         s.push(Const(nr, 60));
         s.push(Syscall(sum, vec![nr, sum]));
         s.push(Jump(done));
-        assert_eq!(run_elf(codegen::compile(&module(vec![s.finish()]), "_start")).0, 55);
+        assert_eq!(run_elf(codegen::compile(&module(vec![s.finish()]), "_start", codegen::Target::Linux)).0, 55);
     }
 
     #[test]
@@ -228,7 +228,7 @@ mod ir_tests {
             rodata_funcs: vec![],
             data: vec![],
         };
-        let (code, out, _) = run_elf(codegen::compile(&m, "_start"));
+        let (code, out, _) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, out), (0, b"hello\n".to_vec()));
     }
 
@@ -270,7 +270,93 @@ mod ir_tests {
         s.push(Syscall(nr, vec![nr, a]));
         s.push(Jump(ovf));
         let m = Module { funcs: vec![s.finish()], rodata: vec![], rodata_funcs: vec![], data: vec![("x".into(), 16), ("y".into(), 4)] };
-        assert_eq!(run_elf(codegen::compile(&m, "_start")).0, 5);
+        assert_eq!(run_elf(codegen::compile(&m, "_start", codegen::Target::Linux)).0, 5);
+    }
+
+    /// Linux stand-in for a DLL import: `CallImport` goes through an IAT slot in rodata to a hand-written
+    /// Win64 stub. The stub dies (SIGILL) unless rsp was 16-aligned at the call, scribbles over its shadow
+    /// space, then calls the Win64-ABI IR function `sum6` with rbx/rsi/rdi set and dies unless they survive.
+    #[test]
+    fn call_import_reaches_win64_function() {
+        use ruster::ir::{Abi, BinOp::*};
+        use ruster::x86::{Asm, Cond::Ne, Reg::*};
+        const K: i64 = 0x5a5a_1234_5678_9abc;
+        for nvregs in [1u32, 3, 513] {
+            for nargs in [0usize, 4, 6] {
+                for pad in [0usize, 1] {
+                    // sum6(a..f) = 1a + 2b + ... + 6f; its syscall (getpid) writes rsi and rdi
+                    let mut w = FnBuilder::new("sum6", 6);
+                    let (acc, k, t, nr) = (w.vreg(), w.vreg(), w.vreg(), w.vreg());
+                    w.push(Const(acc, 0));
+                    for i in 0..6 {
+                        w.push(Const(k, i as i64 + 1));
+                        w.push(Bin(Mul, t, w.param(i), k));
+                        w.push(Bin(Add, acc, acc, t));
+                    }
+                    w.push(Const(nr, 39));
+                    w.push(Syscall(t, vec![nr, acc, acc, acc, acc, acc, acc]));
+                    w.push(Ret(Some(acc)));
+                    let mut w = w.finish();
+                    w.abi = Abi::Win64;
+                    // caller's frame holds `nvregs` vregs; v0 = 1 is every arg; returns sum6's result or 1
+                    let mut g = FnBuilder::new("caller", 0);
+                    for _ in 0..nvregs { g.vreg(); }
+                    g.push(Const(0, 1));
+                    g.push(CallImport(if nargs == 6 { Some(0) } else { None }, "kernel32.dll", "Probe", vec![0; nargs]));
+                    g.push(Ret(Some(0)));
+                    // `pad` extra pushed args shift caller's frame by 8
+                    let mut s = FnBuilder::new("_start", 0);
+                    let (p, r, nr) = (s.vreg(), s.vreg(), s.vreg());
+                    s.push(Const(p, 0));
+                    s.push(Call(Some(r), "caller".into(), vec![p; pad]));
+                    s.push(Const(nr, 60));
+                    s.push(Syscall(r, vec![nr, r]));
+                    s.push(Jump(0));
+                    let c = codegen::generate(&module(vec![w, g.finish(), s.finish()]));
+
+                    let mut a = Asm { code: c.code };
+                    let stub = a.code.len();
+                    let mut bad = vec![];
+                    a.mov_rr(Rax, Rsp);
+                    a.and_ri32(Rax, 15);
+                    a.mov_ri(R10, 8);
+                    a.cmp_rr(Rax, R10);
+                    bad.push(a.jcc_rel32(Ne));
+                    a.mov_ri(Rax, -1);
+                    for off in [8, 16, 24, 32] { a.store(Rsp, off, Rax); }
+                    a.push(Rbx);
+                    a.push(Rsi);
+                    a.push(Rdi);
+                    for r in [Rbx, Rsi, Rdi] { a.mov_ri(r, K); }
+                    // args 6 then 5: at [rsp+40+24], [rsp+48+24] after the three pushes
+                    a.load(Rax, Rsp, 72);
+                    a.push(Rax);
+                    a.load(Rax, Rsp, 72);
+                    a.push(Rax);
+                    a.sub_ri32(Rsp, 32);
+                    let at = a.call_rel32();
+                    a.patch_rel32(at, c.func_off["sum6"]);
+                    a.add_ri32(Rsp, 48);
+                    a.mov_ri(R10, K);
+                    for r in [Rbx, Rsi, Rdi] {
+                        a.cmp_rr(r, R10);
+                        bad.push(a.jcc_rel32(Ne));
+                    }
+                    a.pop(Rdi);
+                    a.pop(Rsi);
+                    a.pop(Rbx);
+                    a.ret();
+                    for at in bad { a.patch_rel32(at, a.code.len()); }
+                    a.ud2();
+
+                    let iat = elf::rodata_vaddr(a.code.len());
+                    for &(at, _, _) in &c.imports { a.patch_rel32(at, (iat - elf::CODE_VADDR) as usize); }
+                    let bin = elf::write_static(&a.code, &(elf::CODE_VADDR + stub as u64).to_le_bytes(), 0, c.func_off["_start"]);
+                    let want = if nargs == 6 { 21 } else { 1 };
+                    assert_eq!(run_elf(bin).0, want, "nvregs {nvregs}, nargs {nargs}, pad {pad}");
+                }
+            }
+        }
     }
 
     /// User module whose `u_main` allocates one 24-byte object, then runs `then` on it; runtime added.
@@ -292,19 +378,19 @@ mod ir_tests {
 
     #[test]
     fn leak_check_reports_unfreed_object() {
-        let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &[]), "_start"));
+        let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &[]), "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (102, "leak: 1 objects\n"));
     }
 
     #[test]
     fn freed_object_is_not_a_leak() {
-        let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &["rt_inc", "rt_dec", "rt_dec"]), "_start"));
+        let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &["rt_inc", "rt_dec", "rt_dec"]), "_start", codegen::Target::Linux));
         assert_eq!((code, err), (0, vec![]));
     }
 
     #[test]
     fn inc_after_free_panics() {
-        let (code, _, err) = run_elf(codegen::compile(&heap_program(false, &["rt_dec", "rt_inc"]), "_start"));
+        let (code, _, err) = run_elf(codegen::compile(&heap_program(false, &["rt_dec", "rt_inc"]), "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (101, "panic at t.rus:0: use after free (compiler bug)\n"));
     }
 
@@ -335,7 +421,7 @@ mod ir_tests {
         let mut m = module(vec![f.finish(), d.finish()]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
         ruster::runtime::add_runtime(&mut m, true);
-        let (code, _, err) = run_elf(codegen::compile(&m, "_start"));
+        let (code, _, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
     }
 }

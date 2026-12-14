@@ -1,7 +1,8 @@
 //! IR -> x86-64. Every vreg lives in a stack slot; rax/rcx/rdx are scratch.
 //! Calls: args pushed right-to-left, caller pops; callee reads arg i at [rbp+16+8i]; result in rax.
+//! `CallImport` and `Abi::Win64` functions follow the Microsoft x64 convention instead.
 use crate::elf;
-use crate::ir::{BinOp, FCond, FOp, Inst, Module, V};
+use crate::ir::{Abi, BinOp, FCond, FOp, Inst, Module, V};
 use crate::x86::{Asm, Cond, Reg, Reg::*};
 use std::collections::HashMap;
 
@@ -16,16 +17,41 @@ fn st(a: &mut Asm, v: V, r: Reg) { a.store(Rbp, slot(v), r) }
 struct Fixups {
     funcs: Vec<(usize, String)>,
     data: Vec<(usize, String)>,
+    imports: Vec<(usize, &'static str, &'static str)>,
 }
 
-pub fn compile(m: &Module, entry: &str) -> Vec<u8> {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Target { Linux, Windows }
+
+/// Machine code before layout. Calls between functions are resolved; `data` and `imports` are the
+/// rip-relative disp32 sites still awaiting the address of a rodata/data symbol or of the IAT slot of (dll, symbol).
+pub struct Code {
+    pub code: Vec<u8>,
+    pub func_off: HashMap<String, usize>,
+    pub data: Vec<(usize, String)>,
+    pub imports: Vec<(usize, &'static str, &'static str)>,
+}
+
+pub fn generate(m: &Module) -> Code {
     let mut a = Asm::new();
-    let mut fx = Fixups { funcs: vec![], data: vec![] };
-    let mut func_off: HashMap<&str, usize> = HashMap::new();
+    let mut fx = Fixups { funcs: vec![], data: vec![], imports: vec![] };
+    let mut func_off: HashMap<String, usize> = HashMap::new();
     for f in &m.funcs {
-        assert!(func_off.insert(&f.name, a.code.len()).is_none(), "duplicate function `{}`", f.name);
+        assert!(func_off.insert(f.name.clone(), a.code.len()).is_none(), "duplicate function `{}`", f.name);
         emit_func(&mut a, f, &mut fx);
     }
+    for (at, name) in &fx.funcs {
+        let t = *func_off.get(name.as_str()).unwrap_or_else(|| panic!("unknown function `{name}`"));
+        a.patch_rel32(*at, t);
+    }
+    Code { code: a.code, func_off, data: fx.data, imports: fx.imports }
+}
+
+pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> {
+    let Code { code, func_off, data, imports } = generate(m);
+    if let Target::Windows = target { todo!("PE writer: task 3") }
+    assert!(imports.is_empty(), "CallImport on the Linux target (compiler bug)");
+    let mut a = Asm { code };
     let code_len = a.code.len();
 
     // rodata items 16-aligned, data items 8-aligned; sym -> offset within its section
@@ -50,11 +76,7 @@ pub fn compile(m: &Module, entry: &str) -> Vec<u8> {
     let ro_va = elf::rodata_vaddr(code_len);
     let data_va = elf::data_vaddr(code_len, rodata.len());
 
-    for (at, name) in &fx.funcs {
-        let t = *func_off.get(name.as_str()).unwrap_or_else(|| panic!("unknown function `{name}`"));
-        a.patch_rel32(*at, t);
-    }
-    for (at, name) in &fx.data {
+    for (at, name) in &data {
         let (is_data, off) = *sym.get(name.as_str()).unwrap_or_else(|| panic!("unknown symbol `{name}`"));
         let va = if is_data { data_va } else { ro_va } + off;
         a.patch_rel32(*at, (va - elf::CODE_VADDR) as usize);
@@ -63,10 +85,19 @@ pub fn compile(m: &Module, entry: &str) -> Vec<u8> {
     elf::write_static(&a.code, &rodata, data_size, e)
 }
 
+const WIN64_ARGS: [Reg; 4] = [Rcx, Rdx, R8, R9];
+
+/// What an instruction needs to know about its function.
+struct Frame { size: i32, abi: Abi, nvregs: u32 }
+
 fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups) {
+    // Win64: two extra slots past the vregs keep rsi and rdi, the only callee-saved registers
+    // generated code writes (it never touches rbx, r12-r15 or xmm6-15).
+    let nslots = f.nvregs + if f.abi == Abi::Win64 { 2 } else { 0 };
+    let fr = Frame { size: ((nslots as i32 * 8) + 15) & !15, abi: f.abi, nvregs: f.nvregs };
     a.push(Rbp);
     a.mov_rr(Rbp, Rsp);
-    let mut frame = ((f.nvregs as i32 * 8) + 15) & !15;
+    let mut frame = fr.size;
     if frame > 4096 {
         // Probe each page top-down so a stack overflow faults in the guard page instead of skipping it.
         a.xor_rr(Rax, Rax);
@@ -77,16 +108,28 @@ fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups) {
         }
     }
     a.sub_ri32(Rsp, frame);
-    for (i, &p) in f.params.iter().enumerate() {
-        a.load(Rax, Rbp, 16 + 8 * i as i32);
-        st(a, p, Rax);
+    match f.abi {
+        Abi::Internal => for (i, &p) in f.params.iter().enumerate() {
+            a.load(Rax, Rbp, 16 + 8 * i as i32);
+            st(a, p, Rax);
+        },
+        Abi::Win64 => {
+            st(a, f.nvregs, Rsi);
+            st(a, f.nvregs + 1, Rdi);
+            for (i, &p) in f.params.iter().enumerate() {
+                match WIN64_ARGS.get(i) {
+                    Some(&r) => st(a, p, r),
+                    None => { a.load(Rax, Rbp, 48 + 8 * (i as i32 - 4)); st(a, p, Rax) } // past ret addr + shadow space
+                }
+            }
+        }
     }
     let mut block_off = vec![0usize; f.blocks.len()];
     let mut jumps: Vec<(usize, u32)> = vec![];
     for (bi, block) in f.blocks.iter().enumerate() {
         block_off[bi] = a.code.len();
         for inst in block {
-            emit_inst(a, inst, fx, &mut jumps);
+            emit_inst(a, inst, &fr, fx, &mut jumps);
         }
     }
     for (at, b) in jumps {
@@ -94,7 +137,7 @@ fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups) {
     }
 }
 
-fn emit_inst(a: &mut Asm, inst: &Inst, fx: &mut Fixups, jumps: &mut Vec<(usize, u32)>) {
+fn emit_inst(a: &mut Asm, inst: &Inst, fr: &Frame, fx: &mut Fixups, jumps: &mut Vec<(usize, u32)>) {
     match inst {
         Inst::Const(d, k) => { a.mov_ri(Rax, *k); st(a, *d, Rax) }
         Inst::Copy(d, s) => { ld(a, Rax, *s); st(a, *d, Rax) }
@@ -215,6 +258,22 @@ fn emit_inst(a: &mut Asm, inst: &Inst, fx: &mut Fixups, jumps: &mut Vec<(usize, 
             a.call_reg(Rax);
             finish_call(a, *d, args.len());
         }
+        Inst::CallImport(d, dll, sym, args) => {
+            // Microsoft x64: rsp 16-aligned at the call, 32 bytes of shadow space, then args 5.. on the stack.
+            let stack = args.len().saturating_sub(4) as i32;
+            a.and_ri32(Rsp, -16);
+            a.sub_ri32(Rsp, (32 + 8 * stack + 15) & !15);
+            for (i, v) in args.iter().enumerate().skip(4) {
+                ld(a, Rax, *v);
+                a.store(Rsp, 32 + 8 * (i as i32 - 4), Rax);
+            }
+            for (r, v) in WIN64_ARGS.iter().zip(args) { ld(a, *r, *v); }
+            fx.imports.push((a.call_rip_mem(), *dll, *sym));
+            // back to the frame: outside a Call's arg pushes rsp is always rbp - frame size
+            a.mov_rr(Rsp, Rbp);
+            a.sub_ri32(Rsp, fr.size);
+            if let Some(d) = d { st(a, *d, Rax); }
+        }
         Inst::AddrFunc(d, name) => { fx.funcs.push((a.lea_rip(Rax), name.clone())); st(a, *d, Rax) }
         Inst::AddrData(d, name) => { fx.data.push((a.lea_rip(Rax), name.clone())); st(a, *d, Rax) }
         Inst::Syscall(d, args) => {
@@ -234,6 +293,10 @@ fn emit_inst(a: &mut Asm, inst: &Inst, fx: &mut Fixups, jumps: &mut Vec<(usize, 
         }
         Inst::Ret(v) => {
             if let Some(v) = v { ld(a, Rax, *v); }
+            if fr.abi == Abi::Win64 {
+                ld(a, Rsi, fr.nvregs);
+                ld(a, Rdi, fr.nvregs + 1);
+            }
             a.leave();
             a.ret();
         }
@@ -247,4 +310,84 @@ fn push_args(a: &mut Asm, args: &[V]) {
 fn finish_call(a: &mut Asm, d: Option<V>, n: usize) {
     if n > 0 { a.add_ri32(Rsp, 8 * n as i32); }
     if let Some(d) = d { st(a, d, Rax); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Abi, FnBuilder, Inst::*};
+
+    fn module(funcs: Vec<crate::ir::Func>) -> Module {
+        Module { funcs, rodata: vec![], rodata_funcs: vec![], data: vec![] }
+    }
+
+    fn asm(f: impl FnOnce(&mut Asm)) -> Vec<u8> { let mut a = Asm::new(); f(&mut a); a.code }
+
+    /// The bytes of `CallImport(Some(v0), .., [v0; nargs])` in a function of `nvregs` vregs must be:
+    /// align rsp to 16, reserve 32 bytes of shadow space plus stack args (a multiple of 16),
+    /// args 5-6 at [rsp+32], [rsp+40], args 1-4 in rcx, rdx, r8, r9, `call [rip+disp32]`, rsp back to the frame.
+    #[test]
+    fn call_import_aligns_and_reserves_shadow_space() {
+        for (nvregs, frame) in [(1u32, 16i32), (3, 32), (513, 4112)] {
+            for (nargs, space) in [(0usize, 32i32), (4, 32), (6, 48)] {
+                let mut f = FnBuilder::new("f", 0);
+                for _ in 0..nvregs { f.vreg(); }
+                f.push(CallImport(Some(0), "kernel32.dll", "Probe", vec![0; nargs]));
+                f.push(Ret(None));
+                let c = generate(&module(vec![f.finish()]));
+                let want = asm(|a| {
+                    a.and_ri32(Rsp, -16);
+                    a.sub_ri32(Rsp, space);
+                    for i in 4..nargs { a.load(Rax, Rbp, -8); a.store(Rsp, 32 + 8 * (i as i32 - 4), Rax); }
+                    for r in [Rcx, Rdx, R8, R9].iter().take(nargs) { a.load(*r, Rbp, -8); }
+                    a.call_rip_mem();
+                    a.mov_rr(Rsp, Rbp);
+                    a.sub_ri32(Rsp, frame);
+                    a.store(Rbp, -8, Rax);
+                });
+                assert_eq!(c.imports.len(), 1);
+                let (at, dll, sym) = c.imports[0];
+                assert_eq!((dll, sym), ("kernel32.dll", "Probe"));
+                let start = at + 4 + 3 + 7 + 7 - want.len(); // the call ends at at+4; then mov, sub, store
+                assert_eq!(&c.code[start..start + want.len()], &want[..], "nvregs {nvregs}, nargs {nargs}");
+                assert_eq!(&c.code[at - 2..at], [0xff, 0x15]);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "CallImport on the Linux target")]
+    fn call_import_on_linux_is_a_compiler_bug() {
+        let mut f = FnBuilder::new("_start", 0);
+        f.push(CallImport(None, "kernel32.dll", "ExitProcess", vec![]));
+        f.push(Ret(None));
+        compile(&module(vec![f.finish()]), "_start", Target::Linux);
+    }
+
+    /// Params 1-4 come from rcx, rdx, r8, r9, the rest from [rbp+48+8*(i-4)];
+    /// rsi and rdi (the callee-saved registers generated code writes) are saved and restored before `ret`.
+    #[test]
+    fn win64_entry_and_return() {
+        let mut f = FnBuilder::new("w", 5);
+        f.push(Ret(Some(4)));
+        let mut f = f.finish();
+        f.abi = Abi::Win64;
+        let c = generate(&module(vec![f]));
+        let want = asm(|a| {
+            a.push(Rbp);
+            a.mov_rr(Rbp, Rsp);
+            a.sub_ri32(Rsp, 64); // 5 params + rsi, rdi slots, 16-aligned
+            a.store(Rbp, -48, Rsi);
+            a.store(Rbp, -56, Rdi);
+            for (i, r) in [Rcx, Rdx, R8, R9].into_iter().enumerate() { a.store(Rbp, -8 * (i as i32 + 1), r); }
+            a.load(Rax, Rbp, 48);
+            a.store(Rbp, -40, Rax);
+            a.load(Rax, Rbp, -40);
+            a.load(Rsi, Rbp, -48);
+            a.load(Rdi, Rbp, -56);
+            a.leave();
+            a.ret();
+        });
+        assert_eq!(c.code, want);
+    }
 }

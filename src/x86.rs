@@ -104,6 +104,8 @@ impl Asm {
     pub fn jmp_rel32(&mut self) -> usize { self.rel32(&[0xE9]) }
     pub fn jcc_rel32(&mut self, c: Cond) -> usize { self.rel32(&[0x0F, 0x80 + c as u8]) }
     pub fn call_rel32(&mut self) -> usize { self.rel32(&[0xE8]) }
+    /// `call qword [rip + disp32]`; returns the disp32 offset (patched like a rel32).
+    pub fn call_rip_mem(&mut self) -> usize { self.rel32(&[0xFF, 0x15]) }
     pub fn lea_rip(&mut self, dst: Reg) -> usize {
         let d = dst as u8;
         self.b(&[rex(d, 0), 0x8D, (d & 7) << 3 | 5]);
@@ -206,5 +208,13 @@ mod tests {
         assert_eq!(enc(|a| a.setcc(A, Rax)), h(&[0x40,0x0f,0x97,0xc0,0x48,0x0f,0xb6,0xc0]));
         assert_eq!(enc(|a| a.setcc(Np, Rcx)), h(&[0x40,0x0f,0x9b,0xc1,0x48,0x0f,0xb6,0xc9]));
         assert_eq!(enc(|a| a.mov_ri(R9, -1)), h(&[0x49,0xb9,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| { a.call_rip_mem(); }), h(&[0xff,0x15,0,0,0,0]));
+        assert_eq!(enc(|a| a.and_ri32(Rsp, -16)), h(&[0x48,0x81,0xe4,0xf0,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.sub_ri32(Rsp, 48)), h(&[0x48,0x81,0xec,0x30,0,0,0]));
+        assert_eq!(enc(|a| a.store(Rsp, 40, Rax)), h(&[0x48,0x89,0x84,0x24,0x28,0,0,0]));
+        assert_eq!(enc(|a| a.load(R9, Rbp, -16)), h(&[0x4c,0x8b,0x8d,0xf0,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.mov_rr(Rsp, Rbp)), h(&[0x48,0x89,0xec]));
+        assert_eq!(enc(|a| a.mov_rr(Rax, Rsp)), h(&[0x48,0x89,0xe0]));
+        assert_eq!(enc(|a| a.load(Rsi, Rbp, -24)), h(&[0x48,0x8b,0xb5,0xe8,0xff,0xff,0xff]));
     }
 }

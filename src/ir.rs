@@ -53,6 +53,8 @@ pub enum Inst {
     Syscall(V, Vec<V>),
     /// address of a rodata or data symbol
     AddrData(V, String),
+    /// dst, dll, symbol, integer/pointer args: a Microsoft x64 call through the import address table (Windows only)
+    CallImport(Option<V>, &'static str, &'static str, Vec<V>),
     Jump(BlockId),
     /// nonzero -> first
     Branch(V, BlockId, BlockId),
@@ -61,11 +63,17 @@ pub enum Inst {
     Trap,
 }
 
+/// How a function is entered: `Internal` (args pushed, see codegen) or `Win64` (Microsoft x64:
+/// args in rcx, rdx, r8, r9, then stack; callee-saved registers preserved), for callbacks from Windows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Abi { Internal, Win64 }
+
 pub struct Func {
     pub name: String,
     pub params: Vec<V>,
     pub blocks: Vec<Vec<Inst>>,
     pub nvregs: u32,
+    pub abi: Abi,
 }
 
 pub struct Module {
@@ -95,6 +103,6 @@ impl FnBuilder {
     pub fn switch_to(&mut self, b: BlockId) { self.cur = b as usize; }
     pub fn push(&mut self, i: Inst) { self.blocks[self.cur].push(i); }
     pub fn finish(self) -> Func {
-        Func { name: self.name, params: (0..self.nparams).collect(), blocks: self.blocks, nvregs: self.nvregs }
+        Func { name: self.name, params: (0..self.nparams).collect(), blocks: self.blocks, nvregs: self.nvregs, abi: Abi::Internal }
     }
 }
