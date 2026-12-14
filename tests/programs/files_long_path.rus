@@ -1,13 +1,14 @@
 use fs
 
 fn main():
-    let victim = "/tmp/ruster_files_long_path_victim"
+    let victim = "ruster_files_long_path_victim"
     match fs.write(victim, "safe"):
         ok: print("victim written")
         err e: print(e.message)
     var long = ""
-    for i in 0..4061:
-        long = long + "/"
+    # cut at 4095 bytes (a C buffer of PATH_MAX) it would name the victim; "./" keeps it relative on both targets
+    for i in 0..2033:
+        long = long + "./"
     long = long + victim + "EXTRA"
     print(long.len())
     match fs.write(long, "clobbered"):

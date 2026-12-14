@@ -11,14 +11,14 @@ fn put(path: str, text: str):
         err e: print("error: " + e.message)
 
 fn main():
-    let path = "/tmp/ruster_files_test.txt"
+    let path = "ruster_files_test.txt"
     put(path, "hello\nworld")
     print(fs.exists(path))
-    print(fs.exists("/tmp/ruster_no_such_file.txt"))
+    print(fs.exists("ruster_no_such_file.txt"))
     show(path)
-    show("/tmp/ruster_no_such_file.txt")
-    show("/tmp")
-    put("/tmp/ruster_no_such_dir/x.txt", "a")
+    show("ruster_no_such_file.txt")
+    show(".")
+    put("ruster_no_such_dir/x.txt", "a")
     put(path, "")
     show(path)
     # longer than any single read chunk

@@ -9,7 +9,7 @@ fn run(lines: list[str]) -> util.Box!:
         let c = try util.parse(line)
         let h = hs["run"]
         try h(c)
-    try util.save(b, "/tmp/ruster_modules_handlers_test.txt")
+    try util.save(b, "ruster_modules_handlers_test.txt")
     return b
 
 fn main():
@@ -22,4 +22,4 @@ fn main():
     match run(["add a", "del 5"]):
         ok b: print(b.items.join(","))
         err e: print(e.message)
-    print(fs.read("/tmp/ruster_modules_handlers_test.txt").unwrap())
+    print(fs.read("ruster_modules_handlers_test.txt").unwrap())

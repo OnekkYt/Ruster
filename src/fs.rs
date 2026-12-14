@@ -33,7 +33,8 @@ fn result(f: &mut FnBuilder, tag: i64, payload: V) -> V {
     o
 }
 
-/// rt_fs_cpath(path) -> new NUL-terminated copy (rt_mem_alloc block, caller frees), or 0 if the path holds a NUL.
+/// rt_fs_cpath(path) -> new NUL-terminated copy (rt_mem_alloc block, caller frees), or -22 (EINVAL) if the path
+/// holds a NUL, or -36 (ENAMETOOLONG) if it is 4096 bytes or longer: Linux's PATH_MAX, checked here so both targets agree.
 fn rt_fs_cpath() -> Func {
     let mut f = FnBuilder::new("rt_fs_cpath", 1);
     let s = f.param(0);
@@ -54,8 +55,16 @@ fn rt_fs_cpath() -> Func {
     f.push(Bin(BinOp::Add, i, i, one));
     f.push(Jump(head));
     f.switch_to(bad);
-    f.push(Ret(Some(zero)));
+    let einval = k(&mut f, -22);
+    f.push(Ret(Some(einval)));
     f.switch_to(ok);
+    let (fits, long, max) = (f.block(), f.block(), k(&mut f, 4096));
+    let too_long = cmp(&mut f, Cond::Ge, len, max);
+    f.push(Branch(too_long, long, fits));
+    f.switch_to(long);
+    let enametoolong = k(&mut f, -36);
+    f.push(Ret(Some(enametoolong)));
+    f.switch_to(fits);
     let n1 = bin(&mut f, BinOp::Add, len, one);
     let buf = call(&mut f, "rt_mem_alloc", vec![n1]);
     f.push(Call(None, "rt_memcpy".into(), vec![buf, src, len]));
@@ -108,16 +117,16 @@ fn rt_fs_read() -> Func {
     let path = f.param(0);
     let (open_ok, open_bad, head, grow, rd, fail, eof) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let p = call(&mut f, "rt_fs_cpath", vec![path]);
-    let (has_path, no_path) = (f.block(), f.block());
-    f.push(Branch(p, has_path, no_path));
+    let (has_path, no_path, zero) = (f.block(), f.block(), k(&mut f, 0));
+    let bad_path = cmp(&mut f, Cond::L, p, zero);
+    f.push(Branch(bad_path, no_path, has_path));
     f.switch_to(no_path);
-    let einval = k(&mut f, 22);
-    let r = call(&mut f, "rt_fs_fail", vec![path, einval]);
+    let e = bin(&mut f, BinOp::Sub, zero, p);
+    let r = call(&mut f, "rt_fs_fail", vec![path, e]);
     f.push(Ret(Some(r)));
     f.switch_to(has_path);
     let fd = call(&mut f, "os_open_read", vec![p]);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
-    let zero = k(&mut f, 0);
     let neg = cmp(&mut f, Cond::L, fd, zero);
     f.push(Branch(neg, open_bad, open_ok));
     f.switch_to(open_bad);
@@ -189,16 +198,16 @@ fn rt_fs_write() -> Func {
     let (path, text) = (f.param(0), f.param(1));
     let (open_ok, open_bad, head, wr, fail, done) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let p = call(&mut f, "rt_fs_cpath", vec![path]);
-    let (has_path, no_path) = (f.block(), f.block());
-    f.push(Branch(p, has_path, no_path));
+    let (has_path, no_path, zero) = (f.block(), f.block(), k(&mut f, 0));
+    let bad_path = cmp(&mut f, Cond::L, p, zero);
+    f.push(Branch(bad_path, no_path, has_path));
     f.switch_to(no_path);
-    let einval = k(&mut f, 22);
-    let r = call(&mut f, "rt_fs_fail", vec![path, einval]);
+    let e = bin(&mut f, BinOp::Sub, zero, p);
+    let r = call(&mut f, "rt_fs_fail", vec![path, e]);
     f.push(Ret(Some(r)));
     f.switch_to(has_path);
     let fd = call(&mut f, "os_open_write", vec![p]);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
-    let zero = k(&mut f, 0);
     let neg = cmp(&mut f, Cond::L, fd, zero);
     f.push(Branch(neg, open_bad, open_ok));
     f.switch_to(open_bad);
@@ -239,13 +248,14 @@ fn rt_fs_write() -> Func {
     f.finish()
 }
 
-/// rt_fs_exists(path) -> bool, by access(path, F_OK).
+/// rt_fs_exists(path) -> bool, by os_exists (Linux: access(path, F_OK); Windows: GetFileAttributesW); false for a bad path.
 fn rt_fs_exists() -> Func {
     let mut f = FnBuilder::new("rt_fs_exists", 1);
     let a = f.param(0);
     let p = call(&mut f, "rt_fs_cpath", vec![a]);
     let (zero, has, no) = (k(&mut f, 0), f.block(), f.block());
-    f.push(Branch(p, has, no));
+    let bad_path = cmp(&mut f, Cond::L, p, zero);
+    f.push(Branch(bad_path, no, has));
     f.switch_to(no);
     f.push(Ret(Some(zero)));
     f.switch_to(has);

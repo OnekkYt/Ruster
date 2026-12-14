@@ -15,7 +15,6 @@ cat > "$bat" <<'B'
 cd /d "%~dp0"
 set pass=0
 set fail=0
-set skip=0
 if exist results.txt del results.txt
 B
 
@@ -30,7 +29,6 @@ for src in tests/programs/*.rus tests/programs/*/main.rus tests/panics/*.rus tes
   [ -f "$src" ] || continue
   dir=$(dirname "$src")
   if [ "$(basename "$src")" = main.rus ]; then name=$(basename "$dir"); files=$dir/*.rus; stem=$dir/main; else name=$(basename "$src" .rus); files=$src; stem=${src%.rus}; fi
-  if grep -q '/tmp/' $files; then echo "echo SKIP $name: uses /tmp paths& echo SKIP $name: uses /tmp paths>>results.txt& set /a skip+=1>nul" >> "$bat"; continue; fi
   "$rus" build --target windows "$src" -o "$pack/$name.exe"
   if [[ $src == tests/panics/* ]]; then
     want=$(grep -m1 '^# panic:' "$src" | sed 's/^# panic: *//')
@@ -47,7 +45,6 @@ add_prog win_files tools/winpack/win_files.expected
 cat >> "$bat" <<'B'
 echo %pass% passed, %fail% failed
 >>results.txt echo %pass% passed, %fail% failed
-if not "%skip%"=="0" echo %skip% skipped
 pause
 exit /b
 :ok

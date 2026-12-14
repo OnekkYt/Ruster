@@ -25,11 +25,13 @@ fn ruster(args: &[&str]) -> std::process::Output {
 }
 
 /// Run `path`, retrying ETXTBSY: a forked child of a parallel test can briefly hold the fresh file open.
-/// `stdin`, if given, is a file piped to the program; otherwise stdin is empty.
+/// `stdin`, if given, is a file piped to the program; otherwise stdin is empty. The current folder is the temp
+/// folder, so test programs use relative file names, as the Windows test pack runs them next to its exes.
 fn exec_retry(path: &Path, stdin: Option<&Path>) -> std::process::Output {
     let mut tries = 0;
     loop {
         let mut cmd = Command::new(path);
+        cmd.current_dir(std::env::temp_dir());
         cmd.stdin(match stdin {
             Some(p) => std::process::Stdio::from(std::fs::File::open(p).unwrap()),
             None => std::process::Stdio::null(),

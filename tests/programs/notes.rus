@@ -63,7 +63,7 @@ fn edit(path: str, start: list[str]) -> !:
     show()
 
 fn main():
-    let path = "/tmp/ruster_notes_test.txt"
+    let path = "ruster_notes_test.txt"
     match fs.write(path, "buy milk\ncall mom"):  # start from the same file every run
         ok: print("reset " + path)
         err e: print("cannot reset: " + e.message)
