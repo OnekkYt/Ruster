@@ -10,6 +10,7 @@ pub mod map;
 pub mod modules;
 pub mod os_linux;
 pub mod parser;
+pub mod pe;
 pub mod runtime;
 pub mod types;
 pub mod x86;

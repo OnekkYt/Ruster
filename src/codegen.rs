@@ -1,7 +1,7 @@
 //! IR -> x86-64. Every vreg lives in a stack slot; rax/rcx/rdx are scratch.
 //! Calls: args pushed right-to-left, caller pops; callee reads arg i at [rbp+16+8i]; result in rax.
 //! `CallImport` and `Abi::Win64` functions follow the Microsoft x64 convention instead.
-use crate::elf;
+use crate::{elf, pe};
 use crate::ir::{Abi, BinOp, FCond, FOp, Inst, Module, V};
 use crate::x86::{Asm, Cond, Reg, Reg::*};
 use std::collections::HashMap;
@@ -36,6 +36,12 @@ pub fn generate(m: &Module) -> Code {
     let mut a = Asm::new();
     let mut fx = Fixups { funcs: vec![], data: vec![], imports: vec![] };
     let mut func_off: HashMap<String, usize> = HashMap::new();
+    let win64: Vec<&str> = m.funcs.iter().filter(|f| f.abi == Abi::Win64).map(|f| f.name.as_str()).collect();
+    for inst in m.funcs.iter().flat_map(|f| f.blocks.iter().flatten()) {
+        if let Inst::Call(_, n, _) = inst {
+            assert!(!win64.contains(&n.as_str()), "internal call to Win64 function `{n}` (compiler bug)");
+        }
+    }
     for f in &m.funcs {
         assert!(func_off.insert(f.name.clone(), a.code.len()).is_none(), "duplicate function `{}`", f.name);
         emit_func(&mut a, f, &mut fx);
@@ -49,8 +55,6 @@ pub fn generate(m: &Module) -> Code {
 
 pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> {
     let Code { code, func_off, data, imports } = generate(m);
-    if let Target::Windows = target { todo!("PE writer: task 3") }
-    assert!(imports.is_empty(), "CallImport on the Linux target (compiler bug)");
     let mut a = Asm { code };
     let code_len = a.code.len();
 
@@ -68,21 +72,44 @@ pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> {
         assert!(sym.insert(n, (true, data_size)).is_none(), "duplicate symbol `{n}`");
         data_size += size;
     }
+    // DLLs and their symbols in first-use order
+    let mut dlls: Vec<(&str, Vec<&str>)> = vec![];
+    for &(_, dll, s) in &imports {
+        match dlls.iter_mut().find(|(d, _)| *d == dll) {
+            Some((_, syms)) => if !syms.contains(&s) { syms.push(s) },
+            None => dlls.push((dll, vec![s])),
+        }
+    }
+    // Both images load at a fixed address, so absolute and rip-relative targets come from the same VAs.
+    let (code_va, ro_va, data_va, pl) = match target {
+        Target::Linux => {
+            assert!(imports.is_empty(), "CallImport on the Linux target (compiler bug)");
+            (elf::CODE_VADDR, elf::rodata_vaddr(code_len), elf::data_vaddr(code_len, rodata.len()), None)
+        }
+        Target::Windows => {
+            let l = pe::layout(code_len, rodata.len(), &dlls);
+            let va = |rva: u32| pe::IMAGE_BASE + rva as u64;
+            (va(pe::TEXT_RVA), va(l.rodata_rva), va(l.data_rva), Some(l))
+        }
+    };
     for (n, off, func) in &m.rodata_funcs {
         let at = sym[n.as_str()].1 as usize + off;
         let t = *func_off.get(func.as_str()).unwrap_or_else(|| panic!("unknown function `{func}`"));
-        rodata[at..at + 8].copy_from_slice(&(elf::CODE_VADDR + t as u64).to_le_bytes()); // static ELF: fixed address
+        rodata[at..at + 8].copy_from_slice(&(code_va + t as u64).to_le_bytes());
     }
-    let ro_va = elf::rodata_vaddr(code_len);
-    let data_va = elf::data_vaddr(code_len, rodata.len());
-
     for (at, name) in &data {
         let (is_data, off) = *sym.get(name.as_str()).unwrap_or_else(|| panic!("unknown symbol `{name}`"));
         let va = if is_data { data_va } else { ro_va } + off;
-        a.patch_rel32(*at, (va - elf::CODE_VADDR) as usize);
+        a.patch_rel32(*at, (va - code_va) as usize);
     }
     let e = *func_off.get(entry).unwrap_or_else(|| panic!("unknown entry function `{entry}`"));
-    elf::write_static(&a.code, &rodata, data_size, e)
+    let Some(l) = pl else { return elf::write_static(&a.code, &rodata, data_size, e) };
+    for &(at, dll, s) in &imports {
+        let i = dlls.iter().position(|(d, _)| *d == dll).unwrap();
+        let j = dlls[i].1.iter().position(|x| *x == s).unwrap();
+        a.patch_rel32(at, (l.iat[i][j] - pe::TEXT_RVA) as usize);
+    }
+    pe::write(&a.code, &rodata, data_size, e, &dlls)
 }
 
 const WIN64_ARGS: [Reg; 4] = [Rcx, Rdx, R8, R9];
@@ -362,6 +389,19 @@ mod tests {
         f.push(CallImport(None, "kernel32.dll", "ExitProcess", vec![]));
         f.push(Ret(None));
         compile(&module(vec![f.finish()]), "_start", Target::Linux);
+    }
+
+    #[test]
+    #[should_panic(expected = "internal call to Win64 function `w`")]
+    fn internal_call_to_win64_function_is_a_compiler_bug() {
+        let mut w = FnBuilder::new("w", 0);
+        w.push(Ret(None));
+        let mut w = w.finish();
+        w.abi = Abi::Win64;
+        let mut f = FnBuilder::new("f", 0);
+        f.push(Call(None, "w".into(), vec![]));
+        f.push(Ret(None));
+        generate(&module(vec![w, f.finish()]));
     }
 
     /// Params 1-4 come from rcx, rdx, r8, r9, the rest from [rbp+48+8*(i-4)];

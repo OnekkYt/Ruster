@@ -276,6 +276,7 @@ mod ir_tests {
     /// Linux stand-in for a DLL import: `CallImport` goes through an IAT slot in rodata to a hand-written
     /// Win64 stub. The stub dies (SIGILL) unless rsp was 16-aligned at the call, scribbles over its shadow
     /// space, then calls the Win64-ABI IR function `sum6` with rbx/rsi/rdi set and dies unless they survive.
+    /// `sum6` itself makes an internal `Call` and a nested `CallImport` (to `Probe2`, which also checks alignment).
     #[test]
     fn call_import_reaches_win64_function() {
         use ruster::ir::{Abi, BinOp::*};
@@ -284,7 +285,12 @@ mod ir_tests {
         for nvregs in [1u32, 3, 513] {
             for nargs in [0usize, 4, 6] {
                 for pad in [0usize, 1] {
-                    // sum6(a..f) = 1a + 2b + ... + 6f; its syscall (getpid) writes rsi and rdi
+                    // sum6(a..f) = Probe2(dbl(1a + 2b + ... + 6f), 6) = 2(1a + ... + 6f) + 6;
+                    // its syscall (getpid) writes rsi and rdi
+                    let mut dbl = FnBuilder::new("dbl", 1);
+                    let d = dbl.vreg();
+                    dbl.push(Bin(Add, d, dbl.param(0), dbl.param(0)));
+                    dbl.push(Ret(Some(d)));
                     let mut w = FnBuilder::new("sum6", 6);
                     let (acc, k, t, nr) = (w.vreg(), w.vreg(), w.vreg(), w.vreg());
                     w.push(Const(acc, 0));
@@ -295,6 +301,8 @@ mod ir_tests {
                     }
                     w.push(Const(nr, 39));
                     w.push(Syscall(t, vec![nr, acc, acc, acc, acc, acc, acc]));
+                    w.push(Call(Some(t), "dbl".into(), vec![acc]));
+                    w.push(CallImport(Some(acc), "kernel32.dll", "Probe2", vec![t, k]));
                     w.push(Ret(Some(acc)));
                     let mut w = w.finish();
                     w.abi = Abi::Win64;
@@ -312,7 +320,7 @@ mod ir_tests {
                     s.push(Const(nr, 60));
                     s.push(Syscall(r, vec![nr, r]));
                     s.push(Jump(0));
-                    let c = codegen::generate(&module(vec![w, g.finish(), s.finish()]));
+                    let c = codegen::generate(&module(vec![w, dbl.finish(), g.finish(), s.finish()]));
 
                     let mut a = Asm { code: c.code };
                     let stub = a.code.len();
@@ -346,13 +354,28 @@ mod ir_tests {
                     a.pop(Rsi);
                     a.pop(Rbx);
                     a.ret();
+                    // Probe2(x, y) = x + y, after the same alignment check and shadow-space scribble
+                    let stub2 = a.code.len();
+                    a.mov_rr(Rax, Rsp);
+                    a.and_ri32(Rax, 15);
+                    a.mov_ri(R10, 8);
+                    a.cmp_rr(Rax, R10);
+                    bad.push(a.jcc_rel32(Ne));
+                    a.mov_ri(Rax, -1);
+                    for off in [8, 16, 24, 32] { a.store(Rsp, off, Rax); }
+                    a.mov_rr(Rax, Rcx);
+                    a.add_rr(Rax, Rdx);
+                    a.ret();
                     for at in bad { a.patch_rel32(at, a.code.len()); }
                     a.ud2();
 
                     let iat = elf::rodata_vaddr(a.code.len());
-                    for &(at, _, _) in &c.imports { a.patch_rel32(at, (iat - elf::CODE_VADDR) as usize); }
-                    let bin = elf::write_static(&a.code, &(elf::CODE_VADDR + stub as u64).to_le_bytes(), 0, c.func_off["_start"]);
-                    let want = if nargs == 6 { 21 } else { 1 };
+                    for &(at, _, sym) in &c.imports {
+                        a.patch_rel32(at, (iat - elf::CODE_VADDR) as usize + if sym == "Probe2" { 8 } else { 0 });
+                    }
+                    let iat_bytes = [stub, stub2].map(|o| (elf::CODE_VADDR + o as u64).to_le_bytes()).concat();
+                    let bin = elf::write_static(&a.code, &iat_bytes, 0, c.func_off["_start"]);
+                    let want = if nargs == 6 { 48 } else { 1 };
                     assert_eq!(run_elf(bin).0, want, "nvregs {nvregs}, nargs {nargs}, pad {pad}");
                 }
             }
@@ -423,6 +446,257 @@ mod ir_tests {
         ruster::runtime::add_runtime(&mut m, true);
         let (code, _, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+    }
+}
+
+/// Windows output: no Windows here, so each `.exe` is checked by a strict PE walk in Rust and by `objdump`.
+mod pe_tests {
+    use ruster::codegen::{self, Target};
+    use ruster::ir::{FnBuilder, Inst::*, Module};
+    use std::process::Command;
+
+    const BASE: u64 = 0x1_4000_0000;
+    fn u16at(b: &[u8], o: usize) -> u16 { u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) }
+    fn u32at(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
+    fn u64at(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
+    fn align(v: u32, a: u32) -> u32 { (v + a - 1) & !(a - 1) }
+
+    struct Section { name: String, rva: u32, vsize: u32, raw_size: u32, raw_ptr: u32, chars: u32 }
+
+    struct Pe { bin: Vec<u8>, entry: u32, sections: Vec<Section>, imports: Vec<(String, Vec<(String, u32)>)> }
+
+    impl Pe {
+        fn section(&self, name: &str) -> &Section { self.sections.iter().find(|s| s.name == name).unwrap() }
+        /// File offset of `len` bytes at `rva`; they must lie inside one section's file bytes.
+        fn off(&self, rva: u32, len: u32) -> usize {
+            let s = self.sections.iter().find(|s| rva >= s.rva && rva + len <= s.rva + s.vsize)
+                .unwrap_or_else(|| panic!("rva {rva:#x}+{len} is in no section"));
+            assert!(rva + len <= s.rva + s.raw_size, "rva {rva:#x} is in {}'s zero fill", s.name);
+            (s.raw_ptr + rva - s.rva) as usize
+        }
+        fn cstr(&self, rva: u32) -> String {
+            let o = self.off(rva, 1);
+            let n = self.bin[o..].iter().position(|&c| c == 0).expect("unterminated string");
+            self.off(rva, n as u32 + 1);
+            String::from_utf8(self.bin[o..o + n].to_vec()).unwrap()
+        }
+        /// rva that the rip-relative disp32 at code offset `at` of .text points to.
+        fn rip_target(&self, at: usize) -> u32 {
+            let t = self.section(".text");
+            let disp = u32at(&self.bin, t.raw_ptr as usize + at) as i32;
+            (t.rva as i64 + at as i64 + 4 + disp as i64) as u32
+        }
+    }
+
+    /// Parse `bin` as a PE32+ console image, asserting the header fields and invariants the Windows loader relies on.
+    fn parse(bin: Vec<u8>) -> Pe {
+        assert_eq!(&bin[0..2], b"MZ");
+        let pe = u32at(&bin, 0x3c) as usize;
+        assert!(pe >= 0x40 && pe % 8 == 0);
+        assert_eq!(&bin[pe..pe + 4], b"PE\0\0");
+        let c = pe + 4;
+        assert_eq!(u16at(&bin, c), 0x8664, "machine");
+        let nsec = u16at(&bin, c + 2) as usize;
+        assert_eq!(u32at(&bin, c + 8), 0, "symbol table");
+        assert_eq!(u16at(&bin, c + 16), 240, "SizeOfOptionalHeader");
+        assert_eq!(u16at(&bin, c + 18), 0x23, "RELOCS_STRIPPED | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE");
+        let o = c + 20;
+        assert_eq!(u16at(&bin, o), 0x20b, "PE32+");
+        let entry = u32at(&bin, o + 16);
+        assert_eq!(u64at(&bin, o + 24), BASE, "ImageBase");
+        assert_eq!((u32at(&bin, o + 32), u32at(&bin, o + 36)), (0x1000, 0x200), "alignments");
+        assert_eq!(u16at(&bin, o + 40), 6, "MajorOperatingSystemVersion");
+        assert_eq!(u16at(&bin, o + 48), 6, "MajorSubsystemVersion");
+        let (size_of_image, size_of_headers) = (u32at(&bin, o + 56), u32at(&bin, o + 60));
+        assert_eq!(u32at(&bin, o + 64), 0, "CheckSum");
+        assert_eq!(u16at(&bin, o + 68), 3, "console subsystem");
+        let dllch = u16at(&bin, o + 70);
+        assert_eq!(dllch & 0x40, 0, "no DYNAMIC_BASE: there are no relocations");
+        assert_eq!(dllch & 0x100, 0x100, "NX_COMPAT");
+        assert_eq!((u64at(&bin, o + 72), u64at(&bin, o + 80)), (8 << 20, 64 << 10), "stack reserve/commit");
+        assert_eq!(u32at(&bin, o + 108), 16, "NumberOfRvaAndSizes");
+        let dir = |i: usize| (u32at(&bin, o + 112 + 8 * i), u32at(&bin, o + 116 + 8 * i));
+        for i in [0, 2, 3, 4, 5, 6, 9, 10, 11, 13, 14, 15] { assert_eq!(dir(i), (0, 0), "data directory {i}"); }
+        let sh = o + 240;
+        assert_eq!(size_of_headers, align(sh as u32 + 40 * nsec as u32, 0x200), "SizeOfHeaders");
+        let mut sections: Vec<Section> = vec![];
+        let mut next_rva = align(size_of_headers, 0x1000);
+        for i in 0..nsec {
+            let s = sh + 40 * i;
+            let name = String::from_utf8(bin[s..s + 8].iter().take_while(|&&c| c != 0).copied().collect()).unwrap();
+            let sec = Section { name, vsize: u32at(&bin, s + 8), rva: u32at(&bin, s + 12), raw_size: u32at(&bin, s + 16),
+                raw_ptr: u32at(&bin, s + 20), chars: u32at(&bin, s + 36) };
+            assert!(sec.vsize > 0, "{}: empty", sec.name);
+            assert_eq!(sec.rva, next_rva, "{}: sections follow each other page by page", sec.name);
+            assert_eq!((sec.raw_size % 0x200, sec.raw_ptr % 0x200), (0, 0), "{}: file alignment", sec.name);
+            assert!(sec.raw_size == 0 || sec.raw_ptr >= size_of_headers, "{}", sec.name);
+            assert!(sec.raw_size == 0 || sec.raw_size >= sec.vsize, "{}: initialized bytes are all in the file", sec.name);
+            assert!((sec.raw_ptr + sec.raw_size) as usize <= bin.len(), "{}: past end of file", sec.name);
+            if let Some(p) = sections.last() { assert!(sec.raw_size == 0 || sec.raw_ptr >= p.raw_ptr + p.raw_size); }
+            next_rva = align(sec.rva + sec.vsize, 0x1000);
+            sections.push(sec);
+        }
+        assert_eq!(size_of_image, next_rva, "SizeOfImage");
+        let ((idir, isize), (iat, iat_size)) = (dir(1), dir(12));
+        let mut pe = Pe { bin, entry, sections, imports: vec![] };
+        let t = pe.section(".text");
+        assert!(entry >= t.rva && entry < t.rva + t.vsize, "entry in .text");
+        // Import directory: descriptors up to an all-zero one; per DLL an ILT and an IAT, equal and zero-terminated.
+        pe.off(idir, isize);
+        pe.off(iat, iat_size);
+        let mut imports = vec![];
+        for d in 0.. {
+            let at = pe.off(idir + 20 * d, 20);
+            let desc: Vec<u32> = (0..5).map(|k| u32at(&pe.bin, at + 4 * k)).collect();
+            if desc.iter().all(|&v| v == 0) {
+                assert_eq!(isize, 20 * (d + 1), "import directory size");
+                break;
+            }
+            let (ilt, name, first) = (desc[0], desc[3], desc[4]);
+            assert!(ilt != 0 && first >= iat && first < iat + iat_size);
+            let mut syms = vec![];
+            for k in 0.. {
+                let (l, a) = (u64at(&pe.bin, pe.off(ilt + 8 * k, 8)), u64at(&pe.bin, pe.off(first + 8 * k, 8)));
+                assert_eq!(l, a, "IAT on disk mirrors the ILT");
+                if l == 0 { break; }
+                assert!(first + 8 * k + 8 <= iat + iat_size, "IAT slot inside the IAT directory");
+                assert_eq!(l >> 31, 0, "import by name");
+                assert_eq!(l % 2, 0, "hint/name entry 2-aligned");
+                syms.push((pe.cstr(l as u32 + 2), first + 8 * k));
+            }
+            imports.push((pe.cstr(name), syms));
+        }
+        pe.imports = imports;
+        pe
+    }
+
+    fn tmp_exe(name: &str, bin: &[u8]) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("ruster_pe_{}_{}", std::process::id(), name));
+        std::fs::write(&p, bin).unwrap();
+        p
+    }
+
+    fn objdump(flag: &str, path: &std::path::Path) -> String {
+        let r = Command::new("objdump").arg(flag).arg(path).output().expect("objdump");
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap()
+    }
+
+    /// Flags line under section `n` in `objdump -x`'s section table.
+    fn section_flags(x: &str, n: &str) -> String {
+        let mut l = x.lines().skip_while(|l| *l != "Sections:");
+        l.find(|l| l.split_whitespace().nth(1) == Some(n)).unwrap_or_else(|| panic!("no {n} in {x}"));
+        l.next().unwrap().trim().to_string()
+    }
+
+    fn slot(pe: &Pe, sym: &str) -> u32 {
+        pe.imports.iter().flat_map(|(_, s)| s).find(|(n, _)| n == sym).unwrap_or_else(|| panic!("{sym} not imported")).1
+    }
+
+    /// `_start` (not the first function) calls ExitProcess(42) through the IAT.
+    #[test]
+    fn exit42_exe() {
+        let mut pad = FnBuilder::new("pad", 0);
+        pad.push(Ret(None));
+        let mut s = FnBuilder::new("_start", 0);
+        let v = s.vreg();
+        s.push(Const(v, 42));
+        s.push(CallImport(None, "kernel32.dll", "ExitProcess", vec![v]));
+        s.push(Trap);
+        let m = Module { funcs: vec![pad.finish(), s.finish()], rodata: vec![], rodata_funcs: vec![], data: vec![] };
+        let c = codegen::generate(&m);
+        let bin = codegen::compile(&m, "_start", Target::Windows);
+        let pe = parse(bin.clone());
+        let names: Vec<&str> = pe.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, [".text", ".rdata"], "no data: no .data section");
+        assert_eq!(pe.entry, 0x1000 + c.func_off["_start"] as u32);
+        assert_eq!(pe.imports, [("kernel32.dll".to_string(), vec![("ExitProcess".to_string(), slot(&pe, "ExitProcess"))])]);
+        assert_eq!(pe.rip_target(c.imports[0].0), slot(&pe, "ExitProcess"));
+
+        let path = tmp_exe("exit42.exe", &bin);
+        let x = objdump("-x", &path);
+        let d = objdump("-d", &path);
+        let _ = std::fs::remove_file(&path);
+        assert!(x.contains("file format pei-x86-64"), "{x}");
+        assert!(x.contains("Subsystem\t\t00000003\t(Windows CUI)"), "{x}");
+        assert!(x.contains(&format!("start address 0x{:016x}", BASE + pe.entry as u64)), "{x}");
+        assert!(x.contains("\tDLL Name: kernel32.dll\n") && x.contains("  ExitProcess\n"), "{x}");
+        assert_eq!(section_flags(&x, ".text"), "CONTENTS, ALLOC, LOAD, READONLY, CODE", "{x}");
+        assert_eq!(section_flags(&x, ".rdata"), "CONTENTS, ALLOC, LOAD, READONLY, DATA", "{x}");
+        // from the entry on, the import call through ExitProcess's IAT slot
+        let disp = pe.rip_target(c.imports[0].0) - (0x1000 + c.imports[0].0 as u32 + 4);
+        let call = format!("call   *0x{disp:x}(%rip)        # 0x{:x}", BASE + slot(&pe, "ExitProcess") as u64);
+        let mut from_entry = d.lines().skip_while(|l| !l.starts_with(&format!("   {:x}:", BASE + pe.entry as u64)));
+        assert!(from_entry.any(|l| l.ends_with(&call)), "{call} not after the entry in {d}");
+    }
+
+    /// SetConsoleOutputCP(65001), WriteFile(GetStdHandle(-11), "hi\n", 3, &written, 0), ExitProcess(0): rodata and data symbols,
+    /// a 5-argument import call and an absolute function address in rodata (rodata_funcs).
+    #[test]
+    fn hello_exe() {
+        let mut f = FnBuilder::new("f", 0);
+        f.push(Ret(None));
+        let mut s = FnBuilder::new("_start", 0);
+        let (k, h, p, n, w, z, clo) = (s.vreg(), s.vreg(), s.vreg(), s.vreg(), s.vreg(), s.vreg(), s.vreg());
+        s.push(Const(k, 65001));
+        s.push(CallImport(None, "kernel32.dll", "SetConsoleOutputCP", vec![k]));
+        s.push(Const(k, -11));
+        s.push(CallImport(Some(h), "kernel32.dll", "GetStdHandle", vec![k]));
+        s.push(AddrData(p, "msg".into()));
+        s.push(Const(n, 3));
+        s.push(AddrData(w, "written".into()));
+        s.push(Const(z, 0));
+        s.push(CallImport(None, "kernel32.dll", "WriteFile", vec![h, p, n, w, z]));
+        s.push(AddrData(clo, "clo".into()));
+        s.push(CallImport(None, "kernel32.dll", "ExitProcess", vec![z]));
+        s.push(Trap);
+        let m = Module {
+            funcs: vec![f.finish(), s.finish()],
+            rodata: vec![("pad".into(), b"xyz".to_vec()), ("msg".into(), b"hi\n".to_vec()), ("clo".into(), vec![0xee; 16])],
+            rodata_funcs: vec![("clo".into(), 8, "f".into())],
+            data: vec![("x".into(), 3), ("written".into(), 8)],
+        };
+        let c = codegen::generate(&m);
+        let bin = codegen::compile(&m, "_start", Target::Windows);
+        let pe = parse(bin.clone());
+        let names: Vec<&str> = pe.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, [".text", ".rdata", ".data"]);
+        let (t, r, dsec) = (pe.section(".text"), pe.section(".rdata"), pe.section(".data"));
+        assert_eq!((t.chars, r.chars, dsec.chars), (0x6000_0020, 0x4000_0040, 0xc000_0080), "section flags");
+        assert_eq!((dsec.raw_size, dsec.raw_ptr, dsec.vsize), (0, 0, 16), ".data is zero fill");
+        assert_eq!(pe.entry, 0x1000 + c.func_off["_start"] as u32);
+        let syms: Vec<&str> = pe.imports[0].1.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!((pe.imports.len(), pe.imports[0].0.as_str(), syms), (1, "kernel32.dll", vec!["SetConsoleOutputCP", "GetStdHandle", "WriteFile", "ExitProcess"]));
+        for &(at, _, sym) in &c.imports { assert_eq!(pe.rip_target(at), slot(&pe, sym), "{sym}"); }
+        let target = |name: &str| pe.rip_target(c.data.iter().find(|(_, n)| n == name).unwrap().0);
+        assert_eq!(&pe.bin[pe.off(target("msg"), 3)..][..3], b"hi\n");
+        assert_eq!(target("msg") % 16, 0, "rodata items 16-aligned");
+        assert_eq!(target("written"), dsec.rva + 8, "data items 8-aligned");
+        let cl = pe.off(target("clo"), 16);
+        assert_eq!(u64at(&pe.bin, cl + 8), BASE + 0x1000 + c.func_off["f"] as u64, "absolute address of f");
+        assert_eq!(&pe.bin[cl..cl + 8], [0xee; 8]);
+
+        let path = tmp_exe("hello.exe", &bin);
+        let x = objdump("-x", &path);
+        let _ = std::fs::remove_file(&path);
+        assert!(x.contains("file format pei-x86-64") && x.contains("Subsystem\t\t00000003"), "{x}");
+        for sym in ["SetConsoleOutputCP", "GetStdHandle", "WriteFile", "ExitProcess"] { assert!(x.contains(&format!("  {sym}\n")), "{x}"); }
+        assert_eq!(section_flags(&x, ".data"), "ALLOC", "{x}");
+    }
+
+    /// Several DLLs: each gets its own zero-terminated ILT/IAT run, and `layout` agrees with `write`.
+    #[test]
+    fn two_dlls() {
+        use ruster::pe;
+        let imports = [("a.dll", vec!["x", "yy"]), ("bb.dll", vec!["z"])];
+        let rodata = [7u8; 5];
+        let pe = parse(pe::write(&[0x90, 0xc3], &rodata, 1, 1, &imports));
+        let l = pe::layout(2, rodata.len(), &imports);
+        let got: Vec<(&str, Vec<(&str, u32)>)> =
+            pe.imports.iter().map(|(d, s)| (d.as_str(), s.iter().map(|(n, r)| (n.as_str(), *r)).collect())).collect();
+        assert_eq!(got, [("a.dll", vec![("x", l.iat[0][0]), ("yy", l.iat[0][1])]), ("bb.dll", vec![("z", l.iat[1][0])])]);
+        assert_eq!((l.rodata_rva % 16, &pe.bin[pe.off(l.rodata_rva, 5)..][..5]), (0, &rodata[..]));
+        assert_eq!((pe.section(".data").rva, pe.entry), (l.data_rva, 0x1001));
     }
 }
 
