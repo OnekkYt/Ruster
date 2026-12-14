@@ -852,6 +852,39 @@ fn build_without_rus_suffix_is_refused() {
     assert_eq!(after.unwrap(), text);
 }
 
+/// Fresh temp folder `tag` holding `files` (name, text).
+fn temp_project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ruster_{}_{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (n, t) in files {
+        std::fs::write(dir.join(n), t).unwrap();
+    }
+    dir
+}
+
+/// `ruster run x.rus -o <bare name>` runs the file it just wrote in the current folder, not a PATH lookup.
+#[test]
+fn run_with_bare_output_name() {
+    let dir = temp_project("runbare", &[("h.rus", "fn main():\n    print(7)\n")]);
+    let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "h.rus", "-o", "hbin"]).current_dir(&dir).output().unwrap();
+    let kept = dir.join("hbin").is_file();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stdout).as_ref(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(0), "7\n", ""));
+    assert!(kept, "-o output is kept");
+}
+
+/// Windows papercuts: a UTF-8 BOM at the start of a source or module file is ignored, and `.RUS` counts as `.rus`.
+#[test]
+fn bom_and_upper_case_extension() {
+    let dir = temp_project("bom", &[("Main.RUS", "\u{feff}use m\n\nfn main():\n    print(m.f())\n"), ("m.rus", "\u{feff}fn f() -> int:\n    return 5\n")]);
+    let b = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["build", "Main.RUS"]).current_dir(&dir).output().unwrap();
+    assert_eq!((b.status.code(), String::from_utf8_lossy(&b.stderr).as_ref()), (Some(0), ""));
+    let r = exec_retry(&dir.join("Main"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&r.stdout), "5\n");
+}
+
 /// Very deep expressions must not overflow the compiler's own stack.
 #[test]
 fn deeply_nested_source_compiles() {
@@ -866,12 +899,7 @@ fn deeply_nested_source_compiles() {
 
 /// Write `files` (name, text) into a fresh temp folder and compile its `main.rus`; returns (folder, exit code, stderr).
 fn compile_project(tag: &str, files: &[(&str, &str)]) -> (PathBuf, i32, String) {
-    let dir = std::env::temp_dir().join(format!("ruster_proj_{}_{}", tag, std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    for (n, t) in files {
-        std::fs::write(dir.join(n), t).unwrap();
-    }
+    let dir = temp_project(&format!("proj_{tag}"), files);
     let (code, err) = compile(&dir.join("main.rus"));
     let _ = std::fs::remove_dir_all(&dir);
     (dir, code, err)

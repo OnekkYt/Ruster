@@ -22,7 +22,7 @@ pub fn load(entry: &Path) -> Result<(Program, Vec<String>), (String, CompileErro
         let fail = |e: CompileError| (path.clone(), e);
         let src = std::fs::read_to_string(&path)
             .map_err(|e| fail(CompileError { line: 0, col: 0, msg: format!("cannot read: {e}") }))?;
-        let toks = lexer::lex(&src).map_err(fail)?;
+        let toks = lexer::lex(src.strip_prefix('\u{feff}').unwrap_or(&src)).map_err(fail)?; // BOM from Windows editors
         let uses = parser::uses(&toks).map_err(fail)?;
         for (u, line, col) in &uses {
             if STD.contains(&u.as_str()) || names.contains(u) {

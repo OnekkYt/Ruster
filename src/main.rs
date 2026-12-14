@@ -75,8 +75,9 @@ fn real_main() {
     let out = match out {
         Some(o) => o,
         None if run => std::env::temp_dir().join(format!("ruster_run_{}{exe}", std::process::id())).to_string_lossy().into_owned(),
-        None => match file.strip_suffix(".rus") {
-            Some(b) => format!("{b}{exe}"),
+        // `.RUS` too: Windows file names are case-insensitive
+        None => match file.len().checked_sub(4).filter(|&i| file.get(i..).is_some_and(|e| e.eq_ignore_ascii_case(".rus"))) {
+            Some(i) => format!("{}{exe}", &file[..i]),
             None => {
                 eprintln!("{}: expected a .rus file (or pass -o)", file);
                 exit(1)
@@ -89,7 +90,8 @@ fn real_main() {
         exit(1);
     }
     if run {
-        let status = std::process::Command::new(&out).status();
+        // "./" keeps a bare `-o name` from being looked up on PATH; joining an absolute path keeps it as is
+        let status = std::process::Command::new(std::path::Path::new(".").join(&out)).status();
         if !keep {
             let _ = std::fs::remove_file(&out);
         }
