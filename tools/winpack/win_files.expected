@@ -1,0 +1,6 @@
+written
+true
+read 11: hello
+world
+false
+error: ruster_missing.txt: file not found

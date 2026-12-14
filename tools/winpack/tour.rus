@@ -1,0 +1,55 @@
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Empty
+
+fn area(s: Shape) -> float:
+    match s:
+        Circle(r): return 3.0 * r * r
+        Rect(w, h): return w * h
+        Empty: return 0.0
+
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd: " + n.to_str())
+    return n / 2
+
+fn find(xs: list[str], s: str) -> int?:
+    for i in 0..xs.len():
+        if xs[i] == s:
+            return i
+    return none
+
+fn make_counter(start: int) -> fn() -> int:
+    var n = start
+    return fn() -> int:
+        n += 1
+        return n
+
+fn main():
+    print("Ruster tour")
+    var total = 0.0
+    for s in [Shape.Circle(r: 2.0), Shape.Rect(w: 1.5, h: 4.0), Shape.Empty]:
+        total += area(s)
+    print("total area " + total.to_str())
+    for n in [4, 7]:
+        match half(n):
+            ok h: print("half " + h.to_str())
+            err e: print("error: " + e.message)
+    let names = ["ann", "bob", "carol"]
+    if let i = find(names, "carol"):
+        print("carol at " + i.to_str())
+    match find(names, "zed"):
+        some i: print(i)
+        none: print("zed missing")
+    let counts: map[str, int] = {}
+    for w in "the cat and the dog and the bird".split(" "):
+        if counts.contains(w):
+            counts[w] += 1
+        else:
+            counts[w] = 1
+    print("the x" + counts["the"].to_str() + ", and x" + counts["and"].to_str())
+    let next = make_counter(10)
+    print(next())
+    print(next())
+    print("done")

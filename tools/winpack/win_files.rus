@@ -1,0 +1,15 @@
+use fs
+
+fn main():
+    let p = "ruster_win_test.txt"
+    match fs.write(p, "hello\nworld"):
+        ok: print("written")
+        err e: print("error: " + e.message)
+    print(fs.exists(p))
+    match fs.read(p):
+        ok t: print("read " + t.len().to_str() + ": " + t)
+        err e: print("error: " + e.message)
+    print(fs.exists("ruster_missing.txt"))
+    match fs.read("ruster_missing.txt"):
+        ok t: print(t)
+        err e: print("error: " + e.message)

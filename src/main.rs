@@ -1,7 +1,5 @@
 use ruster::codegen::Target;
 use ruster::{codegen, error::CompileError, lower, modules, types};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::process::exit;
 
 /// The checked program and its file names, or an error and the file it is in.
@@ -10,6 +8,25 @@ fn front(file: &str) -> Result<(ruster::ast::Program, Vec<String>), (String, Com
     types::check(&prog).map_err(|(i, e)| (files[i].clone(), e))?;
     Ok((prog, files))
 }
+
+#[cfg(unix)]
+fn chmod_exec(out: &str, target: Target) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match target {
+        Target::Linux => std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755)),
+        Target::Windows => Ok(()),
+    }
+}
+#[cfg(not(unix))]
+fn chmod_exec(_: &str, _: Target) -> std::io::Result<()> { Ok(()) }
+
+#[cfg(unix)]
+fn signal_of(s: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    s.signal().unwrap_or(0)
+}
+#[cfg(not(unix))]
+fn signal_of(_: &std::process::ExitStatus) -> i32 { 0 }
 
 fn main() {
     // Deeply nested sources recurse deeply in the parser and checker.
@@ -66,10 +83,7 @@ fn real_main() {
             }
         },
     };
-    let write = std::fs::write(&out, bin).and_then(|_| match target {
-        Target::Linux => std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)),
-        Target::Windows => Ok(()),
-    });
+    let write = std::fs::write(&out, bin).and_then(|_| chmod_exec(&out, target));
     if let Err(e) = write {
         eprintln!("{}: cannot write: {}", out, e);
         exit(1);
@@ -83,6 +97,6 @@ fn real_main() {
             eprintln!("{}: cannot run: {}", out, e);
             exit(1)
         });
-        exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+        exit(status.code().unwrap_or_else(|| 128 + signal_of(&status)));
     }
 }
