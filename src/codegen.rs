@@ -92,6 +92,8 @@ pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> {
             (va(pe::TEXT_RVA), va(l.rodata_rva), va(l.data_rva), Some(l))
         }
     };
+    // The object header packs a function address into 32 bits (runtime.rs `drop_addr`), so all code must sit below 4 GiB.
+    assert!(code_va + code_len as u64 <= 1 << 32, "code ends at {:#x}, above 4 GiB (compiler bug)", code_va + code_len as u64);
     for (n, off, func) in &m.rodata_funcs {
         let at = sym[n.as_str()].1 as usize + off;
         let t = *func_off.get(func.as_str()).unwrap_or_else(|| panic!("unknown function `{func}`"));

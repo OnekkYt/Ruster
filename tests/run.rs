@@ -502,7 +502,7 @@ mod pe_tests {
     use ruster::ir::{FnBuilder, Inst::*, Module};
     use std::process::Command;
 
-    const BASE: u64 = 0x1_4000_0000;
+    const BASE: u64 = 0x40_0000;
     fn u16at(b: &[u8], o: usize) -> u16 { u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) }
     fn u32at(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
     fn u64at(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
@@ -675,7 +675,8 @@ mod pe_tests {
         // from the entry on, the import call through ExitProcess's IAT slot
         let disp = pe.rip_target(c.imports[0].0) - (0x1000 + c.imports[0].0 as u32 + 4);
         let call = format!("call   *0x{disp:x}(%rip)        # 0x{:x}", BASE + slot(&pe, "ExitProcess") as u64);
-        let mut from_entry = d.lines().skip_while(|l| !l.starts_with(&format!("   {:x}:", BASE + pe.entry as u64)));
+        let entry = format!("{:x}:", BASE + pe.entry as u64);
+        let mut from_entry = d.lines().skip_while(|l| l.trim_start().split('\t').next() != Some(entry.as_str()));
         assert!(from_entry.any(|l| l.ends_with(&call)), "{call} not after the entry in {d}");
     }
 

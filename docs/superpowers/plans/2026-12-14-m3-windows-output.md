@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Every M1/M2 global constraint holds on both targets: same program output, same panic/compile-error formats, exit codes 1/101/102, `--leak-check`.
-- Windows: PE32+, `IMAGE_FILE_MACHINE_AMD64`, console subsystem (3), image base `0x140000000`, section alignment 0x1000, file alignment 0x200, imports from `kernel32.dll` only. No direct syscalls on Windows.
+- Windows: PE32+, `IMAGE_FILE_MACHINE_AMD64`, console subsystem (3), image base `0x400000`, section alignment 0x1000, file alignment 0x200, imports from `kernel32.dll` only. No direct syscalls on Windows.
 - Microsoft x64 calling convention for every import call: args in rcx, rdx, r8, r9, then stack; 32 bytes of shadow space; rsp 16-byte aligned at the `call`; rbx, rbp, rdi, rsi, r12–r15, xmm6–xmm15 are callee-saved.
 - Output is UTF-8: console code page set to 65001 at start-up; file paths converted UTF-8 → UTF-16 for `...W` calls.
 - Testing: Wine does not run in the build container. Each task checks PE structure with `objdump -x` / `objdump -d` (both understand PE) plus unit tests; real execution happens through the Windows test pack (Task 5) run by the user on their PC.

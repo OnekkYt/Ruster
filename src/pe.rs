@@ -1,7 +1,7 @@
 //! PE32+ console executable writer: `.text` (RX), `.rdata` (R: IAT, rodata, import directory), `.data` (RW, zero
 //! fill, omitted when empty). No relocations: the image must load at `IMAGE_BASE`.
 
-pub const IMAGE_BASE: u64 = 0x1_4000_0000;
+pub const IMAGE_BASE: u64 = 0x40_0000;
 pub const TEXT_RVA: u32 = 0x1000;
 const PAGE: u32 = 0x1000;
 const FILE_ALIGN: u32 = 0x200;
