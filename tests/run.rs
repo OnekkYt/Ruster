@@ -804,8 +804,10 @@ mod pe_tests {
     /// handler, exit); file functions only come with `fs`.
     #[test]
     fn hello_imports_only_what_it_needs() {
-        // VirtualFree: string drops (rt_dec -> rt_mem_free) are reachable, allocation is not
-        let want = ["AddVectoredExceptionHandler", "ExitProcess", "GetLastError", "GetStdHandle", "SetConsoleOutputCP", "SetThreadStackGuarantee", "VirtualFree", "WriteFile"];
+        // VirtualFree: string drops (rt_dec -> rt_mem_free) are reachable, allocation is not;
+        // TerminateProcess: the overflow handler's exit
+        let want = ["AddVectoredExceptionHandler", "ExitProcess", "GetLastError", "GetStdHandle", "SetConsoleCP", "SetConsoleOutputCP",
+            "SetThreadStackGuarantee", "TerminateProcess", "VirtualFree", "WriteFile"];
         assert_eq!(import_names("hello.rus"), want);
         let files = import_names("files.rus");
         for s in ["CreateFileW", "GetFileAttributesW", "ReadFile", "CloseHandle", "VirtualAlloc", "VirtualFree"] {

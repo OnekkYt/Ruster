@@ -152,7 +152,7 @@ fn os_free() -> Func {
     f.finish()
 }
 
-/// `name`(cpath) -> HANDLE or -errno: CreateFileW(path16, access, FILE_SHARE_READ, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL).
+/// `name`(cpath) -> HANDLE or -errno: CreateFileW(path16, access, share all, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL).
 /// CreateFileW on a directory fails with ERROR_ACCESS_DENIED, so directories are caught first, as Linux's EISDIR.
 fn os_open(name: &str, access: i64, disposition: i64) -> Func {
     let mut f = FnBuilder::new(name, 1);
@@ -174,7 +174,8 @@ fn os_open(name: &str, access: i64, disposition: i64) -> Func {
     let eisdir = k(&mut f, -21);
     f.push(Ret(Some(eisdir)));
     f.switch_to(create);
-    let (acc, share, disp, normal) = (k(&mut f, access), k(&mut f, 1), k(&mut f, disposition), k(&mut f, 0x80));
+    // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: files other processes hold open still open, as on Linux
+    let (acc, share, disp, normal) = (k(&mut f, access), k(&mut f, 7), k(&mut f, disposition), k(&mut f, 0x80));
     let h = imp(&mut f, "CreateFileW", vec![p, acc, share, zero, disp, normal, zero]);
     let (bad, ok, invalid) = (f.block(), f.block(), k(&mut f, -1));
     let failed = cmp(&mut f, Cond::E, h, invalid);
@@ -214,7 +215,7 @@ fn os_exists() -> Func {
 }
 
 /// Vectored exception handler (called by Windows, Microsoft x64) with EXCEPTION_POINTERS*: stack overflow
-/// (0xC00000FD) or access violation (0xC0000005) -> `panic: stack overflow`, exit 101; anything else is
+/// (0xC00000FD) or access violation (0xC0000005) -> `panic: stack overflow`, exit code 101; anything else is
 /// passed on (EXCEPTION_CONTINUE_SEARCH = 0).
 /// shortcut: every access violation is reported as stack overflow, as on Linux; tell them apart if compiler bugs start hiding behind it.
 fn overflow_handler() -> Func {
@@ -232,10 +233,11 @@ fn overflow_handler() -> Func {
     }
     f.push(Jump(pass));
     f.switch_to(fatal);
-    let (fd, msg, c) = (k(&mut f, 2), data(&mut f, "msg_stack_overflow"), k(&mut f, 101));
+    let (fd, msg, me, c) = (k(&mut f, 2), data(&mut f, "msg_stack_overflow"), k(&mut f, -1), k(&mut f, 101));
     f.push(Call(None, "rt_write".into(), vec![fd, msg]));
-    f.push(Call(None, "os_exit".into(), vec![c]));
-    f.push(Trap); // os_exit never returns
+    // TerminateProcess(GetCurrentProcess(), 101): unlike ExitProcess it runs no DLL detach code on the exhausted stack
+    f.push(CallImport(None, K32, "TerminateProcess", vec![me, c]));
+    f.push(Trap); // never returns
     f.switch_to(pass);
     let zero = k(&mut f, 0);
     f.push(Ret(Some(zero)));
@@ -244,11 +246,12 @@ fn overflow_handler() -> Func {
     f
 }
 
-/// os_init(): UTF-8 console output, 64 KiB of stack kept for the overflow handler, the handler itself.
+/// os_init(): UTF-8 console input and output, 64 KiB of stack kept for the overflow handler, the handler itself.
 fn os_init() -> Func {
     let mut f = FnBuilder::new("os_init", 0);
     let utf8 = k(&mut f, 65001);
     f.push(CallImport(None, K32, "SetConsoleOutputCP", vec![utf8]));
+    f.push(CallImport(None, K32, "SetConsoleCP", vec![utf8]));
     let (g, size) = (data(&mut f, "os_win_guarantee"), k(&mut f, 65536));
     f.push(Store(g, 0, size)); // a ULONG in/out parameter
     f.push(CallImport(None, K32, "SetThreadStackGuarantee", vec![g]));
