@@ -276,8 +276,8 @@ fn copy_alloc(f: &mut FnBuilder, x: V, vis: V, size: i64) -> V {
 /// Name of `copy#<t>(x, visited, weaks) -> copy` (generated on first use), which deep-copies borrowed
 /// `x` for `rt_copy`: immortal objects come back as they are, an object already in `visited` as its
 /// (inc'd) copy, so shared and cyclic graphs keep their shape.
-/// shortcut: recursive, so a very deep chain (~100k nested objects) overflows the stack; make it a
-/// worklist if that matters.
+/// shortcut: recursive, so a deep chain overflows the 8 MB stack at about 35k-50k nested objects
+/// (measured: a 35k-long enum chain, ~50k-node linked list); worklist needed before M6 spawn/channels.
 fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     let name = format!("copy#{t:?}");
     if !out.copies.insert(name.clone()) { return name; }
@@ -376,7 +376,7 @@ fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
                 f.push(Ret(Some(n)));
                 f.switch_to(next);
             }
-            f.push(Ret(Some(x))); // unreachable: every tag is a variant
+            f.push(Trap); // every tag is a variant: any other tag is a corrupt object
         }
     }
     out.funcs.push(f.finish());

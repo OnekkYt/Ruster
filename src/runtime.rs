@@ -738,8 +738,9 @@ fn pow10(f: &mut FnBuilder, kk: V) -> V {
 
 /// rt_float_to_str(bits) -> str: `nan`, `inf`, `-inf`, else 15 significant digits with trailing zeros
 /// trimmed: plain (`0.3`, `2.0`, `123456.789`) or `<d.ddd>e<exp>` when the exponent is >= 15 or < -5.
-/// shortcut: scaling by powers of ten rounds once or twice, so the 15th digit can be off by one for
-/// extreme magnitudes; switch to exact big-integer scaling if that ever matters.
+/// shortcut: scaling by powers of ten rounds once or twice, so the 15th digit can be off by one, for
+/// ordinary magnitudes too (~1.7% of random values; 0.7093239911970365 prints 0.709323991197037, not
+/// ...036); switch to exact big-integer scaling if that ever matters.
 fn rt_float_to_str() -> Func {
     let mut f = FnBuilder::new("rt_float_to_str", 1);
     let bits = f.param(0);

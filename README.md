@@ -48,6 +48,11 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
                 notes = text.split("\n")
         return notes
 
+## Limits
+
+- Calls work only on names: `fs[1]()` and `b.on_click(3)` are not supported; put the function in a local first (`let f = fs[1]` then `f()`).
+- A closure argument that spans several lines needs the call's closing `)` on its own line.
+
 ## Measured (hello world)
 
 - Binary size: 41601 bytes (the whole runtime is linked in; no dead-code removal yet)

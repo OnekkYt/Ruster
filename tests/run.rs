@@ -152,11 +152,19 @@ mod ir_tests {
             }
         };
         let _ = std::fs::remove_file(&path);
-        (r.status.code().unwrap_or(-1), r.stdout, r.stderr)
+        // Killed by a signal: minus the signal number.
+        (r.status.code().unwrap_or_else(|| -std::os::unix::process::ExitStatusExt::signal(&r.status).unwrap()), r.stdout, r.stderr)
     }
 
     fn module(funcs: Vec<ruster::ir::Func>) -> Module {
         Module { funcs, rodata: vec![], rodata_funcs: vec![], data: vec![] }
+    }
+
+    #[test]
+    fn ir_trap_kills_with_sigill() {
+        let mut s = FnBuilder::new("_start", 0);
+        s.push(Trap);
+        assert_eq!(run_elf(codegen::compile(&module(vec![s.finish()]), "_start")).0, -4);
     }
 
     #[test]

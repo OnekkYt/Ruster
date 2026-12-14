@@ -57,6 +57,8 @@ pub enum Inst {
     /// nonzero -> first
     Branch(V, BlockId, BlockId),
     Ret(Option<V>),
+    /// ud2: a state lowering guarantees cannot happen (the process dies with SIGILL)
+    Trap,
 }
 
 pub struct Func {

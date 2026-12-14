@@ -225,6 +225,7 @@ fn emit_inst(a: &mut Asm, inst: &Inst, fx: &mut Fixups, jumps: &mut Vec<(usize, 
             st(a, *d, Rax);
         }
         Inst::Jump(b) => jumps.push((a.jmp_rel32(), *b)),
+        Inst::Trap => a.ud2(),
         Inst::Branch(c, t, e) => {
             ld(a, Rax, *c);
             a.test_rr(Rax, Rax);
