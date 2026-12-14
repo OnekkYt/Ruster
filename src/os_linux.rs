@@ -1,5 +1,7 @@
-//! OS layer, Linux x86-64: the only module that issues raw syscalls. A Windows target provides the same `os_*` functions.
-//! Contract: fd 0/1/2 are stdin/stdout/stderr; results are a count/fd or -errno; `cpath` is a NUL-terminated UTF-8 buffer.
+//! OS layer, Linux x86-64: the only module that issues raw syscalls. os_windows.rs provides the same `os_*` functions.
+//! Contract (both targets): fd 0/1/2 are stdin/stdout/stderr; results are a count/fd or a negative Linux errno
+//! (2 ENOENT, 4 EINTR, 13 EACCES, 21 EISDIR, 22 EINVAL, 36 ENAMETOOLONG, ...), which fs.rs turns into messages;
+//! `cpath` is a NUL-terminated UTF-8 buffer.
 use crate::ir::{FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::{alloc_or_oom, data, k};
 

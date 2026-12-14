@@ -2,12 +2,13 @@
 use crate::ast::{BinOp as B, Expr, ExprKind, Pattern, Program, Stmt, StmtKind, TypeExpr, UnOp, WrapKind};
 use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::{call, count_loop, elem_at, k, load, lp};
+use crate::codegen::Target;
 use crate::types::Type;
 use crate::x86::Cond;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// `files`: source file names, indexed by a declaration's `file`; panics report them.
-pub fn lower(prog: &Program, files: &[String], leak_check: bool) -> Module {
+pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target) -> Module {
     let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
     m.rodata.push(("file_names".into(), files.iter().flat_map(|f| lp(f.as_bytes())).collect()));
     for (n, s) in [
@@ -85,7 +86,12 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool) -> Module {
         b.extend(lp(t.as_bytes()));
         m.rodata.push((format!("strlit_{i}"), b));
     }
-    crate::runtime::add_runtime(&mut m, leak_check);
+    crate::runtime::add_runtime(&mut m, leak_check, target);
+    // Windows imports only what the program can reach. shortcut: Linux keeps every runtime function so its
+    // output stays byte-identical to M2; prune it too when Linux output may change.
+    if target == Target::Windows {
+        crate::ir::retain_reachable(&mut m, "_start");
+    }
     m
 }
 

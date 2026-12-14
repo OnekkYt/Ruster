@@ -395,8 +395,55 @@ mod ir_tests {
         f.push(Ret(None));
         let mut m = module(vec![f.finish()]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
-        ruster::runtime::add_runtime(&mut m, leak_check);
+        ruster::runtime::add_runtime(&mut m, leak_check, codegen::Target::Linux);
         m
+    }
+
+    /// `rt_utf8_to_utf16` (the Windows path converter; target-independent IR) run on Linux: each NUL-terminated
+    /// input becomes NUL-terminated UTF-16LE in a fresh rt_mem_alloc block, or 0 (nothing left allocated) for invalid UTF-8.
+    #[test]
+    fn utf8_to_utf16() {
+        let valid = ["", "a", "\u{e9}", "\u{20ac}", "\u{1f600}", "\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}", "a\u{e9}\u{20ac}\u{1f600}z"];
+        let invalid: [&[u8]; 17] = [
+            b"\xff", b"\x80", b"a\xbfb", b"\xc3", b"\xc3(", b"\xc0\x80", b"\xc1\xbf", b"\xe0\x80\x80", b"\xe0\x9f\xbf", b"\xed\xa0\x80",
+            b"\xed\xbf\xbf", b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80", b"\xe2\x82", b"\xf0\x9f\x98", b"ok\xf8",
+        ];
+        let cases: Vec<(Vec<u8>, Option<Vec<u8>>)> = valid.iter()
+            .map(|s| (s.as_bytes().to_vec(), Some(s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect())))
+            .chain(invalid.iter().map(|b| (b.to_vec(), None)))
+            .collect();
+        let mut m = module(vec![]);
+        m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
+        m.rodata.push(("bang".into(), ruster::runtime::lp(b"!!")));
+        let mut f = FnBuilder::new("u_main", 0);
+        let mut want = vec![];
+        for (i, (input, out)) in cases.iter().enumerate() {
+            m.rodata.push((format!("in{i}"), input.iter().copied().chain([0]).collect()));
+            let (p, r, fd, n, bang) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());
+            let (ok, bad, next) = (f.block(), f.block(), f.block());
+            f.push(AddrData(p, format!("in{i}")));
+            f.push(Call(Some(r), "rt_utf8_to_utf16".into(), vec![p]));
+            f.push(Const(fd, 1));
+            f.push(Branch(r, ok, bad));
+            f.switch_to(ok);
+            f.push(Const(n, out.as_ref().map_or(2, |o| o.len() as i64)));
+            f.push(Call(None, "os_write".into(), vec![fd, r, n]));
+            f.push(Call(None, "rt_mem_free".into(), vec![r]));
+            f.push(Jump(next));
+            f.switch_to(bad);
+            f.push(AddrData(bang, "bang".into()));
+            f.push(Call(None, "rt_write".into(), vec![fd, bang]));
+            f.push(Jump(next));
+            f.switch_to(next);
+            want.extend(out.clone().unwrap_or(b"!!".to_vec()));
+        }
+        f.push(Ret(None));
+        m.funcs.push(f.finish());
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux);
+        m.funcs.push(ruster::os_windows::rt_utf8_to_utf16());
+        let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(out, want);
     }
 
     #[test]
@@ -443,7 +490,7 @@ mod ir_tests {
         f.push(Ret(None));
         let mut m = module(vec![f.finish(), d.finish()]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
-        ruster::runtime::add_runtime(&mut m, true);
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux);
         let (code, _, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
     }
@@ -513,6 +560,7 @@ mod pe_tests {
         let dllch = u16at(&bin, o + 70);
         assert_eq!(dllch & 0x40, 0, "no DYNAMIC_BASE: there are no relocations");
         assert_eq!(dllch & 0x100, 0x100, "NX_COMPAT");
+        assert_eq!(dllch & 0x8000, 0x8000, "TERMINAL_SERVER_AWARE");
         assert_eq!((u64at(&bin, o + 72), u64at(&bin, o + 80)), (8 << 20, 64 << 10), "stack reserve/commit");
         assert_eq!(u32at(&bin, o + 108), 16, "NumberOfRvaAndSizes");
         let dir = |i: usize| (u32at(&bin, o + 112 + 8 * i), u32at(&bin, o + 116 + 8 * i));
@@ -554,6 +602,7 @@ mod pe_tests {
             }
             let (ilt, name, first) = (desc[0], desc[3], desc[4]);
             assert!(ilt != 0 && first >= iat && first < iat + iat_size);
+            assert_eq!(ilt % 8, 0, "ILT 8-aligned");
             let mut syms = vec![];
             for k in 0.. {
                 let (l, a) = (u64at(&pe.bin, pe.off(ilt + 8 * k, 8)), u64at(&pe.bin, pe.off(first + 8 * k, 8)));
@@ -697,6 +746,92 @@ mod pe_tests {
         assert_eq!(got, [("a.dll", vec![("x", l.iat[0][0]), ("yy", l.iat[0][1])]), ("bb.dll", vec![("z", l.iat[1][0])])]);
         assert_eq!((l.rodata_rva % 16, &pe.bin[pe.off(l.rodata_rva, 5)..][..5]), (0, &rodata[..]));
         assert_eq!((pe.section(".data").rva, pe.entry), (l.data_rva, 0x1001));
+    }
+
+    /// Instructions of `objdump -d` output (continuation lines holding only bytes dropped).
+    fn insns(d: &str) -> Vec<&str> { d.lines().filter_map(|l| l.split('\t').nth(2)).collect() }
+
+    /// Every `call *disp(%rip)` (an import call) comes right after `and $-16,%rsp`, `sub $n,%rsp` (n a multiple
+    /// of 16, at least the 32 bytes of shadow space) and argument `mov`s, so rsp is 16-aligned at the call
+    /// whatever rsp was on entry (Windows enters `_start` with rsp = 8 mod 16). Returns the number of import calls.
+    fn import_calls_aligned(d: &str) -> usize {
+        let ins = insns(d);
+        let mut n = 0;
+        for (i, x) in ins.iter().enumerate().filter(|(_, x)| x.starts_with("call   *") && x.contains("(%rip)")) {
+            let at = ins[..i].iter().rposition(|y| *y == "and    $0xfffffffffffffff0,%rsp").unwrap_or_else(|| panic!("{x}: no realignment"));
+            let sub = ins[at + 1].strip_prefix("sub    $0x").and_then(|y| y.strip_suffix(",%rsp")).unwrap_or_else(|| panic!("{x}: {}", ins[at + 1]));
+            let sub = u64::from_str_radix(sub, 16).unwrap();
+            assert!(sub % 16 == 0 && sub >= 32, "{x}: sub {sub}");
+            assert!(ins[at + 2..i].iter().all(|y| y.starts_with("mov ")), "{x}: {:?}", &ins[at + 2..i]);
+            n += 1;
+        }
+        n
+    }
+
+    fn build_windows(p: &std::path::Path) -> Vec<u8> {
+        let out = super::unique_out(p).with_extension("exe");
+        let r = super::ruster(&["build", "--target", "windows", p.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+        assert_eq!(r.status.code(), Some(0), "{}: {}", p.display(), String::from_utf8_lossy(&r.stderr));
+        let bin = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        bin
+    }
+
+    /// `ruster build --target windows` on every test program: a well-formed PE (strict walk and `objdump -x`),
+    /// kernel32 imports only, every import call 16-aligned.
+    #[test]
+    fn programs_build_for_windows() {
+        for p in super::rus_files("programs").into_iter().chain(super::rus_files("panics")) {
+            let bin = build_windows(&p);
+            let pe = parse(bin.clone());
+            assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"), "{}: {:?}", p.display(), pe.imports);
+            let path = tmp_exe(&format!("{}.exe", p.file_stem().unwrap().to_string_lossy()), &bin);
+            let (x, d) = (objdump("-x", &path), objdump("-d", &path));
+            let _ = std::fs::remove_file(&path);
+            assert!(x.contains("file format pei-x86-64"), "{}: {x}", p.display());
+            assert!(import_calls_aligned(&d) > 0, "{}", p.display());
+        }
+    }
+
+    fn import_names(p: &str) -> Vec<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs").join(p);
+        let mut v: Vec<String> = parse(build_windows(&path)).imports.into_iter().flat_map(|(_, s)| s).map(|(n, _)| n).collect();
+        v.sort();
+        v
+    }
+
+    /// hello imports what printing needs plus the start-up set (console code page, stack guarantee, overflow
+    /// handler, exit); file functions only come with `fs`.
+    #[test]
+    fn hello_imports_only_what_it_needs() {
+        // VirtualFree: string drops (rt_dec -> rt_mem_free) are reachable, allocation is not
+        let want = ["AddVectoredExceptionHandler", "ExitProcess", "GetLastError", "GetStdHandle", "SetConsoleOutputCP", "SetThreadStackGuarantee", "VirtualFree", "WriteFile"];
+        assert_eq!(import_names("hello.rus"), want);
+        let files = import_names("files.rus");
+        for s in ["CreateFileW", "GetFileAttributesW", "ReadFile", "CloseHandle", "VirtualAlloc", "VirtualFree"] {
+            assert!(files.contains(&s.to_string()), "files.rus lacks {s}: {files:?}");
+        }
+    }
+
+    #[test]
+    fn run_windows_target_is_refused_here() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/hello.rus");
+        let r = super::ruster(&["run", "--target", "windows", p.to_str().unwrap()]);
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(1), "cannot run a Windows program here; use build\n"));
+    }
+
+    /// Without `-o`, a Windows build writes `<stem>.exe` next to the source.
+    #[test]
+    fn windows_output_name() {
+        let dir = std::env::temp_dir().join(format!("ruster_winname_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("prog.rus");
+        std::fs::write(&src, "fn main():\n    print(1)\n").unwrap();
+        let r = super::ruster(&["build", "--target", "windows", src.to_str().unwrap()]);
+        let exe = std::fs::read(dir.join("prog.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r.status.code(), Some(0), "{}", String::from_utf8_lossy(&r.stderr));
+        parse(exe.expect("prog.exe written"));
     }
 }
 

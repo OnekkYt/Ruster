@@ -9,6 +9,7 @@ pub mod lower;
 pub mod map;
 pub mod modules;
 pub mod os_linux;
+pub mod os_windows;
 pub mod parser;
 pub mod pe;
 pub mod runtime;

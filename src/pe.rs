@@ -22,7 +22,7 @@ fn rdata(rva: u32, rodata: &[u8], imports: &[(&str, Vec<&str>)]) -> (Vec<u8>, us
     let thunks: usize = imports.iter().map(|(_, s)| s.len() + 1).sum();
     let ro_off = (thunks * 8).next_multiple_of(16);
     let idir = (ro_off + rodata.len()).next_multiple_of(8);
-    let ilt = idir + 20 * (imports.len() + 1);
+    let ilt = (idir + 20 * (imports.len() + 1)).next_multiple_of(8);
     let mut o = vec![0u8; ilt + thunks * 8];
     o[ro_off..ro_off + rodata.len()].copy_from_slice(rodata);
     let mut k = 0; // thunk index, shared by the IAT and the ILT
@@ -97,7 +97,7 @@ pub fn write(code: &[u8], rodata: &[u8], data_size: u64, entry_off: usize, impor
     for v in [6u16, 0, 0, 0, 6, 0] { w16(&mut o, v); } // OS, image, subsystem versions
     for v in [0, image, headers, 0] { w32(&mut o, v); } // Win32VersionValue, SizeOfImage, SizeOfHeaders, CheckSum
     w16(&mut o, 3); // console subsystem
-    w16(&mut o, 0x100); // NX_COMPAT; no DYNAMIC_BASE (no relocations)
+    w16(&mut o, 0x8100); // TERMINAL_SERVER_AWARE | NX_COMPAT; no DYNAMIC_BASE (no relocations)
     for v in [8 << 20, 64 << 10, 1 << 20, 4 << 10] { w64(&mut o, v); } // stack reserve/commit, heap reserve/commit
     w32(&mut o, 0); // LoaderFlags
     w32(&mut o, 16);

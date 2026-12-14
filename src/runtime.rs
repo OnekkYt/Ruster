@@ -1,5 +1,6 @@
 //! Runtime helpers, built as IR functions and appended to the user's module.
 use crate::ir::{BinOp, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
+use crate::codegen::Target;
 use crate::x86::Cond;
 
 /// Length-prefixed rodata blob: 8-byte little-endian length, then the bytes.
@@ -1475,7 +1476,7 @@ fn rt_list_contains() -> Func {
     f.finish()
 }
 
-pub fn add_runtime(m: &mut Module, leak_check: bool) {
+pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target) {
     let mut s = FnBuilder::new("_start", 0);
     s.push(Call(None, "os_init".into(), vec![]));
     s.push(Call(None, "u_main".into(), vec![]));
@@ -1507,7 +1508,10 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     ]);
     crate::map::add_map_runtime(m);
     crate::fs::add_fs_runtime(m);
-    crate::os_linux::add_os_linux(m);
+    match target {
+        Target::Linux => crate::os_linux::add_os_linux(m),
+        Target::Windows => crate::os_windows::add_os_windows(m),
+    }
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
     m.rodata.push(("opt_none".into(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));
     // The one shared `ok` of every `-> !` function: immortal, tag 0, no payload.
@@ -1534,8 +1538,10 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     }
     m.data.push(("numbuf".into(), 40));
     m.data.push(("fltbuf".into(), 64));
-    m.data.push(("sigaltstack_buf".into(), 24));
-    m.data.push(("sigaction_buf".into(), 32));
+    if target == Target::Linux {
+        m.data.push(("sigaltstack_buf".into(), 24));
+        m.data.push(("sigaction_buf".into(), 32));
+    }
     m.data.push(("free_lists".into(), 8 * (SMALL_MAX as u64 / 16 + 1)));
     for n in ["chunk_ptr", "chunk_end", "pending", "freeing", "live_objects"] {
         m.data.push((n.into(), 8));

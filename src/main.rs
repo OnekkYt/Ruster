@@ -1,3 +1,4 @@
+use ruster::codegen::Target;
 use ruster::{codegen, error::CompileError, lower, modules, types};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -18,21 +19,32 @@ fn main() {
 fn real_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: ruster build|run <file.rus> [-o <out>] [--leak-check]");
+        eprintln!("usage: ruster build|run <file.rus> [-o <out>] [--leak-check] [--target windows|linux]");
         exit(2)
     };
     let Some(cmd) = args.first().map(|c| c.as_str()).filter(|c| *c == "build" || *c == "run") else { usage() };
-    let (mut file, mut out, mut leak) = (None, None, false);
+    let host = if cfg!(windows) { Target::Windows } else { Target::Linux };
+    let (mut file, mut out, mut leak, mut target) = (None, None, false, host);
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--leak-check" => leak = true,
             "-o" => out = Some(it.next().unwrap_or_else(|| usage()).clone()),
+            "--target" => target = match it.next().map(|t| t.as_str()) {
+                Some("windows") => Target::Windows,
+                Some("linux") => Target::Linux,
+                _ => usage(),
+            },
             f if file.is_none() => file = Some(f.to_string()),
             _ => usage(),
         }
     }
     let Some(file) = file else { usage() };
+    let run = cmd == "run";
+    if run && target != host {
+        eprintln!("cannot run a {} program here; use build", if target == Target::Windows { "Windows" } else { "Linux" });
+        exit(1);
+    }
     let (prog, files) = front(&file).unwrap_or_else(|(f, e)| {
         match e.line {
             0 => eprintln!("{}: {}", f, e.msg), // not about a position, e.g. an unreadable file
@@ -40,22 +52,24 @@ fn real_main() {
         }
         exit(1)
     });
-    let bin = codegen::compile(&lower::lower(&prog, &files, leak), "_start", codegen::Target::Linux);
-    let run = cmd == "run";
+    let bin = codegen::compile(&lower::lower(&prog, &files, leak, target), "_start", target);
+    let exe = if target == Target::Windows { ".exe" } else { "" };
     let keep = out.is_some();
     let out = match out {
         Some(o) => o,
-        None if run => std::env::temp_dir().join(format!("ruster_run_{}", std::process::id())).to_string_lossy().into_owned(),
+        None if run => std::env::temp_dir().join(format!("ruster_run_{}{exe}", std::process::id())).to_string_lossy().into_owned(),
         None => match file.strip_suffix(".rus") {
-            Some(b) => b.to_string(),
+            Some(b) => format!("{b}{exe}"),
             None => {
                 eprintln!("{}: expected a .rus file (or pass -o)", file);
                 exit(1)
             }
         },
     };
-    let write = std::fs::write(&out, bin)
-        .and_then(|_| std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)));
+    let write = std::fs::write(&out, bin).and_then(|_| match target {
+        Target::Linux => std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)),
+        Target::Windows => Ok(()),
+    });
     if let Err(e) = write {
         eprintln!("{}: cannot write: {}", out, e);
         exit(1);

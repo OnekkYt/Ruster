@@ -106,3 +106,19 @@ impl FnBuilder {
         Func { name: self.name, params: (0..self.nparams).collect(), blocks: self.blocks, nvregs: self.nvregs, abi: Abi::Internal }
     }
 }
+
+/// Drop the functions `entry` cannot reach through calls, function addresses or rodata function addresses.
+pub fn retain_reachable(m: &mut Module, entry: &str) {
+    let by_name: std::collections::HashMap<&str, &Func> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut todo: Vec<&str> = m.rodata_funcs.iter().map(|(_, _, f)| f.as_str()).chain([entry]).collect();
+    let mut live: std::collections::HashSet<&str> = todo.iter().copied().collect();
+    while let Some(n) = todo.pop() {
+        for inst in by_name.get(n).into_iter().flat_map(|f| f.blocks.iter().flatten()) {
+            if let Inst::Call(_, t, _) | Inst::AddrFunc(_, t) = inst {
+                if live.insert(t) { todo.push(t) }
+            }
+        }
+    }
+    let live: std::collections::HashSet<String> = live.into_iter().map(String::from).collect();
+    m.funcs.retain(|f| live.contains(&f.name));
+}
