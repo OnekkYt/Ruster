@@ -67,7 +67,7 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool) -> Module {
         let func = Cx::new(prog, &mut out, &u, f.file as u32, 0, &f.params, &f.ret, &f.body).func(&f.body);
         m.funcs.push(func);
         // `f` used as a value: an immortal closure whose code ignores the closure arg and calls `f`.
-        // Generated symbols built from user names join the parts with `#`, which no name can contain, so they never clash.
+        // Other symbols built from user names (`clo#f`, `drop#S`, `enum#E#V`, ...) use `#`, which no name contains: no clashes.
         let (n, wrapper, clo) = (f.params.len() as u32, format!("u_{}#clo", f.name), format!("clo#{}", f.name));
         let mut w = FnBuilder::new(&wrapper, n + 1);
         let args = (1..=n).map(|i| w.param(i)).collect();
@@ -277,7 +277,7 @@ fn copy_alloc(f: &mut FnBuilder, x: V, vis: V, size: i64) -> V {
 /// `x` for `rt_copy`: immortal objects come back as they are, an object already in `visited` as its
 /// (inc'd) copy, so shared and cyclic graphs keep their shape.
 /// shortcut: recursive, so a deep chain overflows the 8 MB stack at about 35k-50k nested objects
-/// (measured: a 35k-long enum chain, ~50k-node linked list); worklist needed before M6 spawn/channels.
+/// (a 35k-long enum chain overflows here; the M2 review saw ~50k list nodes); worklist needed before M6 spawn/channels.
 fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     let name = format!("copy#{t:?}");
     if !out.copies.insert(name.clone()) { return name; }
