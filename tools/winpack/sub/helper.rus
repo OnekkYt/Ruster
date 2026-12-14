@@ -1,0 +1,2 @@
+fn greet(who: str) -> str:
+    return "hello from " + who

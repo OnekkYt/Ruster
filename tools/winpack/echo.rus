@@ -1,0 +1,11 @@
+use io
+
+# Echoes each typed line with its UTF-8 byte count until an empty line (or end of input).
+fn main():
+    while true:
+        match io.read_line():
+            some l:
+                if l.len() == 0:
+                    break
+                print("you typed: " + l + " (" + l.len().to_str() + " bytes)")
+            none: break
