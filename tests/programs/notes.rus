@@ -1,0 +1,75 @@
+# Notes: a small to-do file editor. Commands come from stdin, the list lives in a file.
+use fs
+use io
+
+enum Cmd:
+    Add(text: str)
+    Del(n: int)
+    List
+    Quit
+    Bad(line: str)
+
+fn parse(line: str) -> Cmd:
+    if line == "list":
+        return Cmd.List
+    if line == "quit":
+        return Cmd.Quit
+    if let sp = line.find(" "):
+        let word = line.slice(0, sp)
+        let rest = line.slice(sp + 1, line.len())
+        if word == "add":
+            return Cmd.Add(text: rest)
+        if word == "del":
+            if let n = rest.to_int():
+                return Cmd.Del(n: n)
+    return Cmd.Bad(line: line)
+
+fn load(path: str) -> list[str]!:
+    var notes: list[str] = []
+    if fs.exists(path):
+        let text = try fs.read(path)
+        if text.len() > 0:
+            notes = text.split("\n")
+    return notes
+
+fn save(path: str, notes: list[str]) -> !:
+    try fs.write(path, notes.join("\n"))
+
+fn edit(path: str, start: list[str]) -> !:
+    var notes = copy(start)               # edit our own list, not the caller's
+    let show = fn():                      # captures `notes`: sees every change
+        for i in 0..notes.len():
+            print((i + 1).to_str() + ". " + notes[i])
+    var done = false
+    while not done:
+        match io.read_line():
+            none: done = true
+            some line:
+                match parse(line):
+                    Add(text): notes.push(text)
+                    Del(n):
+                        if n < 1 or n > notes.len():
+                            print("no note " + n.to_str())
+                        else:
+                            var kept = notes.slice(0, n - 1)
+                            for rest in notes.slice(n, notes.len()):
+                                kept.push(rest)
+                            notes = kept
+                    List: show()
+                    Quit: done = true
+                    Bad(l): print("unknown command: " + l)
+    try save(path, notes)
+    print("saved " + notes.len().to_str() + " notes")
+    show()
+
+fn main():
+    let path = "/tmp/ruster_notes_test.txt"
+    match fs.write(path, "buy milk\ncall mom"):  # start from the same file every run
+        ok: print("reset " + path)
+        err e: print("cannot reset: " + e.message)
+    match load(path):
+        ok notes:
+            match edit(path, notes):
+                ok: print(fs.read(path).unwrap())
+                err e: print("cannot save: " + e.message)
+        err e: print("cannot read: " + e.message)

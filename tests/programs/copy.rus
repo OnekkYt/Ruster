@@ -1,0 +1,110 @@
+struct Point:
+    x: int
+    y: int
+
+struct Node:
+    name: str
+    kids: list[Node]
+    weak parent: Node
+
+enum Shape:
+    Circle(r: float)
+    Group(parts: list[Shape])
+    Empty
+
+fn leaf(name: str) -> Node:
+    let kids: list[Node] = []
+    return Node(name: name, kids: kids, parent: none)
+
+fn parent_name(n: Node) -> str:
+    if let p = n.parent:
+        return p.name
+    return "none"
+
+fn count(s: Shape) -> int:
+    match s:
+        Group(parts):
+            var n = 0
+            for p in parts:
+                n += count(p)
+            return n
+        _: return 1
+
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd")
+    return n / 2
+
+fn main():
+    # plain values come back as they are
+    print(copy(5) + copy(2))
+    print(copy("text"))
+    let double = fn(n: int) -> int: return n * 2
+    let d2 = copy(double)
+    print(d2(21))
+
+    # a copied list, struct and map change on their own
+    let xs = [1, 2, 3]
+    let ys = copy(xs)
+    ys.push(4)
+    ys[0] = 10
+    print(xs.len().to_str() + " " + xs[0].to_str() + " | " + ys.len().to_str() + " " + ys[0].to_str())
+    let p = Point(x: 1, y: 2)
+    let q = copy(p)
+    q.x = 7
+    print(p.x.to_str() + " " + q.x.to_str())
+    let m: map[str, list[int]] = {"a": [1], "b": [2]}
+    let m2 = copy(m)
+    m2["a"].push(5)
+    m2["c"] = [3]
+    print(m["a"].len().to_str() + " " + m.len().to_str() + " | " + m2["a"].len().to_str() + " " + m2.len().to_str())
+    for k in m2:
+        print(k)
+
+    # the same struct twice copies to one new struct, used twice
+    let pts = [p, p]
+    let pts2 = copy(pts)
+    pts2[0].y = 9
+    print(pts2[1].y.to_str() + " " + p.y.to_str())
+
+    # a parent/child cycle through a weak field keeps its shape
+    let root = leaf("root")
+    for i in 0..3:
+        let c = leaf("kid" + i.to_str())
+        c.parent = root
+        root.kids.push(c)
+    let root2 = copy(root)
+    root2.name = "root2"
+    print(parent_name(root2.kids[0]) + " " + parent_name(root.kids[0]))
+    # the copied child sees the copied parent even when the child is copied first
+    let pair = [root.kids[1], root]
+    let pair2 = copy(pair)
+    pair2[1].name = "pair"
+    print(parent_name(pair2[0]))
+    # a weak target that is not copied stays the original
+    let kid2 = copy(root.kids[2])
+    print(parent_name(kid2))
+    root.kids[2].name = "changed"
+    print(kid2.name)
+
+    # enums, optionals, results and errors
+    let g = Shape.Group(parts: [Shape.Circle(r: 1.0), Shape.Empty, Shape.Group(parts: [Shape.Empty])])
+    let g2 = copy(g)
+    match g2:
+        Group(parts): parts.push(Shape.Empty)
+        _: print("?")
+    print(count(g).to_str() + " " + count(g2).to_str())
+    let o: list[int]? = [1]
+    let o2 = copy(o)
+    if let l = o2:
+        l.push(2)
+    print(o.unwrap().len().to_str() + " " + o2.unwrap().len().to_str())
+    let none_list: list[int]? = none
+    match copy(none_list):
+        some l: print("some")
+        none: print("none")
+    match copy(half(3)):
+        ok v: print(v)
+        err e: print(e.message)
+    print(copy(half(8)).unwrap())
+    print(copy(error("boom")).message)

@@ -519,6 +519,59 @@ fn rt_weak_get() -> Func {
     f.finish()
 }
 
+/// Loop i = 0, step, 2 * step, ... while i < n, running `body(f, i)`; continues after the loop.
+pub(crate) fn count_loop(f: &mut FnBuilder, n: V, step: i64, mut body: impl FnMut(&mut FnBuilder, V)) {
+    let (head, bod, done) = (f.block(), f.block(), f.block());
+    let (i, zero, st) = (f.vreg(), k(f, 0), k(f, step));
+    f.push(Copy(i, zero));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(f, Cond::L, i, n);
+    f.push(Branch(more, bod, done));
+    f.switch_to(bod);
+    body(f, i);
+    f.push(Bin(BinOp::Add, i, i, st));
+    f.push(Jump(head));
+    f.switch_to(done);
+}
+
+/// Address of element i of list l (no bounds check).
+pub(crate) fn elem_at(f: &mut FnBuilder, l: V, i: V) -> V {
+    let (buf, three) = (load(f, l, 32), k(f, 3));
+    let off = bin(f, BinOp::Shl, i, three);
+    bin(f, BinOp::Add, buf, off)
+}
+
+/// rt_copy(x, copy_fn) -> deep copy of x (borrowed). `copy_fn(x, visited, weaks)` is the generated
+/// `copy_<type>` (see lower.rs): `visited` maps original addresses to their copies (raw, not owned), and
+/// `weaks` collects (copy, offset, original target) of each copied weak field, all pointing at the
+/// original target. Once everything is copied, a target that was copied too is swapped for its copy.
+fn rt_copy() -> Func {
+    let mut f = FnBuilder::new("rt_copy", 2);
+    let zero = k(&mut f, 0);
+    let vis = call(&mut f, "rt_map_new", vec![zero]); // int keys, plain values
+    let weaks = call(&mut f, "rt_list_new", vec![zero, zero]);
+    let r = f.vreg();
+    f.push(CallInd(Some(r), f.param(1), vec![f.param(0), vis, weaks]));
+    let n = load(&mut f, weaks, 16);
+    count_loop(&mut f, n, 3, |f, i| {
+        let a = elem_at(f, weaks, i);
+        let (o, off, t) = (load(f, a, 0), load(f, a, 8), load(f, a, 16));
+        let (hit, miss) = (f.block(), f.block());
+        let slot = call(f, "rt_map_slot", vec![vis, t]);
+        f.push(Branch(slot, hit, miss));
+        f.switch_to(hit);
+        let c = load(f, slot, 0);
+        f.push(Call(None, "rt_weak_set".into(), vec![o, off, c]));
+        f.push(Jump(miss));
+        f.switch_to(miss);
+    });
+    f.push(Call(None, "rt_dec".into(), vec![vis]));
+    f.push(Call(None, "rt_dec".into(), vec![weaks]));
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
 // ---- strings: header, [16] len, [24..] bytes ----
 
 /// rt_memcpy(dst, src, n): copy n bytes.
@@ -1490,7 +1543,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     m.funcs.extend([
         s.finish(), rt_oom(), rt_overflow_handler(), rt_sigreturn_stub(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
-        rt_weak_set(), rt_weak_dec(), rt_weak_get(),
+        rt_weak_set(), rt_weak_dec(), rt_weak_get(), rt_copy(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(), rt_drop_payload(), drop_slot16("rt_error_drop"), drop_slot16("rt_box_drop_ref"),

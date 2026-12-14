@@ -144,7 +144,7 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
     for f in &prog.fns {
         c.file = f.file;
         let short = &f.name[prefix_of(&f.name).len()..];
-        if short == "print" || short == "error" {
+        if short == "print" || short == "error" || short == "copy" {
             return err(f.line, f.col, format!("'{}' is a built-in function", short));
         }
         if c.fns.contains_key(f.name.as_str()) {
@@ -637,6 +637,14 @@ impl<'a> C<'a> {
                 } else if name == "error" {
                     self.args(&[Type::Str], args, l, c)?;
                     Type::Error
+                } else if name == "copy" {
+                    if args.len() != 1 {
+                        return err(l, c, arg_count(1, args.len()));
+                    }
+                    match self.expr(&args[0], expect)? {
+                        Type::Void => return err(args[0].line, args[0].col, "cannot use a void value"),
+                        t => t,
+                    }
                 } else if let Some((ps, ret)) = crate::fs::signature(name) {
                     self.args(&ps, args, l, c)?;
                     ret

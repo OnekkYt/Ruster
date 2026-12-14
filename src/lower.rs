@@ -1,7 +1,7 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
 use crate::ast::{BinOp as B, Expr, ExprKind, Pattern, Program, Stmt, StmtKind, TypeExpr, UnOp, WrapKind};
 use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::lp;
+use crate::runtime::{call, count_loop, elem_at, k, load, lp};
 use crate::types::Type;
 use crate::x86::Cond;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -207,6 +207,8 @@ struct Out {
     funcs: Vec<Func>,
     /// Closures made so far; closure k is `closure_<k>`.
     closures: usize,
+    /// `copy_<type>` fns generated so far (their bodies are in `funcs`).
+    copies: HashSet<String>,
 }
 
 /// Struct objects: header, then 8 bytes per field in declaration order.
@@ -243,6 +245,142 @@ fn variant_ref_fields(prog: &Program, ei: usize, vi: usize) -> Vec<i32> {
 
 fn enum_has_refs(prog: &Program, ei: usize) -> bool {
     (0..prog.enums[ei].variants.len()).any(|vi| !variant_ref_fields(prog, ei, vi).is_empty())
+}
+
+/// Whether `copy(x)` duplicates values of type `t`: refs, but not the immutable str or shared closures.
+fn deep_copied(t: &Type) -> bool {
+    t.is_ref() && !matches!(t, Type::Str | Type::Fn(..))
+}
+
+/// Copy of borrowed value `v` of type `t` for a new object's slot (owned): plain values as they are,
+/// str and closures shared, the rest through `copy_<t>`.
+fn copy_val(f: &mut FnBuilder, prog: &Program, out: &mut Out, t: &Type, v: V, vis: V, weaks: V) -> V {
+    if !deep_copied(t) {
+        if t.is_ref() { f.push(Call(None, "rt_inc".into(), vec![v])); }
+        return v;
+    }
+    let name = copy_fn(prog, out, t);
+    call(f, &name, vec![v, vis, weaks])
+}
+
+/// New object of `size` bytes with `x`'s drop fn (not its weak count), recorded in `vis` as x's copy.
+fn copy_alloc(f: &mut FnBuilder, x: V, vis: V, size: i64) -> V {
+    let (w, mask, size) = (load(f, x, 8), k(f, 0xffff_ffff), k(f, size));
+    let drop = f.vreg();
+    f.push(Bin(BinOp::And, drop, w, mask));
+    let n = call(f, "rt_alloc", vec![size, drop]);
+    f.push(Call(None, "rt_map_insert".into(), vec![vis, x, n])); // before the fields: a cycle finds it
+    n
+}
+
+/// Name of `copy_<t>(x, visited, weaks) -> copy` (generated on first use), which deep-copies borrowed
+/// `x` for `rt_copy`: immortal objects come back as they are, an object already in `visited` as its
+/// (inc'd) copy, so shared and cyclic graphs keep their shape.
+/// shortcut: recursive, so a very deep chain (~100k nested objects) overflows the stack; make it a
+/// worklist if that matters.
+fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
+    let name = format!("copy_{t:?}");
+    if !out.copies.insert(name.clone()) { return name; }
+    let mut f = FnBuilder::new(&name, 3);
+    let (x, vis, weaks) = (f.param(0), f.param(1), f.param(2));
+    let (imm, mortal, seen, fresh) = (f.block(), f.block(), f.block(), f.block());
+    let (rc, zero) = (load(&mut f, x, 0), k(&mut f, 0));
+    let c = f.vreg();
+    f.push(Cmp(Cond::L, c, rc, zero));
+    f.push(Branch(c, imm, mortal));
+    f.switch_to(imm);
+    f.push(Ret(Some(x)));
+    f.switch_to(mortal);
+    let slot = call(&mut f, "rt_map_slot", vec![vis, x]);
+    f.push(Branch(slot, seen, fresh));
+    f.switch_to(seen);
+    let n = load(&mut f, slot, 0);
+    f.push(Call(None, "rt_inc".into(), vec![n]));
+    f.push(Ret(Some(n)));
+    f.switch_to(fresh);
+    let resolve = |t| crate::types::resolve(prog, t).expect("checker resolved field types");
+    match t {
+        Type::List(et) => {
+            let (len, refs) = (load(&mut f, x, 16), k(&mut f, et.is_ref() as i64));
+            let n = call(&mut f, "rt_list_new", vec![len, refs]);
+            f.push(Call(None, "rt_map_insert".into(), vec![vis, x, n]));
+            count_loop(&mut f, len, 1, |f, i| {
+                let a = elem_at(f, x, i);
+                let e = load(f, a, 0);
+                let c = copy_val(f, prog, out, et, e, vis, weaks);
+                f.push(Call(None, "rt_list_push".into(), vec![n, c]));
+            });
+            f.push(Ret(Some(n)));
+        }
+        Type::Map(kt, vt) => {
+            let flags = load(&mut f, x, 16);
+            let n = call(&mut f, "rt_map_new", vec![flags]);
+            f.push(Call(None, "rt_map_insert".into(), vec![vis, x, n]));
+            let keys = call(&mut f, "rt_map_keys", vec![x]); // in insertion order
+            let len = load(&mut f, keys, 16);
+            count_loop(&mut f, len, 1, |f, i| {
+                let a = elem_at(f, keys, i);
+                let key = load(f, a, 0);
+                let slot = call(f, "rt_map_slot", vec![x, key]);
+                let v = load(f, slot, 0);
+                let c = copy_val(f, prog, out, vt, v, vis, weaks);
+                if kt.is_ref() { f.push(Call(None, "rt_inc".into(), vec![key])); } // str keys are shared
+                f.push(Call(None, "rt_map_insert".into(), vec![n, key, c]));
+            });
+            f.push(Call(None, "rt_dec".into(), vec![keys]));
+            f.push(Ret(Some(n)));
+        }
+        Type::Struct(_) | Type::Error => {
+            let fields: Vec<(Type, bool)> = match t {
+                Type::Struct(si) => prog.structs[*si].fields.iter().map(|(_, ft, w)| (resolve(ft), *w)).collect(),
+                _ => vec![(Type::Str, false)], // the message
+            };
+            let n = copy_alloc(&mut f, x, vis, 16 + 8 * fields.len() as i64);
+            for (i, (ft, weak)) in fields.iter().enumerate() {
+                let off = 16 + 8 * i as i32;
+                let v = load(&mut f, x, off);
+                if *weak {
+                    let o = k(&mut f, off as i64);
+                    f.push(Call(None, "rt_weak_set".into(), vec![n, o, v])); // the original target for now
+                    for w in [n, o, v] { f.push(Call(None, "rt_list_push".into(), vec![weaks, w])); }
+                } else {
+                    let c = copy_val(&mut f, prog, out, ft, v, vis, weaks);
+                    f.push(Store(n, off, c));
+                }
+            }
+            f.push(Ret(Some(n)));
+        }
+        _ => {
+            // Tagged objects: per variant, the payload field types.
+            let variants: Vec<Vec<Type>> = match t {
+                Type::Enum(ei) => prog.enums[*ei].variants.iter().map(|(_, fs)| fs.iter().map(|(_, ft)| resolve(ft)).collect()).collect(),
+                Type::Option(pt) => vec![vec![], vec![(**pt).clone()]],
+                Type::Result(pt) if **pt == Type::Void => vec![vec![], vec![Type::Error]],
+                Type::Result(pt) => vec![vec![(**pt).clone()], vec![Type::Error]],
+                t => unreachable!("not deep-copied: {t:?}"),
+            };
+            let tag = load(&mut f, x, 16);
+            for (vi, fts) in variants.iter().enumerate() {
+                let (hit, next, kv) = (f.block(), f.block(), k(&mut f, vi as i64));
+                let c = f.vreg();
+                f.push(Cmp(Cond::E, c, tag, kv));
+                f.push(Branch(c, hit, next));
+                f.switch_to(hit);
+                let n = copy_alloc(&mut f, x, vis, payload_off(fts.len()) as i64);
+                f.push(Store(n, 16, tag));
+                for (i, ft) in fts.iter().enumerate() {
+                    let v = load(&mut f, x, payload_off(i));
+                    let c = copy_val(&mut f, prog, out, ft, v, vis, weaks);
+                    f.push(Store(n, payload_off(i), c));
+                }
+                f.push(Ret(Some(n)));
+                f.switch_to(next);
+            }
+            f.push(Ret(Some(x))); // unreachable: every tag is a variant
+        }
+    }
+    out.funcs.push(f.finish());
+    name
 }
 
 fn struct_index(e: &Expr) -> usize {
@@ -1044,6 +1182,15 @@ impl<'a> Cx<'a> {
                 let o = self.call("rt_alloc", vec![size, drop]);
                 self.push(Store(o, 16, m));
                 o
+            }
+            ExprKind::Call { name, args } if name == "copy" => {
+                let (t, x) = (ty(&args[0]), self.val(&args[0]));
+                if !deep_copied(&t) { return Some(x); } // already owned
+                let (name, code) = (copy_fn(self.prog, self.out, &t), self.f.vreg());
+                self.push(AddrFunc(code, name));
+                let r = self.call("rt_copy", vec![x, code]);
+                self.dec(x);
+                r
             }
             ExprKind::Call { name, args } if crate::fs::signature(name).is_some() => {
                 let vs = self.vals(&args.iter().collect::<Vec<_>>());
