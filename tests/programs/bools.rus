@@ -19,3 +19,4 @@ fn main():
         print(2)
     else:
         print(3)
+    print(true.to_str() + "/" + (1 > 2).to_str())

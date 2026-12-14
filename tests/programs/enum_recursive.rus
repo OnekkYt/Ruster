@@ -1,0 +1,34 @@
+enum Expr:
+    Num(n: int)
+    Add(a: Expr, b: Expr)
+
+enum Chain:
+    Cons(v: int, next: Chain)
+    End
+
+fn eval(e: Expr) -> int:
+    match e:
+        Num(n): return n
+        Add(a, b): return eval(a) + eval(b)
+
+fn main():
+    let e = Expr.Add(a: Expr.Num(n: 1), b: Expr.Add(a: Expr.Num(n: 2), b: Expr.Num(n: 3)))
+    print(eval(e))
+    let c = copy(e)
+    print(eval(c))
+    # A long chain is freed iteratively when `xs` goes out of scope.
+    var xs = Chain.End
+    var i = 0
+    while i < 1000000:
+        xs = Chain.Cons(v: i, next: xs)
+        i += 1
+    var sum = 0
+    var cur = xs
+    var going = true
+    while going:
+        match cur:
+            Cons(v, next):
+                sum += v
+                cur = next
+            End: going = false
+    print(sum)

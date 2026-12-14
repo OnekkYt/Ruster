@@ -1,0 +1,9 @@
+# error: 'Q' is a module name
+use Q
+
+enum Q:
+    A
+    B
+
+fn main():
+    let x = Q.A

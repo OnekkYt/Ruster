@@ -95,6 +95,10 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
         if prog.enums[..i].iter().any(|o| o.name == e.name) || prog.structs.iter().any(|o| o.name == e.name) {
             return err(e.line, e.col, format!("duplicate enum '{}'", e.name));
         }
+        let short = &e.name[prefix_of(&e.name).len()..];
+        if prog.uses[e.file].iter().any(|m| m == short) {
+            return err(e.line, e.col, format!("'{}' is a module name", short)); // `Q.A` would be ambiguous
+        }
     }
     for e in &prog.enums {
         c.file = e.file;
@@ -114,28 +118,17 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
         }
         c.enums.push(vs);
     }
-    // A struct or enum holding itself directly (not through a list) has no finite size.
-    // Nodes: structs first, then enums.
+    // A struct holding itself through struct fields alone (not a list or enum) can never be built.
+    // Enum edges are not followed: a recursive enum can end in another variant.
     let ns = prog.structs.len();
-    let direct = |t: &Type| match t { Type::Struct(j) => Some(*j), Type::Enum(j) => Some(ns + *j), _ => None };
-    for i in 0..ns + prog.enums.len() {
-        let mut seen = vec![false; ns + prog.enums.len()];
+    for i in 0..ns {
+        let mut seen = vec![false; ns];
         let mut stack = vec![i];
         while let Some(k) = stack.pop() {
-            let fields: Vec<&Type> = if k < ns {
-                c.structs[k].iter().map(|(_, t)| t).collect()
-            } else {
-                c.enums[k - ns].iter().flat_map(|(_, fs)| fs.iter().map(|(_, t)| t)).collect()
-            };
-            for j in fields.into_iter().filter_map(direct) {
+            for j in c.structs[k].iter().filter_map(|(_, t)| match t { Type::Struct(j) => Some(*j), _ => None }) {
                 if j == i {
-                    c.file = if i < ns { prog.structs[i].file } else { prog.enums[i - ns].file };
-                    return if i < ns {
-                        err(prog.structs[i].line, prog.structs[i].col, format!("struct '{}' contains itself", prog.structs[i].name))
-                    } else {
-                        let e = &prog.enums[i - ns];
-                        err(e.line, e.col, format!("enum '{}' contains itself", e.name))
-                    };
+                    c.file = prog.structs[i].file;
+                    return err(prog.structs[i].line, prog.structs[i].col, format!("struct '{}' contains itself", prog.structs[i].name));
                 }
                 if !seen[j] { seen[j] = true; stack.push(j); }
             }
@@ -714,7 +707,7 @@ impl<'a> C<'a> {
                     (Type::List(_) | Type::Str, "len") => { self.args(&[], args, l, c)?; Type::Int }
                     (Type::Int, "to_float") => { self.args(&[], args, l, c)?; Type::Float }
                     (Type::Float, "to_int") => { self.args(&[], args, l, c)?; Type::Int }
-                    (Type::Float | Type::Int, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
+                    (Type::Float | Type::Int | Type::Bool, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
                     (Type::Str, "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; Type::Str }

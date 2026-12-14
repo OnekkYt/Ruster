@@ -1244,6 +1244,18 @@ impl<'a> Cx<'a> {
                 let n = self.val(recv);
                 self.call("rt_int_to_str", vec![n])
             }
+            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Bool && name == "to_str" => {
+                let (r, t, end) = (self.f.vreg(), self.f.block(), self.f.block());
+                let (b, no) = (self.val(recv), self.strlit("false"));
+                self.push(Copy(r, no));
+                self.push(Branch(b, t, end));
+                self.goto(t);
+                let yes = self.strlit("true");
+                self.push(Copy(r, yes));
+                self.push(Jump(end));
+                self.goto(end);
+                r
+            }
             ExprKind::Method { recv, name, .. } if name == "unwrap" => {
                 let (o, ok, tag) = (self.val(recv), self.f.block(), self.f.vreg());
                 self.push(Load(tag, o, 16));

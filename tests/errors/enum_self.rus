@@ -1,6 +1,0 @@
-# error: enum 'T' contains itself
-enum T:
-    Node(next: T)
-    Leaf
-fn main():
-    return
