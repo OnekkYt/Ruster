@@ -543,7 +543,7 @@ pub(crate) fn elem_at(f: &mut FnBuilder, l: V, i: V) -> V {
 }
 
 /// rt_copy(x, copy_fn) -> deep copy of x (borrowed). `copy_fn(x, visited, weaks)` is the generated
-/// `copy_<type>` (see lower.rs): `visited` maps original addresses to their copies (raw, not owned), and
+/// `copy#<type>` (see lower.rs): `visited` maps original addresses to their copies (raw, not owned), and
 /// `weaks` collects (copy, offset, original target) of each copied weak field, all pointing at the
 /// original target. Once everything is copied, a target that was copied too is swapped for its copy.
 fn rt_copy() -> Func {

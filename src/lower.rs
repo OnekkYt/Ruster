@@ -21,19 +21,19 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool) -> Module {
     }
     for (si, sd) in prog.structs.iter().enumerate() {
         let offs = ref_fields(prog, si);
-        if !offs.is_empty() { m.funcs.push(dec_fields(&format!("drop_{}", sd.name), &offs)); }
+        if !offs.is_empty() { m.funcs.push(dec_fields(&format!("drop#{}", sd.name), &offs)); }
     }
     for (ei, ed) in prog.enums.iter().enumerate() {
         for (vi, (vn, fields)) in ed.variants.iter().enumerate() {
             if fields.is_empty() {
                 // Immortal payload-less variant: rc = -1, drop = 0, tag.
                 let b = [(-1i64).to_le_bytes(), [0; 8], (vi as i64).to_le_bytes()].concat();
-                m.rodata.push((format!("enum_{}_{}", ed.name, vn), b));
+                m.rodata.push((format!("enum#{}#{}", ed.name, vn), b));
             }
         }
         if enum_has_refs(prog, ei) {
             // Switch on the tag; like struct drops this only decs.
-            let mut f = FnBuilder::new(&format!("drop_enum_{}", ed.name), 1);
+            let mut f = FnBuilder::new(&format!("drop_enum#{}", ed.name), 1);
             let p = f.param(0);
             let tag = f.vreg();
             f.push(Load(tag, p, 16));
@@ -67,8 +67,8 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool) -> Module {
         let func = Cx::new(prog, &mut out, &u, f.file as u32, 0, &f.params, &f.ret, &f.body).func(&f.body);
         m.funcs.push(func);
         // `f` used as a value: an immortal closure whose code ignores the closure arg and calls `f`.
-        // (`#` cannot appear in a name, so the wrapper never clashes with another `u_<fn>`.)
-        let (n, wrapper, clo) = (f.params.len() as u32, format!("u_{}#clo", f.name), format!("clo_{}", f.name));
+        // Generated symbols built from user names join the parts with `#`, which no name can contain, so they never clash.
+        let (n, wrapper, clo) = (f.params.len() as u32, format!("u_{}#clo", f.name), format!("clo#{}", f.name));
         let mut w = FnBuilder::new(&wrapper, n + 1);
         let args = (1..=n).map(|i| w.param(i)).collect();
         let r = f.ret.is_some().then(|| w.vreg());
@@ -205,9 +205,9 @@ struct Out {
     lits: Vec<String>,
     /// Closure bodies and their drop fns.
     funcs: Vec<Func>,
-    /// Closures made so far; closure k is `closure_<k>`.
+    /// Closures made so far; closure k is `closure#<k>`.
     closures: usize,
-    /// `copy_<type>` fns generated so far (their bodies are in `funcs`).
+    /// `copy#<type>` fns generated so far (their bodies are in `funcs`).
     copies: HashSet<String>,
 }
 
@@ -216,7 +216,7 @@ fn field_off(prog: &Program, si: usize, field: &str) -> i32 {
     16 + 8 * prog.structs[si].fields.iter().position(|(n, ..)| n == field).expect("checker resolved field") as i32
 }
 
-/// Offsets of struct `si`'s ref fields with their release fn; non-empty means it gets a `drop_<Struct>` fn.
+/// Offsets of struct `si`'s ref fields with their release fn; non-empty means it gets a `drop#<Struct>` fn.
 /// A weak field holds its bare target (or 0), released through the weak count.
 fn ref_fields(prog: &Program, si: usize) -> Vec<(i32, &'static str)> {
     let fs = &prog.structs[si].fields;
@@ -253,7 +253,7 @@ fn deep_copied(t: &Type) -> bool {
 }
 
 /// Copy of borrowed value `v` of type `t` for a new object's slot (owned): plain values as they are,
-/// str and closures shared, the rest through `copy_<t>`.
+/// str and closures shared, the rest through `copy#<t>`.
 fn copy_val(f: &mut FnBuilder, prog: &Program, out: &mut Out, t: &Type, v: V, vis: V, weaks: V) -> V {
     if !deep_copied(t) {
         if t.is_ref() { f.push(Call(None, "rt_inc".into(), vec![v])); }
@@ -273,13 +273,13 @@ fn copy_alloc(f: &mut FnBuilder, x: V, vis: V, size: i64) -> V {
     n
 }
 
-/// Name of `copy_<t>(x, visited, weaks) -> copy` (generated on first use), which deep-copies borrowed
+/// Name of `copy#<t>(x, visited, weaks) -> copy` (generated on first use), which deep-copies borrowed
 /// `x` for `rt_copy`: immortal objects come back as they are, an object already in `visited` as its
 /// (inc'd) copy, so shared and cyclic graphs keep their shape.
 /// shortcut: recursive, so a very deep chain (~100k nested objects) overflows the stack; make it a
 /// worklist if that matters.
 fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
-    let name = format!("copy_{t:?}");
+    let name = format!("copy#{t:?}");
     if !out.copies.insert(name.clone()) { return name; }
     let mut f = FnBuilder::new(&name, 3);
     let (x, vis, weaks) = (f.param(0), f.param(1), f.param(2));
@@ -955,7 +955,7 @@ impl<'a> Cx<'a> {
     fn closure(&mut self, params: &[(String, TypeExpr)], ret: &Option<TypeExpr>, body: &[Stmt]) -> V {
         // Free names that are not locals here are top-level fns: not captured.
         let caps: Vec<(String, V)> = scan(params, body).free.into_iter().filter_map(|n| self.local(&n).map(|v| (n, v))).collect();
-        let name = format!("closure_{}", self.out.closures);
+        let name = format!("closure#{}", self.out.closures);
         self.out.closures += 1;
         let mut cx = Cx::new(self.prog, &mut *self.out, &name, self.file, 1, params, ret, body);
         let me = cx.f.param(0); // the closure object, borrowed by the call
@@ -972,8 +972,8 @@ impl<'a> Cx<'a> {
             self.push(Const(drop, 0));
         } else {
             let offs: Vec<(i32, &str)> = (0..caps.len()).map(|i| (cap_off(i), "rt_dec")).collect();
-            self.out.funcs.push(dec_fields(&format!("drop_{name}"), &offs));
-            self.push(AddrFunc(drop, format!("drop_{name}")));
+            self.out.funcs.push(dec_fields(&format!("drop#{name}"), &offs));
+            self.push(AddrFunc(drop, format!("drop#{name}")));
         }
         let o = self.call("rt_alloc", vec![size, drop]);
         let code = self.f.vreg();
@@ -1094,7 +1094,7 @@ impl<'a> Cx<'a> {
                 Some(slot) => self.read_var(slot, ty(e).is_ref()), // a ref read is a new owner
                 None => {
                     let v = self.f.vreg(); // a top-level fn as a value: its immortal closure
-                    self.push(AddrData(v, format!("clo_{n}")));
+                    self.push(AddrData(v, format!("clo#{n}")));
                     v
                 }
             },
@@ -1415,7 +1415,7 @@ impl<'a> Cx<'a> {
                 if ref_fields(self.prog, si).is_empty() {
                     self.push(Const(drop, 0));
                 } else {
-                    self.push(AddrFunc(drop, format!("drop_{}", self.prog.structs[si].name)));
+                    self.push(AddrFunc(drop, format!("drop#{}", self.prog.structs[si].name)));
                 }
                 let o = self.call("rt_alloc", vec![size, drop]);
                 for ((name, _), x) in fields.iter().zip(vs) {
@@ -1434,13 +1434,13 @@ impl<'a> Cx<'a> {
                 let decl = &self.prog.enums[ei].variants[vi].1;
                 let v = self.f.vreg();
                 if decl.is_empty() {
-                    self.push(AddrData(v, format!("enum_{enum_name}_{variant}")));
+                    self.push(AddrData(v, format!("enum#{enum_name}#{variant}")));
                     return Some(v);
                 }
                 let vs = self.vals(&fields.iter().map(|(_, v)| v).collect::<Vec<_>>()); // before the object exists
                 let (size, drop) = (self.konst(payload_off(decl.len()) as i64), self.f.vreg());
                 if enum_has_refs(self.prog, ei) {
-                    self.push(AddrFunc(drop, format!("drop_enum_{enum_name}")));
+                    self.push(AddrFunc(drop, format!("drop_enum#{enum_name}")));
                 } else {
                     self.push(Const(drop, 0));
                 }

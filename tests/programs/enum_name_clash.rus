@@ -1,0 +1,17 @@
+enum A_B:
+    D(s: str)
+    C
+
+enum A:
+    B_C
+    E(x: int)
+
+fn main():
+    let b = A_B.C
+    match b:
+        C: print("b ok")
+        D(s): print(s)
+    let a = A.B_C
+    match a:
+        B_C: print("a ok")
+        E(x): print(x)

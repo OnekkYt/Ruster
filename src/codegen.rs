@@ -23,7 +23,7 @@ pub fn compile(m: &Module, entry: &str) -> Vec<u8> {
     let mut fx = Fixups { funcs: vec![], data: vec![] };
     let mut func_off: HashMap<&str, usize> = HashMap::new();
     for f in &m.funcs {
-        func_off.insert(&f.name, a.code.len());
+        assert!(func_off.insert(&f.name, a.code.len()).is_none(), "duplicate function `{}`", f.name);
         emit_func(&mut a, f, &mut fx);
     }
     let code_len = a.code.len();
@@ -33,13 +33,13 @@ pub fn compile(m: &Module, entry: &str) -> Vec<u8> {
     let mut sym: HashMap<&str, (bool, u64)> = HashMap::new(); // (is_data, offset)
     for (n, bytes) in &m.rodata {
         rodata.resize(rodata.len().next_multiple_of(16), 0);
-        sym.insert(n, (false, rodata.len() as u64));
+        assert!(sym.insert(n, (false, rodata.len() as u64)).is_none(), "duplicate symbol `{n}`");
         rodata.extend(bytes);
     }
     let mut data_size = 0u64;
     for (n, size) in &m.data {
         data_size = data_size.next_multiple_of(8);
-        sym.insert(n, (true, data_size));
+        assert!(sym.insert(n, (true, data_size)).is_none(), "duplicate symbol `{n}`");
         data_size += size;
     }
     for (n, off, func) in &m.rodata_funcs {
