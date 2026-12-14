@@ -448,6 +448,75 @@ mod ir_tests {
         assert_eq!(out, want);
     }
 
+    /// The target-independent parts of Windows console input, run on Linux. `os_win_console_units(total)` looks at
+    /// the UTF-16 units ReadConsoleW left in `os_win_wbuf`: -1 (end of input) for Ctrl+Z alone or Ctrl+Z CR LF; otherwise
+    /// the count to convert, minus a trailing high surrogate kept in `os_win_pending` for the next read.
+    /// `os_win_carry_take(buf, n)` hands out converted bytes from `os_win_carry` [pos, end) across reads.
+    #[test]
+    fn console_input_helpers() {
+        let cases: [(&[u16], i64, i64); 8] = [
+            (&[0x1a], -1, 0),
+            (&[0x1a, 13, 10], -1, 0),
+            (&[0x1a, 0x61], 2, 0),
+            (&[0x1a, 13, 10, 0x61], 4, 0),
+            (&[0x68, 0x69, 13, 10], 4, 0),
+            (&[0x61, 0xd83d], 1, 0xd83d),
+            (&[0xd83d], 0, 0xd83d),
+            (&[0xd83d, 0xde00], 2, 0),
+        ];
+        let mut m = module(vec![]);
+        m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
+        m.rodata.push(("hello".into(), b"hello".to_vec()));
+        let mut f = FnBuilder::new("u_main", 0);
+        let mut want = String::new();
+        let (wbuf, pend, zero) = (f.vreg(), f.vreg(), f.vreg());
+        f.push(AddrData(wbuf, "os_win_wbuf".into()));
+        f.push(AddrData(pend, "os_win_pending".into()));
+        f.push(Const(zero, 0));
+        for (i, (units, n, held)) in cases.iter().enumerate() {
+            m.rodata.push((format!("u{i}"), units.iter().flat_map(|u| u.to_le_bytes()).collect()));
+            let (src, len, total, r, p) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());
+            f.push(Store(pend, 0, zero));
+            f.push(AddrData(src, format!("u{i}")));
+            f.push(Const(len, 2 * units.len() as i64));
+            f.push(Call(None, "rt_memcpy".into(), vec![wbuf, src, len]));
+            f.push(Const(total, units.len() as i64));
+            f.push(Call(Some(r), "os_win_console_units".into(), vec![total]));
+            f.push(Call(None, "rt_print_int".into(), vec![r]));
+            f.push(Load(p, pend, 0));
+            f.push(Call(None, "rt_print_int".into(), vec![p]));
+            want += &format!("{n}\n{held}\n");
+        }
+        let (carry, pos, end, src, five, buf, out, one) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());
+        f.push(AddrData(carry, "os_win_carry".into()));
+        f.push(AddrData(pos, "os_win_carry_pos".into()));
+        f.push(AddrData(end, "os_win_carry_end".into()));
+        f.push(AddrData(src, "hello".into()));
+        f.push(Const(five, 5));
+        f.push(Call(None, "rt_memcpy".into(), vec![carry, src, five]));
+        f.push(Store(pos, 0, zero));
+        f.push(Store(end, 0, five));
+        f.push(AddrData(buf, "io_buf".into()));
+        f.push(Const(out, 1));
+        f.push(Const(one, 1));
+        for ask in [2, 10, 10] {
+            let (n, got) = (f.vreg(), f.vreg());
+            f.push(Const(n, ask));
+            f.push(Call(Some(got), "os_win_carry_take".into(), vec![buf, n]));
+            f.push(Call(None, "rt_print_int".into(), vec![got]));
+            f.push(Call(None, "os_write".into(), vec![out, buf, got]));
+            f.push(Call(None, "rt_print_int".into(), vec![one]));
+        }
+        want += "2\nhe1\n3\nllo1\n0\n1\n";
+        f.push(Ret(None));
+        m.funcs.push(f.finish());
+        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux);
+        ruster::os_windows::add_console_input(&mut m);
+        let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(String::from_utf8_lossy(&out), want);
+    }
+
     #[test]
     fn leak_check_reports_unfreed_object() {
         let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &[]), "_start", codegen::Target::Linux));
@@ -815,6 +884,11 @@ mod pe_tests {
         let files = import_names("files.rus");
         for s in ["CreateFileW", "GetFileAttributesW", "ReadFile", "CloseHandle", "VirtualAlloc", "VirtualFree"] {
             assert!(files.contains(&s.to_string()), "files.rus lacks {s}: {files:?}");
+        }
+        // io.read_line: console stdin through ReadConsoleW + UTF-8 conversion, pipes and files through ReadFile
+        let io = import_names("nul_path.rus");
+        for s in ["GetConsoleMode", "ReadConsoleW", "WideCharToMultiByte", "ReadFile"] {
+            assert!(io.contains(&s.to_string()), "nul_path.rus lacks {s}: {io:?}");
         }
     }
 

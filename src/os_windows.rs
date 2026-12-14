@@ -3,7 +3,7 @@
 //! (real handles are small positive multiples of 4, so never 0-2 or negative); results are a count/fd or a
 //! negative Linux errno, so fs.rs prints the same messages everywhere. GetLastError is translated:
 //! ERROR_FILE_NOT_FOUND(2)/ERROR_PATH_NOT_FOUND(3) -> -2, ERROR_ACCESS_DENIED(5) -> -13,
-//! ERROR_FILENAME_EXCED_RANGE(206) -> -36, ERROR_INVALID_NAME(123) -> -22, ERROR_DIRECTORY(267) -> -21,
+//! ERROR_FILENAME_EXCED_RANGE(206) -> -36, ERROR_INVALID_NAME(123) -> -22,
 //! opening a directory -> -21, invalid UTF-8 in a path -> -22, any other code -> -(1000 + code) (`error <n>`).
 //! `cpath` is a NUL-terminated UTF-8 buffer, converted to UTF-16 for the `...W` calls.
 //! BOOL/DWORD results leave rax's upper 32 bits undefined: every one is masked before use.
@@ -54,7 +54,7 @@ fn os_win_error() -> Func {
     let mut f = FnBuilder::new("os_win_error", 0);
     let raw = imp(&mut f, "GetLastError", vec![]);
     let e = dword(&mut f, raw);
-    for (code, errno) in [(2, 2), (3, 2), (5, 13), (206, 36), (123, 22), (267, 21)] {
+    for (code, errno) in [(2, 2), (3, 2), (5, 13), (206, 36), (123, 22)] {
         let (c, r) = (k(&mut f, code), k(&mut f, -errno));
         ret_if(&mut f, Cond::E, e, c, r);
     }
@@ -98,18 +98,91 @@ fn os_write() -> Func {
     f.switch_to(wrote);
     let w = load(&mut f, cnt, 0);
     let w = dword(&mut f, w);
-    ret_if(&mut f, Cond::E, w, zero, done); // no progress: report what got through rather than spin
+    // no progress: report what got through, or EIO (-5, `error 5`) if nothing did, so callers do not spin
+    let (stuck, moved) = (f.block(), f.block());
+    f.push(Branch(w, moved, stuck));
+    f.switch_to(stuck);
+    ret_if(&mut f, Cond::G, done, zero, done);
+    let eio = k(&mut f, -5);
+    f.push(Ret(Some(eio)));
+    f.switch_to(moved);
     f.push(Bin(BinOp::Add, done, done, w));
     f.push(Jump(head));
     f.finish()
 }
 
+/// UTF-16 units asked of each ReadConsoleW call.
+const CONSOLE_UNITS: i64 = 1024;
+/// Room for converted console input: each UTF-16 unit (a held surrogate included) is at most 3 UTF-8 bytes.
+const CARRY: i64 = 3 * (CONSOLE_UNITS + 1);
+
 /// os_read(fd, buf, n) -> bytes read (0 = end of input), or -errno. A closed pipe is end of input.
+/// Console stdin is read as UTF-16 with ReadConsoleW and converted to UTF-8 into `os_win_carry`, which later calls
+/// drain: ReadFile on a console returns non-ASCII input as NUL on Windows 10 even with code page 65001.
 fn os_read() -> Func {
     let mut f = FnBuilder::new("os_read", 3);
     let (fd, buf, n) = (f.param(0), f.param(1), f.param(2));
     let h = call(&mut f, "os_win_handle", vec![fd]);
-    let (zero, chunk, cnt) = (k(&mut f, 0), min(&mut f, n, MAX_IO), data(&mut f, "os_win_count"));
+    let (zero, cnt) = (k(&mut f, 0), data(&mut f, "os_win_count"));
+    let (head, console, file) = (f.block(), f.block(), f.block());
+    f.push(Branch(fd, file, head));
+
+    f.switch_to(head);
+    let got = call(&mut f, "os_win_carry_take", vec![buf, n]);
+    ret_if(&mut f, Cond::G, got, zero, got);
+    let is_console = imp(&mut f, "GetConsoleMode", vec![h, cnt]); // fails for pipes and files; the mode itself is unused
+    let is_console = dword(&mut f, is_console);
+    f.push(Branch(is_console, console, file));
+
+    // a high surrogate held back by the last read goes first, so the pair converts whole
+    f.switch_to(console);
+    let (wbuf, pend_a, off, one) = (data(&mut f, "os_win_wbuf"), data(&mut f, "os_win_pending"), f.vreg(), k(&mut f, 1));
+    let pend = load(&mut f, pend_a, 0);
+    f.push(Copy(off, zero));
+    let (held, read) = (f.block(), f.block());
+    f.push(Branch(pend, held, read));
+    f.switch_to(held);
+    store16(&mut f, wbuf, 0, pend);
+    f.push(Store(pend_a, 0, zero));
+    let two = k(&mut f, 2);
+    f.push(Copy(off, two));
+    f.push(Jump(read));
+    f.switch_to(read);
+    let (at, units) = (bin(&mut f, BinOp::Add, wbuf, off), k(&mut f, CONSOLE_UNITS));
+    let r = imp(&mut f, "ReadConsoleW", vec![h, at, units, cnt, zero]);
+    let r = dword(&mut f, r);
+    let (read_bad, read_ok) = (f.block(), f.block());
+    f.push(Branch(r, read_ok, read_bad));
+    f.switch_to(read_bad);
+    let e = call(&mut f, "os_win_error", vec![]);
+    f.push(Ret(Some(e)));
+    f.switch_to(read_ok);
+    let c = load(&mut f, cnt, 0);
+    let c = dword(&mut f, c);
+    ret_if(&mut f, Cond::E, c, zero, zero);
+    let before = bin(&mut f, BinOp::Shr, off, one);
+    let total = bin(&mut f, BinOp::Add, c, before);
+    let u = call(&mut f, "os_win_console_units", vec![total]);
+    ret_if(&mut f, Cond::L, u, zero, zero); // Ctrl+Z
+    let convert = f.block();
+    f.push(Branch(u, convert, head)); // only a high surrogate came: read on
+    f.switch_to(convert);
+    let (utf8, carry, size) = (k(&mut f, 65001), data(&mut f, "os_win_carry"), k(&mut f, CARRY));
+    let b = imp(&mut f, "WideCharToMultiByte", vec![utf8, zero, wbuf, u, carry, size, zero, zero]);
+    let b = dword(&mut f, b);
+    let (conv_bad, conv_ok) = (f.block(), f.block());
+    f.push(Branch(b, conv_ok, conv_bad));
+    f.switch_to(conv_bad);
+    let e = call(&mut f, "os_win_error", vec![]);
+    f.push(Ret(Some(e)));
+    f.switch_to(conv_ok);
+    let (pos_a, end_a) = (data(&mut f, "os_win_carry_pos"), data(&mut f, "os_win_carry_end"));
+    f.push(Store(pos_a, 0, zero));
+    f.push(Store(end_a, 0, b));
+    f.push(Jump(head));
+
+    f.switch_to(file);
+    let chunk = min(&mut f, n, MAX_IO);
     let r = imp(&mut f, "ReadFile", vec![h, buf, chunk, cnt, zero]);
     let ok = dword(&mut f, r);
     let (failed, got) = (f.block(), f.block());
@@ -124,6 +197,80 @@ fn os_read() -> Func {
     let c = dword(&mut f, c);
     f.push(Ret(Some(c)));
     f.finish()
+}
+
+/// os_win_console_units(total) -> how many of the `total` UTF-16 units in `os_win_wbuf` to convert, or -1 for
+/// end of input (Ctrl+Z alone, or Ctrl+Z then CR LF: a console line starting with ^Z). A trailing high surrogate is
+/// not counted but kept in `os_win_pending` for the next read. Target-independent IR.
+fn os_win_console_units() -> Func {
+    let mut f = FnBuilder::new("os_win_console_units", 1);
+    let (total, w, zero, one) = (f.param(0), data(&mut f, "os_win_wbuf"), k(&mut f, 0), k(&mut f, 1));
+    let (ctrl_z, crlf, keep, eof) = (f.block(), f.block(), f.block(), k(&mut f, -1));
+    let (first, sub) = (load16(&mut f, w, 0), k(&mut f, 0x1a));
+    let z = cmp(&mut f, Cond::E, first, sub);
+    f.push(Branch(z, ctrl_z, keep));
+    f.switch_to(ctrl_z);
+    ret_if(&mut f, Cond::E, total, one, eof);
+    let three = k(&mut f, 3);
+    let is3 = cmp(&mut f, Cond::E, total, three);
+    f.push(Branch(is3, crlf, keep));
+    f.switch_to(crlf);
+    let (cr, lf, c13, c10) = (load16(&mut f, w, 2), load16(&mut f, w, 4), k(&mut f, 13), k(&mut f, 10));
+    let (a, b) = (cmp(&mut f, Cond::E, cr, c13), cmp(&mut f, Cond::E, lf, c10));
+    let both = bin(&mut f, BinOp::And, a, b);
+    ret_if(&mut f, Cond::Ne, both, zero, eof);
+    f.push(Jump(keep));
+
+    f.switch_to(keep);
+    let i = bin(&mut f, BinOp::Sub, total, one);
+    let at = bin(&mut f, BinOp::Shl, i, one);
+    let at = bin(&mut f, BinOp::Add, w, at);
+    let last = load16(&mut f, at, 0);
+    let (lo, hi) = (k(&mut f, 0xd800), k(&mut f, 0xdc00));
+    let (ge, lt) = (cmp(&mut f, Cond::Ge, last, lo), cmp(&mut f, Cond::L, last, hi));
+    let high = bin(&mut f, BinOp::And, ge, lt);
+    let (hold, all) = (f.block(), f.block());
+    f.push(Branch(high, hold, all));
+    f.switch_to(hold);
+    let pend_a = data(&mut f, "os_win_pending");
+    f.push(Store(pend_a, 0, last));
+    f.push(Ret(Some(i)));
+    f.switch_to(all);
+    f.push(Ret(Some(total)));
+    f.finish()
+}
+
+/// os_win_carry_take(buf, n) -> bytes moved to `buf` (at most n) from the unread part of `os_win_carry`, 0 when
+/// empty. Target-independent IR.
+fn os_win_carry_take() -> Func {
+    let mut f = FnBuilder::new("os_win_carry_take", 2);
+    let (buf, n, zero) = (f.param(0), f.param(1), k(&mut f, 0));
+    let (pos_a, end_a, carry) = (data(&mut f, "os_win_carry_pos"), data(&mut f, "os_win_carry_end"), data(&mut f, "os_win_carry"));
+    let (pos, end) = (load(&mut f, pos_a, 0), load(&mut f, end_a, 0));
+    let avail = bin(&mut f, BinOp::Sub, end, pos);
+    ret_if(&mut f, Cond::Le, avail, zero, zero);
+    let (take, less, go) = (f.vreg(), f.block(), f.block());
+    f.push(Copy(take, avail));
+    let short = cmp(&mut f, Cond::L, n, avail);
+    f.push(Branch(short, less, go));
+    f.switch_to(less);
+    f.push(Copy(take, n));
+    f.push(Jump(go));
+    f.switch_to(go);
+    let src = bin(&mut f, BinOp::Add, carry, pos);
+    f.push(Call(None, "rt_memcpy".into(), vec![buf, src, take]));
+    let next = bin(&mut f, BinOp::Add, pos, take);
+    f.push(Store(pos_a, 0, next));
+    f.push(Ret(Some(take)));
+    f.finish()
+}
+
+/// The console-input helpers and their buffers (also used by the Linux unit test).
+pub fn add_console_input(m: &mut Module) {
+    m.funcs.extend([os_win_console_units(), os_win_carry_take()]);
+    for (n, size) in [("os_win_wbuf", 2 * (CONSOLE_UNITS + 1)), ("os_win_carry", CARRY), ("os_win_carry_pos", 8), ("os_win_carry_end", 8), ("os_win_pending", 8)] {
+        m.data.push((n.into(), size as u64));
+    }
 }
 
 fn os_exit() -> Func {
@@ -380,6 +527,15 @@ pub fn rt_utf8_to_utf16() -> Func {
     f.finish()
 }
 
+/// [base + off], 16 bits little-endian.
+fn load16(f: &mut FnBuilder, base: V, off: i32) -> V {
+    let (lo, hi, eight) = (f.vreg(), f.vreg(), k(f, 8));
+    f.push(Load8(lo, base, off));
+    f.push(Load8(hi, base, off + 1));
+    let hi = bin(f, BinOp::Shl, hi, eight);
+    bin(f, BinOp::Or, lo, hi)
+}
+
 /// [base + off] = low 16 bits of v, little-endian.
 fn store16(f: &mut FnBuilder, base: V, off: i32, v: V) {
     let eight = k(f, 8);
@@ -405,6 +561,7 @@ pub fn add_os_windows(m: &mut Module) {
         os_win_handle(),
         rt_utf8_to_utf16(),
     ]);
+    add_console_input(m);
     m.data.push(("os_win_count".into(), 8));
     m.data.push(("os_win_guarantee".into(), 8));
 }
