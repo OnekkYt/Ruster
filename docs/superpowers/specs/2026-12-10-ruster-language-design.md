@@ -44,8 +44,8 @@ button, and possibly some drawn graphics.
 
 - Host and target: Windows 10+ and Linux, x86-64.
 - Compiler implementation language: Rust (my call: safe, fast, good for compilers).
-- Development happens in a Linux container; Windows output must be testable there (via Wine)
-  and on the user's PC.
+- Development happens in a Linux container; Windows output is checked structurally there (objdump,
+  byte-level tests; Wine does not run in it) and run on the user's PC through a Windows test pack.
 
 ## 4. Approaches considered
 
@@ -151,9 +151,9 @@ Never undefined behaviour. Required to make that true:
   captured by another thread (compile error), since GTK/Win32 must be called from the UI thread.
 - Raw memory access, syscalls and calls into OS libraries exist only inside the standard
   library (`std/`), never in user code. Std-only features:
-  - `extern "user32.dll" fn MessageBoxW(...)` / `extern "libgtk-3.so.0" fn ...` declarations;
-    the PE import table and ELF DT_NEEDED/relocations are built from these.
-  - An opaque `ptr` type for OS handles and buffers.
+  - OS library calls: an IR import call (`CallImport`) made by the Rust-built std modules; the PE
+    import table is built from these. (Planned as `extern fn` declarations and a `ptr` type in Ruster
+    source; dropped in M3, Ruling E, since std modules are IR, not Ruster.)
   - Compiler-generated C-ABI trampolines so a Ruster closure can be passed as an OS callback
     (WndProc, `g_signal_connect_data`), with the closure pointer as the user-data argument.
 
@@ -178,7 +178,7 @@ Pipeline:
 (built as IR from Rust code inside the compiler), not written in Ruster (my call: keeps M1 small
 and avoids needing generics/pointers in the language). `list[T]`/`map[K,V]` operations are emitted
 per element type used. Map keys in v1: `int` and `str` only. Allocator sits on `mmap` (Linux) /
-`HeapAlloc` (Windows). Thin OS wrappers in `std/*.rus` (fs, ui) use the std-only intrinsics.
+`VirtualAlloc` (Windows). The std modules (fs, io, later ui) are built as IR in the compiler, like the runtime.
 
 **OS access**
 - Linux console/file programs: **static ELF using raw syscalls**, no libc.
@@ -211,9 +211,9 @@ per element type used. Map keys in v1: `int` and `str` only. Allocator sits on `
    `print`, ARC, panics. Static ELF. Test: fizzbuzz, list-sorting program.
 2. **Rest of the core language** — enums, `T?`, `T!`/`try`, `match`, maps, closures, modules,
    `fs`. Test: a program that reads, edits and writes a file.
-3. **Windows output + OS calls** — PE writer, Win64 calling convention, std-only `extern fn`,
-   `ptr`, C-ABI callback trampolines, kernel32 imports. Same test suite
-   passes under Wine.
+3. **Windows output + OS calls** — PE writer, Win64 calling convention, IR import calls,
+   C-ABI callback entry, kernel32 imports. Same test suite passes on Windows, run from a test
+   pack on the user's PC.
 4. **UI on Windows** — `ui` module on user32/gdi32. Test: the notes app.
 5. **UI on Linux** — dynamic ELF + GTK 3. Test: the same notes app source, unchanged.
 6. **Threads + channels.**
@@ -228,8 +228,8 @@ per element type used. Map keys in v1: `int` and `str` only. Allocator sits on `
 ## 10. Testing
 
 `cargo test` runs every `tests/*.rus` program and compares stdout/exit code with an
-`*.expected` file next to it; compile-error tests compare the error message. Windows builds
-run the same suite under Wine. UI milestones: a smoke test that opens the window and exits
+`*.expected` file next to it; compile-error tests compare the error message. Windows builds of
+the same suite are packed by `tools/winpack.sh` and run on the user's Windows PC. UI milestones: a smoke test that opens the window and exits
 after a timer, plus a manual check on the user's PC.
 
 ## 11. Left to the builder

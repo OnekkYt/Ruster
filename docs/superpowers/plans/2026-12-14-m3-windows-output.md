@@ -21,7 +21,7 @@
 ## Decisions (my calls)
 
 - **No `extern fn` syntax in M3.** Standard-library modules stay Rust-built IR (as `fs` is), so the runtime calls DLL imports through an IR instruction instead of Ruster source. This supersedes the spec's "std-only `extern fn` / `ptr`" item; the C-ABI callback part is kept (Task 2). Revisit only if user code ever needs arbitrary DLLs (a non-goal).
-- Stack overflow on Windows: `SetThreadStackGuarantee(64 KiB)` at start-up plus a vectored exception handler for `EXCEPTION_STACK_OVERFLOW` (0xC00000FD) and `EXCEPTION_ACCESS_VIOLATION` (0xC0000005) printing the same messages as Linux and calling `ExitProcess(101)`.
+- Stack overflow on Windows: `SetThreadStackGuarantee(64 KiB)` at start-up plus a vectored exception handler for `EXCEPTION_STACK_OVERFLOW` (0xC00000FD) and `EXCEPTION_ACCESS_VIOLATION` (0xC0000005) printing the same messages as Linux and calling `TerminateProcess(GetCurrentProcess(), 101)` (ExitProcess would run DLL detach code on the exhausted stack).
 - `ruster run` on Windows runs the built `.exe` from the temp dir; there is no chmod on Windows.
 - `--target` defaults to the host OS of the compiler.
 
