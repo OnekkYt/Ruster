@@ -46,19 +46,19 @@ pub(crate) fn call(f: &mut FnBuilder, name: &str, args: Vec<V>) -> V {
 }
 
 fn exit_group(f: &mut FnBuilder, code: i64) {
-    let (nr, c, r) = (k(f, 231), k(f, code), f.vreg());
-    f.push(Syscall(r, vec![nr, c]));
+    let c = k(f, code);
+    f.push(Call(None, "os_exit".into(), vec![c]));
 }
 
 /// rt_write(fd, p): write the length-prefixed string at `p` to `fd`.
 fn rt_write() -> Func {
     let mut f = FnBuilder::new("rt_write", 2);
     let (fd, p) = (f.param(0), f.param(1));
-    let (eight, nr, r) = (k(&mut f, 8), k(&mut f, 1), f.vreg());
+    let eight = k(&mut f, 8);
     let data = bin(&mut f, BinOp::Add, p, eight);
     let n = f.vreg();
     f.push(Load(n, p, 0));
-    f.push(Syscall(r, vec![nr, fd, data, n]));
+    f.push(Call(None, "os_write".into(), vec![fd, data, n]));
     f.push(Ret(None));
     f.finish()
 }
@@ -117,8 +117,8 @@ fn rt_write_int() -> Func {
     let (end0, nlch) = (num_end(&mut f), k(&mut f, 10));
     f.push(Store8(end0, 0, nlch));
     let end = bin(&mut f, BinOp::Add, end0, nl);
-    let (len, nr, res) = (bin(&mut f, BinOp::Sub, end, pos), k(&mut f, 1), f.vreg());
-    f.push(Syscall(res, vec![nr, fd, pos, len]));
+    let len = bin(&mut f, BinOp::Sub, end, pos);
+    f.push(Call(None, "os_write".into(), vec![fd, pos, len]));
     f.push(Ret(None));
     f.finish()
 }
@@ -212,12 +212,12 @@ fn weak_count(f: &mut FnBuilder, p: V) -> V {
     bin(f, BinOp::Shr, w, c32)
 }
 
-fn mmap(f: &mut FnBuilder, len: V) -> V {
-    let (nr, z, prot, flags, fd, r) = (k(f, 9), k(f, 0), k(f, 3), k(f, 0x22), k(f, -1), f.vreg());
-    f.push(Syscall(r, vec![nr, z, len, prot, flags, fd, z]));
-    // Failure is -errno; real addresses are positive in user space.
-    let (oom, ok, neg) = (f.block(), f.block(), cmp(f, Cond::L, r, z));
-    f.push(Branch(neg, oom, ok));
+/// os_alloc(len), or `panic: out of memory` when it returns 0.
+pub(crate) fn alloc_or_oom(f: &mut FnBuilder, len: V) -> V {
+    let r = call(f, "os_alloc", vec![len]);
+    let (oom, ok, z) = (f.block(), f.block(), k(f, 0));
+    let bad = cmp(f, Cond::E, r, z);
+    f.push(Branch(bad, oom, ok));
     f.switch_to(oom);
     f.push(Call(None, "rt_oom".into(), vec![]));
     f.push(Jump(oom)); // rt_oom never returns
@@ -251,7 +251,7 @@ fn rt_mem_alloc(leak_check: bool) -> Func {
     let (pg, mpg) = (k(&mut f, 4095 + 8), k(&mut f, -4096));
     let t = bin(&mut f, BinOp::Add, n, pg);
     let len = bin(&mut f, BinOp::And, t, mpg);
-    let b = mmap(&mut f, len);
+    let b = alloc_or_oom(&mut f, len);
     f.push(Store(b, 0, len));
     let p = bin(&mut f, BinOp::Add, b, eight);
     f.push(Ret(Some(p)));
@@ -281,7 +281,7 @@ fn rt_mem_alloc(leak_check: bool) -> Func {
     f.switch_to(done);
     f.push(Ret(Some(p)));
 
-    // Fresh chunk memory is still zero from mmap.
+    // Fresh chunk memory is still zero from os_alloc.
     f.switch_to(fresh);
     let (cp, ce) = (data(&mut f, "chunk_ptr"), data(&mut f, "chunk_end"));
     let cur = load(&mut f, cp, 0);
@@ -291,7 +291,7 @@ fn rt_mem_alloc(leak_check: bool) -> Func {
     f.push(Branch(full, refill, bump));
     f.switch_to(refill);
     let ck = k(&mut f, CHUNK);
-    let c = mmap(&mut f, ck);
+    let c = alloc_or_oom(&mut f, ck);
     let cend = bin(&mut f, BinOp::Add, c, ck);
     f.push(Store(cp, 0, c));
     f.push(Store(ce, 0, cend));
@@ -317,8 +317,7 @@ fn rt_mem_free(leak_check: bool) -> Func {
     let is_big = cmp(&mut f, Cond::G, size, max);
     f.push(Branch(is_big, big, small));
     f.switch_to(big);
-    let (nr, r) = (k(&mut f, 11), f.vreg());
-    f.push(Syscall(r, vec![nr, b, size]));
+    f.push(Call(None, "os_free".into(), vec![b, size]));
     f.push(Ret(None));
     f.switch_to(small);
     let lists = data(&mut f, "free_lists");
@@ -1476,54 +1475,9 @@ fn rt_list_contains() -> Func {
     f.finish()
 }
 
-/// Handler for SIGSEGV/SIGBUS (runs on the alternate stack): `panic: stack overflow`, exit 101.
-/// shortcut: every SIGSEGV is reported as stack overflow; distinguish via si_addr vs stack bounds if compiler bugs start hiding behind it.
-fn rt_overflow_handler() -> Func {
-    let mut f = FnBuilder::new("rt_overflow_handler", 0);
-    let (fd, p) = (k(&mut f, 2), data(&mut f, "msg_stack_overflow"));
-    f.push(Call(None, "rt_write".into(), vec![fd, p]));
-    exit_group(&mut f, 101);
-    f.push(Ret(None));
-    f.finish()
-}
-
-/// sigaction restorer: required by SA_RESTORER but never run, the handler exits.
-fn rt_sigreturn_stub() -> Func {
-    let mut f = FnBuilder::new("rt_sigreturn_stub", 0);
-    let (nr, r) = (k(&mut f, 15), f.vreg());
-    f.push(Syscall(r, vec![nr]));
-    f.push(Ret(None));
-    f.finish()
-}
-
-/// 64 KiB alternate stack plus SIGSEGV/SIGBUS handlers, so a blown stack can still report.
-fn install_overflow_handler(s: &mut FnBuilder) {
-    let len = k(s, 65536);
-    let stack = mmap(s, len);
-    let (ss, sa) = (data(s, "sigaltstack_buf"), data(s, "sigaction_buf"));
-    let (zero, h, rs) = (k(s, 0), s.vreg(), s.vreg());
-    s.push(AddrFunc(h, "rt_overflow_handler".into()));
-    s.push(AddrFunc(rs, "rt_sigreturn_stub".into()));
-    s.push(Store(ss, 0, stack));
-    s.push(Store(ss, 8, zero));
-    s.push(Store(ss, 16, len));
-    let (nr, r) = (k(s, 131), s.vreg());
-    s.push(Syscall(r, vec![nr, ss, zero]));
-    let flags = k(s, 0x04000004 | 0x08000000);
-    s.push(Store(sa, 0, h));
-    s.push(Store(sa, 8, flags));
-    s.push(Store(sa, 16, rs));
-    s.push(Store(sa, 24, zero));
-    let eight = k(s, 8);
-    for sig in [11, 7] {
-        let (nr, sg) = (k(s, 13), k(s, sig));
-        s.push(Syscall(r, vec![nr, sg, sa, zero, eight]));
-    }
-}
-
 pub fn add_runtime(m: &mut Module, leak_check: bool) {
     let mut s = FnBuilder::new("_start", 0);
-    install_overflow_handler(&mut s);
+    s.push(Call(None, "os_init".into(), vec![]));
     s.push(Call(None, "u_main".into(), vec![]));
     if leak_check {
         let (leak, ok) = (s.block(), s.block());
@@ -1542,7 +1496,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     exit_group(&mut s, 0);
     s.push(Ret(None)); // unreachable: exit_group never returns
     m.funcs.extend([
-        s.finish(), rt_oom(), rt_overflow_handler(), rt_sigreturn_stub(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
+        s.finish(), rt_oom(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_weak_set(), rt_weak_dec(), rt_weak_get(), rt_copy(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
@@ -1553,6 +1507,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     ]);
     crate::map::add_map_runtime(m);
     crate::fs::add_fs_runtime(m);
+    crate::os_linux::add_os_linux(m);
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
     m.rodata.push(("opt_none".into(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));
     // The one shared `ok` of every `-> !` function: immortal, tag 0, no payload.

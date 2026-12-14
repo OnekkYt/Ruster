@@ -8,6 +8,7 @@ pub mod lexer;
 pub mod lower;
 pub mod map;
 pub mod modules;
+pub mod os_linux;
 pub mod parser;
 pub mod runtime;
 pub mod types;

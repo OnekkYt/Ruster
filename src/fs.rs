@@ -19,16 +19,8 @@ pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
 
 const IO_BUF: i64 = 4096;
 
-fn syscall_v(f: &mut FnBuilder, nr: i64, args: &[V]) -> V {
-    let mut vs = vec![k(f, nr)];
-    vs.extend(args);
-    let r = f.vreg();
-    f.push(Syscall(r, vs));
-    r
-}
-
 fn close(f: &mut FnBuilder, fd: V) {
-    syscall_v(f, 3, &[fd]);
+    call(f, "os_close", vec![fd]);
 }
 
 /// New result object `tag` holding owned `payload`.
@@ -123,8 +115,7 @@ fn rt_fs_read() -> Func {
     let r = call(&mut f, "rt_fs_fail", vec![path, einval]);
     f.push(Ret(Some(r)));
     f.switch_to(has_path);
-    let (flags, mode) = (k(&mut f, 0), k(&mut f, 0));
-    let fd = syscall_v(&mut f, 2, &[p, flags, mode]);
+    let fd = call(&mut f, "os_open_read", vec![p]);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
     let zero = k(&mut f, 0);
     let neg = cmp(&mut f, Cond::L, fd, zero);
@@ -157,7 +148,7 @@ fn rt_fs_read() -> Func {
     f.push(Jump(rd));
     f.switch_to(rd);
     let (at, room) = (bin(&mut f, BinOp::Add, buf, len), bin(&mut f, BinOp::Sub, cap, len));
-    let n = syscall_v(&mut f, 0, &[fd, at, room]);
+    let n = call(&mut f, "os_read", vec![fd, at, room]);
     let (eintr, chk, more) = (k(&mut f, -4), f.block(), f.block());
     let retry = cmp(&mut f, Cond::E, n, eintr);
     f.push(Branch(retry, head, chk));
@@ -205,8 +196,7 @@ fn rt_fs_write() -> Func {
     let r = call(&mut f, "rt_fs_fail", vec![path, einval]);
     f.push(Ret(Some(r)));
     f.switch_to(has_path);
-    let (flags, mode) = (k(&mut f, 0x241), k(&mut f, 0o644));
-    let fd = syscall_v(&mut f, 2, &[p, flags, mode]);
+    let fd = call(&mut f, "os_open_write", vec![p]);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
     let zero = k(&mut f, 0);
     let neg = cmp(&mut f, Cond::L, fd, zero);
@@ -225,7 +215,7 @@ fn rt_fs_write() -> Func {
     f.push(Branch(more, wr, done));
     f.switch_to(wr);
     let (at, left) = (bin(&mut f, BinOp::Add, src, off), bin(&mut f, BinOp::Sub, len, off));
-    let n = syscall_v(&mut f, 1, &[fd, at, left]);
+    let n = call(&mut f, "os_write", vec![fd, at, left]);
     let (eintr, chk, adv) = (k(&mut f, -4), f.block(), f.block());
     let retry = cmp(&mut f, Cond::E, n, eintr);
     f.push(Branch(retry, head, chk));
@@ -259,10 +249,9 @@ fn rt_fs_exists() -> Func {
     f.switch_to(no);
     f.push(Ret(Some(zero)));
     f.switch_to(has);
-    let r = syscall_v(&mut f, 21, &[p, zero]);
+    let r = call(&mut f, "os_exists", vec![p]);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
-    let ok = cmp(&mut f, Cond::E, r, zero);
-    f.push(Ret(Some(ok)));
+    f.push(Ret(Some(r)));
     f.finish()
 }
 
@@ -326,7 +315,7 @@ fn rt_io_read_line() -> Func {
     // read errors are treated as EOF
     f.switch_to(refill);
     let (fd, size) = (k(&mut f, 0), k(&mut f, IO_BUF));
-    let n = syscall_v(&mut f, 0, &[fd, buf, size]);
+    let n = call(&mut f, "os_read", vec![fd, buf, size]);
     let eintr = k(&mut f, -4);
     let retry = cmp(&mut f, Cond::E, n, eintr);
     f.push(Branch(retry, head, chk));
