@@ -1,0 +1,48 @@
+fn main():
+    # 5 int keys colliding in an 8-slot table (only 5 fit before rebuild)
+    let m: map[int, int] = {}
+    m[-192] = 1
+    m[-185] = 2
+    m[-176] = 3
+    m[-167] = 4
+    print(m.remove(-192))
+    print(m.remove(-176))
+    print(m[-185] + m[-167])
+    print(m.contains(-192))
+    print(m.contains(-176))
+    m[-160] = 5
+    m[-192] = 6
+    print(m.keys().len())
+    for k in m:
+        print(k.to_str() + "=" + m[k].to_str())
+    let s: map[str, int] = {}
+    s["s0"] = 1
+    s["s8"] = 2
+    s["s11"] = 3
+    s["s19"] = 4
+    s.remove("s0")
+    s.remove("s11")
+    print(s["s8"] + s["s19"])
+    s["s20"] = 5
+    s["s0"] = 6
+    s["s11"] = 7
+    for k in s:
+        print(k + "=" + s[k].to_str())
+    # grow big then shrink then regrow
+    let g: map[int, int] = {}
+    for i in 0..30000:
+        g[i] = i
+    for i in 0..29990:
+        g.remove(i)
+    for i in 0..20:
+        g[100000 + i] = i
+    var t = 0
+    for k in g:
+        t += g[k]
+    print(g.len().to_str() + " " + t.to_str() + " " + g.keys()[0].to_str() + " " + g.keys()[29].to_str())
+    # same key insert/remove many times
+    let one: map[str, str] = {}
+    for i in 0..100000:
+        one["x"] = "y" + i.to_str()
+        one.remove("x")
+    print(one.len())

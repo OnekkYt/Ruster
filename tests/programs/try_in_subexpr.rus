@@ -1,0 +1,91 @@
+struct P:
+    a: str
+    b: str
+    c: list[str]
+
+enum V:
+    Two(a: str, b: str)
+
+fn bad(x: int) -> str!:
+    if x > 0:
+        return error("bad " + x.to_str())
+    return "ok" + x.to_str()
+
+fn badi(x: int) -> int!:
+    if x > 0:
+        return error("badi")
+    return 0
+
+fn cat(a: str, b: str) -> str:
+    return a + b
+
+fn t1(x: int) -> str!:
+    return cat("a" + "b", try bad(x))
+
+fn t2(x: int) -> list[str]!:
+    let s = "s" + "s"
+    return [s + "x", try bad(x), s + "y"]
+
+fn t3(x: int) -> map[str, str]!:
+    return {"a" + "b": "c" + "d", try bad(x): "e" + "f"}
+
+fn t4(x: int) -> P!:
+    return P(a: "q" + "q", b: try bad(x), c: ["r" + "r"])
+
+fn t5(x: int) -> V!:
+    return V.Two(a: "q" + "q", b: try bad(x))
+
+fn t6(x: int) -> str!:
+    let xs = ["a" + "1", "b" + "2"]
+    return xs.slice(0, try badi(x) + 1).join(",") + (try bad(x))
+
+fn t7(x: int) -> str!:
+    let f = fn(a: str, b: str) -> str: return a + b
+    let r = f("z" + "z", try bad(x))
+    return r
+
+fn t8(x: int) -> str!:
+    var m: map[str, list[str]] = {"k": []}
+    for i in 0..3:
+        let tmp = "t" + i.to_str()
+        m["k"].push(tmp + (try bad(x - 2 + i)))
+    return m["k"].join(",")
+
+fn t9(x: int) -> str!:
+    var o: str? = "a" + "b"
+    if let s = o:
+        let g = fn() -> str!:
+            return s + (try bad(x))
+        return try g()
+    return "none"
+
+fn t10(x: int) -> str!:
+    let p = P(a: "1" + "1", b: "", c: [])
+    p.c.push(p.a + (try bad(x)))
+    return p.c[0]
+
+fn show(r: str!):
+    match r:
+        ok v: print(v)
+        err e: print(e.message)
+
+fn main():
+    for x in 0..2:
+        show(t1(x))
+        match t2(x):
+            ok l: print(l.join(","))
+            err e: print(e.message)
+        match t3(x):
+            ok m: print(m.len())
+            err e: print(e.message)
+        match t4(x):
+            ok p: print(p.b)
+            err e: print(e.message)
+        match t5(x):
+            ok v: print("v")
+            err e: print(e.message)
+        show(t6(x))
+        show(t7(x))
+        show(t8(x))
+        show(t9(x))
+        show(t10(x))

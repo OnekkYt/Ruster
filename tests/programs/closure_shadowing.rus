@@ -1,0 +1,36 @@
+fn main():
+    var x = 1
+    let f = fn() -> int:
+        x += 1
+        return x
+    if true:
+        var x = 100
+        x += 5
+        print(f())
+        print(x)
+        let g = fn() -> int: return x
+        x = 7
+        print(g())
+    print(x)
+    let h = fn() -> int:
+        var x = 50
+        x += 1
+        return x
+    print(h())
+    print(x)
+    let k = fn(x: int) -> int: return x * 3
+    print(k(4))
+    print(x)
+    var s = "a"
+    let ap = fn():
+        s = s + "b"
+    if true:
+        let s = "shadow" + ""
+        ap()
+        print(s)
+    print(s)
+    let x2 = fn() -> int:
+        let y = x + 1
+        let x = y * 10
+        return x
+    print(x2())

@@ -1,0 +1,71 @@
+fn key_of(j: int) -> int:
+    return (j - 500) * 4096
+
+fn main():
+    let m: map[int, int] = {}
+    let s: map[str, str] = {}
+    var present: list[bool] = []
+    var vals: list[int] = []
+    var stamp: list[int] = []
+    for j in 0..1000:
+        present.push(false)
+        vals.push(0)
+        stamp.push(0)
+    var x = 12345
+    var seq = 0
+    var bad = 0
+    for step in 0..50000:
+        x = (x * 1103515245 + 12345) % 2147483648
+        let j = (x / 16) % 1000
+        let op = (x / 65536) % 3
+        let kk = key_of(j)
+        let sk = "k" + kk.to_str()
+        if op == 0:
+            if not present[j]:
+                seq += 1
+                stamp[j] = seq
+            present[j] = true
+            vals[j] = step
+            m[kk] = step
+            s[sk] = "v" + step.to_str()
+        elif op == 1:
+            let r1 = m.remove(kk)
+            let r2 = s.remove(sk)
+            if r1 != present[j] or r2 != present[j]:
+                bad += 1
+            present[j] = false
+        else:
+            if m.contains(kk) != present[j] or s.contains(sk) != present[j]:
+                bad += 1
+            if present[j]:
+                if m[kk] != vals[j] or s[sk] != "v" + vals[j].to_str():
+                    bad += 1
+                match m.get(kk):
+                    some v:
+                        if v != vals[j]: bad += 1
+                    none: bad += 1
+            else:
+                match s.get(sk):
+                    some v: bad += 1
+                    none: bad += 0
+        if step % 5000 == 4999:
+            var live = 0
+            for j2 in 0..1000:
+                if present[j2]: live += 1
+            if m.len() != live or s.len() != live:
+                bad += 1
+            var last = 0
+            for k in m:
+                let jj = k / 4096 + 500
+                if not present[jj] or stamp[jj] <= last:
+                    bad += 1
+                last = stamp[jj]
+            last = 0
+            let ks = s.keys()
+            for i in 0..ks.len():
+                let jj = ks[i].slice(1, ks[i].len()).to_int().unwrap() / 4096 + 500
+                if not present[jj] or stamp[jj] <= last:
+                    bad += 1
+                last = stamp[jj]
+    print(bad)
+    print(m.len())

@@ -1,0 +1,105 @@
+struct Node:
+    name: str
+    weak p: Node
+    weak q: Node
+
+enum Shape:
+    Circle(r: int)
+    Empty
+
+struct H:
+    weak e: Shape
+    weak l: list[int]
+    weak m: map[str, int]
+    weak f: fn(int) -> int
+
+fn mk(n: str) -> Node:
+    return Node(name: n, p: none, q: none)
+
+fn show(o: Node?) -> str:
+    if let x = o:
+        return x.name
+    return "none"
+
+fn dbl(x: int) -> int:
+    return x * 2
+
+fn main():
+    # holder dies before target
+    let t = mk("t")
+    var h = mk("h")
+    h.p = t
+    h = mk("h2")
+    print(show(t.p))
+    # target re-pointed many times
+    var i = 0
+    while i < 1000:
+        let x = mk("x" + i.to_str())
+        h.p = x
+        h.p = t
+        i += 1
+    print(show(h.p))
+    # two weak fields to the same target, target dies
+    var tgt = mk("tgt")
+    h.p = tgt
+    h.q = tgt
+    print(show(h.p) + show(h.q))
+    tgt = mk("other")
+    print(show(h.p) + show(h.q))
+    h.p = none
+    print(show(h.q))
+    h.q = none
+    # last strong ref dropped while a weak read (some) is alive
+    var u = mk("u")
+    h.p = u
+    let r = h.p
+    u = mk("u2")
+    print(show(r))
+    print(show(h.p))
+    # zombie never revived
+    var z = mk("z")
+    h.q = z
+    z = mk("z2")
+    print(show(h.q))
+    print(show(h.q))
+    # self weak, both fields
+    let s = mk("s")
+    s.p = s
+    s.q = s
+    print(show(s.p) + show(s.q))
+    # enum / list / map / closure targets
+    var e = Shape.Circle(r: 3)
+    var l = [1, 2, 3]
+    var m: map[str, int] = {"a": 1}
+    var k = 10
+    var f = fn(x: int) -> int: return x + k
+    let hh = H(e: e, l: l, m: m, f: f)
+    if let ee = hh.e:
+        match ee:
+            Circle(r): print(r)
+            Empty: print("empty")
+    if let ll = hh.l: print(ll.len())
+    if let mm = hh.m: print(mm["a"])
+    if let ff = hh.f: print(ff(5))
+    e = Shape.Empty
+    l = []
+    m = {"b": 2}
+    f = dbl
+    match hh.e:
+        some x: print("alive")
+        none: print("gone")
+    match hh.l:
+        some x: print("alive")
+        none: print("gone")
+    match hh.m:
+        some x: print("alive")
+        none: print("gone")
+    match hh.f:
+        some x: print("alive")
+        none: print("gone")
+    hh.f = dbl
+    if let ff = hh.f: print(ff(5))
+    hh.e = Shape.Empty
+    match hh.e:
+        some x: print("imm")
+        none: print("gone")

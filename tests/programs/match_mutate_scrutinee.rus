@@ -1,0 +1,58 @@
+enum E:
+    A(s: str, xs: list[str])
+    B
+
+struct H:
+    e: E
+    o: str?
+    r: int!
+    m: map[int, E]
+
+fn main():
+    let h = H(e: E.A(s: "x" + "y", xs: ["p" + "q"]), o: "o" + "p", r: 3, m: {1: E.A(s: "m" + "1", xs: [])})
+    match h.e:
+        A(s, xs):
+            h.e = E.B
+            xs.push("z" + "z")
+            print(s + xs.join(","))
+        B: print("b")
+    if let s = h.o:
+        h.o = none
+        print(s)
+    match h.r:
+        ok v:
+            h.r = error("gone")
+            print(v)
+        err e: print(e.message)
+    match h.r:
+        ok v: print(v)
+        err e:
+            h.r = 5
+            print(e.message)
+    match h.m[1]:
+        A(s, xs):
+            h.m.remove(1)
+            h.m[2] = E.B
+            print(s)
+        B: print("B")
+    for k in h.m:
+        h.m.remove(k)
+        print(k)
+    let f = fn() -> str:
+        match h.e:
+            A(s, xs): return s
+            B:
+                h.e = E.A(s: "re" + "set", xs: [])
+                return "was b"
+    print(f())
+    print(f())
+    var i = 0
+    while i < 3:
+        i += 1
+        match h.e:
+            A(s, xs):
+                if i == 2:
+                    break
+                continue
+            B: return
+    print(i)

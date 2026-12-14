@@ -1,0 +1,48 @@
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd" + "")
+    return n / 2
+
+fn outer() -> int!:
+    let keep = "outer-local" + ""
+    var acc = ""
+    let f = fn(n: int) -> int!:
+        let tmp = "tmp" + n.to_str()
+        acc = acc + tmp
+        let h = try half(n)
+        return h
+    let g = fn(xs: list[int]) -> str:
+        let loc = "L" + ""
+        for x in xs:
+            let inner = "i" + x.to_str()
+            if x == 3:
+                return inner + loc
+            if x == 1:
+                continue
+            if x == 5:
+                break
+        return loc
+    print(g([1, 2, 3]))
+    print(g([1, 5, 3]))
+    let w = fn() -> int:
+        var i = 0
+        while true:
+            let s = "s" + i.to_str()
+            i += 1
+            if i > 3:
+                break
+        return i
+    print(w())
+    match f(3):
+        ok v: print(v)
+        err e: print(e.message)
+    let v = try f(4)
+    print(acc + keep)
+    let r = try f(5)
+    print("unreached")
+    return r + v
+
+fn main():
+    match outer():
+        ok v: print(v)
+        err e: print("main " + e.message)

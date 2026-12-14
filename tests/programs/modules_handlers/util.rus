@@ -1,0 +1,41 @@
+use fs
+
+enum Cmd:
+    Add(text: str)
+    Del(n: int)
+    Quit
+
+struct Box:
+    items: list[str]
+    weak owner: Box
+
+fn parse(line: str) -> Cmd!:
+    let parts = line.split(" ")
+    if parts[0] == "add":
+        return Cmd.Add(text: parts[1])
+    if parts[0] == "del":
+        if let n = parts[1].to_int():
+            return Cmd.Del(n: n)
+        return error("bad number " + parts[1])
+    if parts[0] == "quit":
+        return Cmd.Quit
+    return error("unknown " + parts[0])
+
+fn handlers(b: Box) -> map[str, fn(Cmd) -> !]:
+    var m: map[str, fn(Cmd) -> !] = {}
+    m["run"] = fn(c: Cmd) -> !:
+        match c:
+            Add(t): b.items.push(t)
+            Del(n):
+                if n >= b.items.len():
+                    return error("no item " + n.to_str())
+                let x = b.items[n]
+                b.items = b.items.slice(0, n)
+            Quit: return
+    m["boom"] = fn(c: Cmd) -> !:
+        let xs = [1]
+        print(xs[5])
+    return m
+
+fn save(b: Box, path: str) -> !:
+    try fs.write(path, b.items.join("\n"))
