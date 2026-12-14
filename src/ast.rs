@@ -13,7 +13,8 @@ pub struct Program {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub name: String,
-    pub fields: Vec<(String, TypeExpr)>,
+    /// (name, type, weak): a `weak` field reads as `T?` and does not keep its target alive.
+    pub fields: Vec<(String, TypeExpr, bool)>,
     pub line: u32,
     pub col: u32,
     /// Index of the source file (0 = the entry).

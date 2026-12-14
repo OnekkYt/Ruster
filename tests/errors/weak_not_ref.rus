@@ -1,0 +1,5 @@
+# error: error: weak needs a reference type
+struct P:
+    weak n: int
+fn main():
+    print(1)

@@ -89,15 +89,15 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool) -> Module {
     m
 }
 
-/// Drop fn `name` that releases the refs at `offs`. Only decs: the free loop in rt_dec drains whatever
-/// this queues, so nesting never recurses.
-fn dec_fields(name: &str, offs: &[i32]) -> Func {
+/// Drop fn `name` that releases the refs at `offs`, each with its release fn (`rt_dec`, or `rt_weak_dec`
+/// for a weak field). Only decs: the free loop in rt_dec drains whatever this queues, so nesting never recurses.
+fn dec_fields(name: &str, offs: &[(i32, &str)]) -> Func {
     let mut f = FnBuilder::new(name, 1);
     let p = f.param(0);
-    for &off in offs {
+    for &(off, release) in offs {
         let v = f.vreg();
         f.push(Load(v, p, off));
-        f.push(Call(None, "rt_dec".into(), vec![v]));
+        f.push(Call(None, release.into(), vec![v]));
     }
     f.push(Ret(None));
     f.finish()
@@ -211,16 +211,22 @@ struct Out {
 
 /// Struct objects: header, then 8 bytes per field in declaration order.
 fn field_off(prog: &Program, si: usize, field: &str) -> i32 {
-    16 + 8 * prog.structs[si].fields.iter().position(|(n, _)| n == field).expect("checker resolved field") as i32
+    16 + 8 * prog.structs[si].fields.iter().position(|(n, ..)| n == field).expect("checker resolved field") as i32
 }
 
-/// Offsets of struct `si`'s ref fields; non-empty means it gets a `drop_<Struct>` fn.
-fn ref_fields(prog: &Program, si: usize) -> Vec<i32> {
+/// Offsets of struct `si`'s ref fields with their release fn; non-empty means it gets a `drop_<Struct>` fn.
+/// A weak field holds its bare target (or 0), released through the weak count.
+fn ref_fields(prog: &Program, si: usize) -> Vec<(i32, &'static str)> {
     let fs = &prog.structs[si].fields;
     (0..fs.len())
         .filter(|&k| crate::types::resolve(prog, &fs[k].1).expect("checker resolved field types").is_ref())
-        .map(|k| 16 + 8 * k as i32)
+        .map(|k| (16 + 8 * k as i32, if fs[k].2 { "rt_weak_dec" } else { "rt_dec" }))
         .collect()
+}
+
+/// Whether `x.name` is a weak field.
+fn is_weak(prog: &Program, x: &Expr, name: &str) -> bool {
+    matches!(ty(x), Type::Struct(si) if prog.structs[si].fields.iter().any(|(n, _, w)| n == name && *w))
 }
 
 /// Enum objects: header, `[16]` tag (variant index), then payload field i at `[24 + 8i]`.
@@ -462,6 +468,15 @@ impl<'a> Cx<'a> {
                         };
                         let v = self.combine(*op, cur, v, &t, s.line); // the variable is borrowed as is
                         self.store(dst, v, t.is_ref());
+                    }
+                    ExprKind::Field(x, f) if is_weak(self.prog, x, f) => {
+                        let mark = self.mark();
+                        let v = self.val_held(value); // value first, like a plain field
+                        let o = self.val(x);
+                        self.unhold(mark);
+                        let off = self.field_of(x, f);
+                        self.weak_store(o, off, v);
+                        self.dec(o);
                     }
                     ExprKind::Field(x, f) => {
                         let off = self.field_of(x, f);
@@ -818,7 +833,7 @@ impl<'a> Cx<'a> {
         if caps.is_empty() {
             self.push(Const(drop, 0));
         } else {
-            let offs: Vec<i32> = (0..caps.len()).map(cap_off).collect();
+            let offs: Vec<(i32, &str)> = (0..caps.len()).map(|i| (cap_off(i), "rt_dec")).collect();
             self.out.funcs.push(dec_fields(&format!("drop_{name}"), &offs));
             self.push(AddrFunc(drop, format!("drop_{name}")));
         }
@@ -876,6 +891,20 @@ impl<'a> Cx<'a> {
         if t.is_ref() { self.inc(v); } // before the wrapper may go
         self.dec(o);
         Some(v)
+    }
+
+    /// Point weak field `off` of struct `o` (borrowed) at the target of optional `v` (owned, consumed).
+    fn weak_store(&mut self, o: V, off: i32, v: V) {
+        let (t, tag, has, end) = (self.konst(0), self.f.vreg(), self.f.block(), self.f.block());
+        self.push(Load(tag, v, 16));
+        self.push(Branch(tag, has, end));
+        self.goto(has);
+        self.push(Load(t, v, payload_off(0)));
+        self.push(Jump(end));
+        self.goto(end);
+        let off = self.konst(off as i64);
+        self.push(Call(None, "rt_weak_set".into(), vec![o, off, t]));
+        self.dec(v);
     }
 
     /// Offset of field `name` of the struct or `error` that `x` evaluates to.
@@ -1243,7 +1272,12 @@ impl<'a> Cx<'a> {
                 }
                 let o = self.call("rt_alloc", vec![size, drop]);
                 for ((name, _), x) in fields.iter().zip(vs) {
-                    self.push(Store(o, field_off(self.prog, si, name), x)); // moved into the field
+                    let off = field_off(self.prog, si, name);
+                    if is_weak(self.prog, e, name) {
+                        self.weak_store(o, off, x);
+                    } else {
+                        self.push(Store(o, off, x)); // moved into the field
+                    }
                 }
                 o
             }
@@ -1271,6 +1305,22 @@ impl<'a> Cx<'a> {
                     self.push(Store(o, payload_off(i), x)); // moved into the payload slot
                 }
                 o
+            }
+            ExprKind::Field(x, name) if is_weak(self.prog, x, name) => {
+                let (o, off) = (self.val(x), self.konst(self.field_of(x, name) as i64));
+                let t = self.call("rt_weak_get", vec![o, off]); // owned, or 0 when the target is gone
+                self.dec(o);
+                let (r, some, none, end) = (self.f.vreg(), self.f.block(), self.f.block(), self.f.block());
+                self.push(Branch(t, some, none));
+                self.goto(some);
+                let w = self.wrapper(1, t, true);
+                self.push(Copy(r, w));
+                self.push(Jump(end));
+                self.goto(none);
+                self.push(AddrData(r, "opt_none".into())); // immortal: owning it needs no inc
+                self.push(Jump(end));
+                self.goto(end);
+                r
             }
             ExprKind::Field(x, name) => {
                 let off = self.field_of(x, name);

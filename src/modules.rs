@@ -67,7 +67,7 @@ fn qualify(p: &mut Program, m: &str) {
     let mut q = Q { m, types, fns, scopes: vec![] };
     for s in &mut p.structs {
         q.qualify(&mut s.name);
-        for (_, t) in &mut s.fields { q.ty(t); }
+        for (_, t, _) in &mut s.fields { q.ty(t); }
     }
     for e in &mut p.enums {
         q.qualify(&mut e.name);

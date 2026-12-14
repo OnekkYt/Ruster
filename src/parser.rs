@@ -190,9 +190,10 @@ impl<'a> P<'a> {
         if self.next() != Tok::Indent { self.i -= 1; return self.unexpected("an indented block"); }
         let mut fields = vec![];
         while *self.peek() != Tok::Dedent && *self.peek() != Tok::Eof {
+            let weak = self.eat_kw("weak");
             let f = self.ident()?;
             self.expect_op(":")?;
-            fields.push((f, self.type_expr()?));
+            fields.push((f, self.type_expr()?, weak));
             self.newline()?;
         }
         self.eat_dedent();

@@ -1,0 +1,95 @@
+struct Node:
+    name: str
+    kids: list[Node]
+    weak parent: Node
+
+enum Color:
+    Red
+    Blue
+
+struct Tag:
+    weak color: Color
+
+struct Names:
+    weak xs: list[str]
+
+fn leaf(name: str) -> Node:
+    let kids: list[Node] = []
+    return Node(name: name, kids: kids, parent: none)
+
+fn parent_name(n: Node) -> str:
+    if let p = n.parent:
+        return p.name
+    return "none"
+
+fn main():
+    var root = leaf("root")
+    for i in 0..3:
+        let c = leaf("kid" + i.to_str())
+        c.parent = root
+        root.kids.push(c)
+    print(parent_name(root.kids[1]))
+    print(parent_name(root))
+    let kept = root.kids[2]
+    root = leaf("other")
+    print(parent_name(kept))
+    kept.parent = none
+    print(parent_name(kept))
+
+    # a weak field may be given a value, an optional or none in the literal
+    let a = leaf("a")
+    let maybe: Node? = a
+    let b = Node(name: "b", kids: [a], parent: maybe)
+    let c = Node(name: "c", kids: [b], parent: b)
+    print(parent_name(b) + " " + parent_name(c))
+    a.parent = c
+    print(parent_name(a))
+
+    # a node that is its own weak parent
+    let s = leaf("self")
+    s.parent = s
+    print(parent_name(s))
+
+    # weak target that dies while the holder lives, then is replaced
+    let holder = leaf("holder")
+    holder.parent = leaf("temp")
+    print(parent_name(holder))
+    holder.parent = root
+    print(parent_name(holder))
+
+    # immortal targets
+    let t = Tag(color: Color.Red)
+    if let col = t.color:
+        match col:
+            Red: print("red")
+            Blue: print("blue")
+
+    # a weak target list keeps its element kind (slice reads the drop fn next to the weak count)
+    var xs = ["x" + "1", "y" + "2"]
+    let names = Names(xs: xs)
+    var part: list[str] = []
+    if let l = names.xs:
+        part = l.slice(0, 2)
+    xs = []
+    print(part.join(","))
+    part.push("z" + "3")
+    print(part[0] + part[2])
+    match names.xs:
+        some l: print("alive")
+        none: print("gone")
+
+    # 10,000-node parent/child structure: chain and wide tree
+    var top = leaf("top")
+    var cur = top
+    for i in 0..10000:
+        let n = leaf("n")
+        n.parent = cur
+        cur.kids.push(n)
+        cur = n
+    print(parent_name(cur))
+    let wide = leaf("wide")
+    for i in 0..10000:
+        let n = leaf("w")
+        n.parent = wide
+        wide.kids.push(n)
+    print(parent_name(wide.kids[9999]))

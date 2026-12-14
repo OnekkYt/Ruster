@@ -194,6 +194,23 @@ const SMALL_MAX: i64 = 4096;
 const CHUNK: i64 = 65536;
 /// Written into the rc of a freed object: no live count (> 0) or immortal mark (-1) can equal it.
 const FREED: i64 = i64::MIN;
+/// The rc of an object whose strong count reached 0 while weak references remain: dropped, memory kept
+/// until its weak count reaches 0.
+const ZOMBIE: i64 = i64::MIN + 1;
+/// Object header word `[8]`: drop fn address (low 32 bits; code sits far below 4 GiB) | weak count << 32.
+const WEAK_ONE: i64 = 1 << 32;
+
+/// The drop fn address in p's header word `[8]` (0 for none).
+fn drop_addr(f: &mut FnBuilder, p: V) -> V {
+    let (w, mask) = (load(f, p, 8), k(f, 0xffff_ffff));
+    bin(f, BinOp::And, w, mask)
+}
+
+/// p's weak count.
+fn weak_count(f: &mut FnBuilder, p: V) -> V {
+    let (w, c32) = (load(f, p, 8), k(f, 32));
+    bin(f, BinOp::Shr, w, c32)
+}
 
 fn mmap(f: &mut FnBuilder, len: V) -> V {
     let (nr, z, prot, flags, fd, r) = (k(f, 9), k(f, 0), k(f, 3), k(f, 0x22), k(f, -1), f.vreg());
@@ -335,15 +352,15 @@ fn rt_alloc() -> Func {
     f.finish()
 }
 
-/// Shared head of rt_inc/rt_dec: returns to `ret` when p is 0 or immortal, panics on a freed object;
-/// otherwise leaves the builder in a fresh block and returns p's rc.
+/// Shared head of rt_inc/rt_dec: returns to `ret` when p is 0 or immortal, panics on a freed or zombie
+/// object; otherwise leaves the builder in a fresh block and returns p's rc.
 fn rc_guard(f: &mut FnBuilder, p: V, ret: crate::ir::BlockId) -> V {
     let (live, chk, uaf, ok) = (f.block(), f.block(), f.block(), f.block());
     f.push(Branch(p, live, ret));
     f.switch_to(live);
     let rc = load(f, p, 0);
-    let freed = k(f, FREED); // checked first: the poison is negative too
-    let is_freed = cmp(f, Cond::E, rc, freed);
+    let zombie = k(f, ZOMBIE); // FREED and ZOMBIE are checked first: they are negative too
+    let is_freed = cmp(f, Cond::Le, rc, zombie);
     f.push(Branch(is_freed, uaf, chk));
     f.switch_to(chk);
     let zero = k(f, 0);
@@ -401,11 +418,20 @@ fn rt_dec() -> Func {
     f.push(Store(pend, 0, rest));
     let freed = k(&mut f, FREED);
     f.push(Store(q, 0, freed));
-    let d = load(&mut f, q, 8);
-    f.push(Branch(d, drop, free));
+    let (dropped, zombie) = (f.block(), f.block());
+    let d = drop_addr(&mut f, q);
+    f.push(Branch(d, drop, dropped));
     f.switch_to(drop);
     f.push(CallInd(None, d, vec![q])); // decs children: may push more onto pending
-    f.push(Jump(free));
+    f.push(Jump(dropped));
+    // Read after the drop: it may have released weak references to q itself.
+    f.switch_to(dropped);
+    let wc = weak_count(&mut f, q);
+    f.push(Branch(wc, zombie, free));
+    f.switch_to(zombie);
+    let zk = k(&mut f, ZOMBIE);
+    f.push(Store(q, 0, zk)); // rt_weak_dec frees it when the last weak reference goes
+    f.push(Jump(head));
     f.switch_to(free);
     f.push(Call(None, "rt_mem_free".into(), vec![q]));
     f.push(Jump(head));
@@ -415,6 +441,81 @@ fn rt_dec() -> Func {
     f.push(Jump(ret));
     f.switch_to(ret);
     f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_weak_set(obj, off, target or 0): point the weak field at `[obj + off]` at the target (its weak count
+/// goes up), releasing the old target's weak reference. Immortal targets keep weak count 0.
+fn rt_weak_set() -> Func {
+    let mut f = FnBuilder::new("rt_weak_set", 3);
+    let (o, off, t) = (f.param(0), f.param(1), f.param(2));
+    let (live, inc, set) = (f.block(), f.block(), f.block());
+    f.push(Branch(t, live, set));
+    f.switch_to(live);
+    let (rc, neg1) = (load(&mut f, t, 0), k(&mut f, -1));
+    let imm = cmp(&mut f, Cond::E, rc, neg1);
+    f.push(Branch(imm, set, inc));
+    f.switch_to(inc);
+    let (w, one) = (load(&mut f, t, 8), k(&mut f, WEAK_ONE));
+    let w1 = bin(&mut f, BinOp::Add, w, one);
+    f.push(Store(t, 8, w1));
+    f.push(Jump(set));
+    f.switch_to(set);
+    let p = bin(&mut f, BinOp::Add, o, off);
+    let old = load(&mut f, p, 0);
+    f.push(Store(p, 0, t));
+    f.push(Call(None, "rt_weak_dec".into(), vec![old]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_weak_dec(target or 0): drop one weak reference; a zombie whose weak count reaches 0 is freed.
+/// The target may be mid-drop or queued in `pending` (its rc is then not ZOMBIE): the free loop frees it.
+fn rt_weak_dec() -> Func {
+    let mut f = FnBuilder::new("rt_weak_dec", 1);
+    let t = f.param(0);
+    let (live, dec, zchk, free, ret) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(t, live, ret));
+    f.switch_to(live);
+    let (rc, neg1) = (load(&mut f, t, 0), k(&mut f, -1));
+    let imm = cmp(&mut f, Cond::E, rc, neg1);
+    f.push(Branch(imm, ret, dec));
+    f.switch_to(dec);
+    let (w, one) = (load(&mut f, t, 8), k(&mut f, WEAK_ONE));
+    let w1 = bin(&mut f, BinOp::Sub, w, one);
+    f.push(Store(t, 8, w1));
+    let zk = k(&mut f, ZOMBIE);
+    let is_z = cmp(&mut f, Cond::E, rc, zk);
+    f.push(Branch(is_z, zchk, ret));
+    f.switch_to(zchk);
+    let wc = weak_count(&mut f, t);
+    f.push(Branch(wc, ret, free));
+    f.switch_to(free);
+    f.push(Call(None, "rt_mem_free".into(), vec![t]));
+    f.push(Jump(ret));
+    f.switch_to(ret);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_weak_get(obj, off) -> the target of weak field `[obj + off]`, inc'd; 0 when unset or a zombie.
+fn rt_weak_get() -> Func {
+    let mut f = FnBuilder::new("rt_weak_get", 2);
+    let (o, off) = (f.param(0), f.param(1));
+    let (set, alive, gone) = (f.block(), f.block(), f.block());
+    let p = bin(&mut f, BinOp::Add, o, off);
+    let t = load(&mut f, p, 0);
+    f.push(Branch(t, set, gone));
+    f.switch_to(set);
+    let (rc, zk) = (load(&mut f, t, 0), k(&mut f, ZOMBIE));
+    let is_z = cmp(&mut f, Cond::E, rc, zk);
+    f.push(Branch(is_z, gone, alive));
+    f.switch_to(alive);
+    f.push(Call(None, "rt_inc".into(), vec![t]));
+    f.push(Ret(Some(t)));
+    f.switch_to(gone);
+    let z = k(&mut f, 0);
+    f.push(Ret(Some(z)));
     f.finish()
 }
 
@@ -1253,7 +1354,7 @@ fn rt_list_slice() -> Func {
     let bad = bin(&mut f, BinOp::Or, c, c3);
     panic_if(&mut f, bad, "msg_bounds", line);
     // Whether the elements are refs is told by the list's drop fn.
-    let (drop, refs_fn, n) = (load(&mut f, l, 8), f.vreg(), bin(&mut f, BinOp::Sub, b, a));
+    let (drop, refs_fn, n) = (drop_addr(&mut f, l), f.vreg(), bin(&mut f, BinOp::Sub, b, a));
     f.push(AddrFunc(refs_fn, "rt_list_drop_refs".into()));
     let refs = cmp(&mut f, Cond::E, drop, refs_fn);
     let out = call(&mut f, "rt_list_new", vec![n, refs]);
@@ -1389,6 +1490,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool) {
     m.funcs.extend([
         s.finish(), rt_oom(), rt_overflow_handler(), rt_sigreturn_stub(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
+        rt_weak_set(), rt_weak_dec(), rt_weak_get(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(), rt_drop_payload(), drop_slot16("rt_error_drop"), drop_slot16("rt_box_drop_ref"),

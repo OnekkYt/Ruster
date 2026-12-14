@@ -75,11 +75,18 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
     for s in &prog.structs {
         c.file = s.file;
         let mut fs: Vec<(String, Type)> = vec![];
-        for (n, t) in &s.fields {
+        for (n, t, weak) in &s.fields {
             if fs.iter().any(|(m, _)| m == n) {
                 return err(s.line, s.col, format!("duplicate field '{}' in struct '{}'", n, s.name));
             }
-            fs.push((n.clone(), c.resolve(t, s.line, s.col)?));
+            let mut t = c.resolve(t, s.line, s.col)?;
+            if *weak {
+                if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Map(..) | Type::Fn(..)) {
+                    return err(s.line, s.col, "weak needs a reference type");
+                }
+                t = Type::Option(Box::new(t)); // reads as `T?`; lowering stores the bare target or 0
+            }
+            fs.push((n.clone(), t));
         }
         c.structs.push(fs);
     }
