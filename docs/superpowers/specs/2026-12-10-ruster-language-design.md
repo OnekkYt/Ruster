@@ -217,6 +217,13 @@ per element type used. Map keys in v1: `int` and `str` only. Allocator sits on `
 4. **UI on Windows** — `ui` module on user32/gdi32. Test: the notes app.
 5. **UI on Linux** — dynamic ELF + GTK 3. Test: the same notes app source, unchanged.
 6. **Threads + channels.**
+7. **Typo fixer** (user request, after the language is done) — every "unknown name/keyword"
+   error suggests the closest match (`did you mean 'count'?`); a file starting with `use autofix`
+   gets close typos fixed automatically (≤1 wrong letter for words up to 4 letters, ≤2 for
+   longer; keywords, names, fields, methods, types), each fix printed as
+   `<file>:<line>:<col>: fixed 'swich' -> 'match'`; ties are an error listing the options;
+   common words from other languages map too (`switch`→`match`, `def`/`func`→`fn`,
+   `null`/`nil`→`none`, `True`/`False`→`true`/`false`); the source file is never modified.
 
 ## 10. Testing
 
