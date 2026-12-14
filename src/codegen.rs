@@ -87,6 +87,8 @@ pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> {
             (elf::CODE_VADDR, elf::rodata_vaddr(code_len), elf::data_vaddr(code_len, rodata.len()), None)
         }
         Target::Windows => {
+            let syscall = m.funcs.iter().flat_map(|f| f.blocks.iter().flatten()).any(|i| matches!(i, Inst::Syscall(..)));
+            assert!(!syscall, "Syscall on the Windows target (compiler bug)");
             let l = pe::layout(code_len, rodata.len(), &dlls);
             let va = |rva: u32| pe::IMAGE_BASE + rva as u64;
             (va(pe::TEXT_RVA), va(l.rodata_rva), va(l.data_rva), Some(l))
@@ -391,6 +393,17 @@ mod tests {
         f.push(CallImport(None, "kernel32.dll", "ExitProcess", vec![]));
         f.push(Ret(None));
         compile(&module(vec![f.finish()]), "_start", Target::Linux);
+    }
+
+    #[test]
+    #[should_panic(expected = "Syscall on the Windows target")]
+    fn syscall_on_windows_is_a_compiler_bug() {
+        let mut f = FnBuilder::new("_start", 0);
+        let v = f.vreg();
+        f.push(Const(v, 60));
+        f.push(Syscall(v, vec![v, v]));
+        f.push(Ret(None));
+        compile(&module(vec![f.finish()]), "_start", Target::Windows);
     }
 
     #[test]

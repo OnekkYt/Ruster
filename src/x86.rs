@@ -113,7 +113,7 @@ impl Asm {
         self.code.len() - 4
     }
     pub fn patch_rel32(&mut self, at: usize, target: usize) {
-        let v = (target as i64 - (at as i64 + 4)) as i32;
+        let v = i32::try_from(target as i64 - (at as i64 + 4)).expect("rel32 out of range");
         self.code[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
 }
@@ -124,6 +124,14 @@ mod tests {
     use Reg::*;
 
     fn enc(f: impl FnOnce(&mut Asm)) -> Vec<u8> { let mut a = Asm::new(); f(&mut a); a.code }
+
+    #[test]
+    #[should_panic(expected = "rel32 out of range")]
+    fn rel32_out_of_range_panics() {
+        let mut a = Asm::new();
+        let at = a.call_rel32();
+        a.patch_rel32(at, at + 4 + (1 << 31)); // one past i32::MAX
+    }
 
     #[test]
     fn encodings() {
