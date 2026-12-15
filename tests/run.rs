@@ -1025,8 +1025,11 @@ mod pe_tests {
             let pe = parse(build_windows_with(&root.join("tools/winpack").join(name), &["--leak-check"]));
             assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "{name}");
             if name != "ui_canvas.rus" { continue }
+            let plain = parse(build_windows(&root.join("tools/winpack").join(name)));
+            assert!(!plain.imports.iter().flat_map(|(_, s)| s).any(|(n, _)| n == "GetGuiResources"), "counted without --leak-check");
             let syms = |dll: &str| pe.imports.iter().find(|(d, _)| d == dll).map(|(_, s)| s.clone()).unwrap_or_default();
-            let wanted = [("user32.dll", &["BeginPaint", "EndPaint", "InvalidateRect", "FillRect", "GetClientRect", "PostMessageW"][..]),
+            let wanted = [("user32.dll", &["BeginPaint", "EndPaint", "InvalidateRect", "FillRect", "GetClientRect", "PostMessageW",
+                "GetGuiResources"][..]), // the GDI count: built with --leak-check
                 ("gdi32.dll", &["CreatePen", "CreateSolidBrush", "SelectObject", "DeleteObject", "MoveToEx", "LineTo", "Rectangle",
                     "SetBkMode", "SetTextColor", "TextOutW", "GetStockObject"][..]),
                 ("kernel32.dll", &["lstrlenW"][..])];

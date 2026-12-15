@@ -150,7 +150,7 @@ call :t ui_reentry 0 1
 call :t ui_text 0 1
 echo ui_closed shows an error box on purpose - click OK
 call :t ui_closed 101 0
-echo ui_canvas shows a window for a moment and closes it by itself - if it stays open, close it: that is a FAIL
+echo ui_canvas shows a window for a few seconds and closes it by itself - if it stays open, close it: that is a FAIL
 call :t ui_canvas 0 1
 echo ui_draw_outside shows an error box on purpose - click OK
 call :t ui_draw_outside 101 0

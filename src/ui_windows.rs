@@ -51,6 +51,7 @@ const NCM_MESSAGE_FONT: i32 = 408;
 
 const GWLP_USERDATA: i64 = -21;
 const WS_OVERLAPPEDWINDOW: i64 = 0x00cf_0000;
+const WS_CLIPCHILDREN: i64 = 0x0200_0000;
 const WS_CHILD: i64 = 0x4000_0000;
 const WS_VISIBLE: i64 = 0x1000_0000;
 const WS_VSCROLL: i64 = 0x0020_0000;
@@ -133,7 +134,7 @@ fn rt_ui_window() -> Func {
     let right_bottom = bin(&mut f, BinOp::Or, lo, hi);
     f.push(Store(r, 0, zero));
     f.push(Store(r, RECT_RIGHT, right_bottom));
-    let style = k(&mut f, WS_OVERLAPPEDWINDOW);
+    let style = k(&mut f, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN); // no erasing under the canvas: no flicker on resize
     f.push(CallImport(None, USER32, "AdjustWindowRectExForDpi", vec![r, style, zero, zero, dpi]));
     let (left_top, right_bottom) = (load(&mut f, r, 0), load(&mut f, r, RECT_RIGHT));
     // only the low 32 bits of each difference count: the sizes are ints
@@ -845,7 +846,10 @@ fn rt_ui_draw_text() -> Func {
 /// set up on the canvas object, and afterwards puts the dc's own pen and font back and deletes what the paint made.
 /// A paint can nest (on_draw -> redraw() -> a modal loop such as alert's): the outer paint's fields are saved in
 /// vregs and put back at the end.
-fn ui_canvas_proc() -> Func {
+/// With `leak_check` the process's GDI object count is taken before BeginPaint and after EndPaint; growth sets
+/// `ui_gdi_leak`, which `_start` reports. The program's first paint is not judged: gdi32 and user32 keep caches
+/// (solid brushes, DCs) that fill on first use and look like growth.
+fn ui_canvas_proc(leak_check: bool) -> Func {
     let mut f = FnBuilder::new("ui_canvas_proc", 4);
     let (hwnd, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
     let (live, paint, has_cv, draw, end, def) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
@@ -862,6 +866,12 @@ fn ui_canvas_proc() -> Func {
     let cv = user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]);
     f.push(Branch(cv, has_cv, def));
     f.switch_to(has_cv);
+    let gdi_count = |f: &mut FnBuilder| {
+        let (me, objects) = (k(f, -1), k(f, 0)); // GetCurrentProcess(), GR_GDIOBJECTS
+        let n = user(f, "GetGuiResources", vec![me, objects]);
+        dword(f, n)
+    };
+    let before = leak_check.then(|| gdi_count(&mut f));
     let size = k(&mut f, PAINTSTRUCT_SIZE);
     let ps = call(&mut f, "rt_mem_alloc", vec![size]);
     let dc = user(&mut f, "BeginPaint", vec![hwnd, ps]);
@@ -903,6 +913,19 @@ fn ui_canvas_proc() -> Func {
     f.switch_to(end);
     f.push(CallImport(None, USER32, "EndPaint", vec![hwnd, ps]));
     f.push(Call(None, "rt_mem_free".into(), vec![ps]));
+    if let Some(before) = before {
+        let after = gdi_count(&mut f);
+        let grew = cmp(&mut f, Cond::G, after, before);
+        let (paints, flag) = (data(&mut f, "ui_gdi_paints"), data(&mut f, "ui_gdi_leak"));
+        let n = load(&mut f, paints, 0);
+        let not_first = cmp(&mut f, Cond::Ne, n, zero);
+        let n = bin(&mut f, BinOp::Add, n, one);
+        f.push(Store(paints, 0, n));
+        let leaked = bin(&mut f, BinOp::And, grew, not_first);
+        let old = load(&mut f, flag, 0);
+        let leaked = bin(&mut f, BinOp::Or, old, leaked);
+        f.push(Store(flag, 0, leaked));
+    }
     f.push(Ret(Some(zero)));
     f.switch_to(def);
     let r = user(&mut f, "DefWindowProcW", vec![hwnd, msg, wp, lp]);
@@ -1010,13 +1033,13 @@ fn ui_wndproc() -> Func {
     f
 }
 
-pub fn add_ui_windows(m: &mut Module) {
+pub fn add_ui_windows(m: &mut Module, leak_check: bool) {
     m.funcs.extend([rt_ui_window(), ui_window_drop(), ui_check_open(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
         rt_ui_alert(), ui_drop_quit(), ui_wstr(), ui_panic_box(), ui_layout(), ui_wndproc(),
         ui_widget(), ui_widget_drop(), rt_ui_textbox(), rt_ui_button(), rt_ui_on_click(), rt_ui_click(), rt_ui_text(),
         rt_ui_set_text(), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(), rt_ui_extent("rt_ui_width", 0),
         rt_ui_extent("rt_ui_height", 32), ui_canvas_dc(), ui_set_color(), rt_ui_color(), rt_ui_line(), rt_ui_rect(),
-        rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc()]);
+        rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);
     add_text_helpers(m);
     for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"), ("msg_ui_create", "cannot create the window")] {
@@ -1029,6 +1052,10 @@ pub fn add_ui_windows(m: &mut Module) {
     for (n, size) in [("ui_window_made", 8), ("ui_window", 8), ("ui_panicking", 8), ("ui_painting", 8), ("ui_wndclass", WC_SIZE),
         ("ui_rect", RECT_SIZE)] {
         m.data.push((n.into(), size as u64));
+    }
+    if leak_check {
+        m.rodata.push(("leak_gdi".into(), lp(b"leak: gdi objects\n")));
+        m.data.extend([("ui_gdi_leak".into(), 8), ("ui_gdi_paints".into(), 8)]);
     }
 }
 
@@ -1171,6 +1198,29 @@ mod tests {
         let delete = after(&import("DeleteObject"));
         let end = after(&import("EndPaint"));
         assert!(begin < dc && dc < at && restore < delete && delete < end, "{begin} {dc} {at} {restore} {delete} {end}");
+    }
+
+    /// With --leak-check, each canvas paint counts the process's GDI objects before BeginPaint and after EndPaint, and
+    /// the exit reports growth as a leak; without it, nothing is counted.
+    #[test]
+    fn gdi_count_only_with_leak_check() {
+        for leak in [false, true] {
+            let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
+            crate::runtime::add_runtime(&mut m, leak, Target::Windows, true);
+            let cp = m.funcs.iter().find(|f| f.name == "ui_canvas_proc").unwrap();
+            let ins: Vec<&crate::ir::Inst> = cp.blocks.iter().flatten().collect();
+            let at = |sym: &str| ins.iter().enumerate().filter(|(_, i)| matches!(i, CallImport(_, _, s, _) if *s == sym)).map(|(n, _)| n).collect::<Vec<_>>();
+            let (count, begin, end) = (at("GetGuiResources"), at("BeginPaint"), at("EndPaint"));
+            if !leak {
+                assert!(count.is_empty());
+                assert!(!m.rodata.iter().any(|(n, _)| n == "leak_gdi"));
+                continue;
+            }
+            assert!(count.len() == 2 && count[0] < begin[0] && count[1] > end[0], "{count:?} {begin:?} {end:?}");
+            let start = m.funcs.iter().find(|f| f.name == "_start").unwrap();
+            assert!(start.blocks.iter().flatten().any(|i| matches!(i, AddrData(_, n) if n == "ui_gdi_leak")));
+            assert!(m.rodata.iter().any(|(n, b)| n == "leak_gdi" && b.ends_with(b"leak: gdi objects\n")));
+        }
     }
 
     /// Only GUI programs get the window runtime, and their panics also show a message box.

@@ -1498,6 +1498,19 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
         exit_group(&mut s, 102);
         s.push(Ret(None));
         s.switch_to(ok);
+        if gui && target == Target::Windows {
+            // GDI objects a canvas paint did not give back (see ui_windows::ui_canvas_proc)
+            let (gdi_leak, ok) = (s.block(), s.block());
+            let flag = data(&mut s, "ui_gdi_leak");
+            let leaked = load(&mut s, flag, 0);
+            s.push(Branch(leaked, gdi_leak, ok));
+            s.switch_to(gdi_leak);
+            let (fd, msg) = (k(&mut s, 2), data(&mut s, "leak_gdi"));
+            s.push(Call(None, "rt_write".into(), vec![fd, msg]));
+            exit_group(&mut s, 102);
+            s.push(Ret(None));
+            s.switch_to(ok);
+        }
     }
     exit_group(&mut s, 0);
     s.push(Ret(None)); // unreachable: exit_group never returns
@@ -1517,7 +1530,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
         Target::Linux => crate::os_linux::add_os_linux(m),
         Target::Windows => {
             crate::os_windows::add_os_windows(m);
-            if gui { crate::ui_windows::add_ui_windows(m) }
+            if gui { crate::ui_windows::add_ui_windows(m, leak_check) }
         }
     }
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
