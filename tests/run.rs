@@ -872,6 +872,8 @@ mod pe_tests {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/notes.rus");
         let pe = parse(build_windows(&p));
         assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"));
+        // copy() shares ui objects instead of deep-copying them
+        build_windows(&p.with_file_name("copy.rus"));
     }
 
     fn import_names(p: &str) -> Vec<String> {

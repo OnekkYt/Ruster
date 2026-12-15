@@ -198,7 +198,7 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
             "error" => Ok(Type::Error),
-            _ if crate::ui::type_of(n).is_some() => Ok(crate::ui::type_of(n).unwrap()),
+            _ if let Some(t) = crate::ui::type_of(n) => Ok(t),
             _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct)
                 .or_else(|| prog.enums.iter().position(|e| &e.name == n).map(Type::Enum))
                 .ok_or_else(|| format!("unknown type '{}'", n)),

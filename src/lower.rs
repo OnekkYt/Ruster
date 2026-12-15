@@ -255,7 +255,7 @@ fn enum_has_refs(prog: &Program, ei: usize) -> bool {
 
 /// Whether `copy(x)` duplicates values of type `t`: refs, but not the immutable str or shared closures.
 fn deep_copied(t: &Type) -> bool {
-    t.is_ref() && !matches!(t, Type::Str | Type::Fn(..))
+    t.is_ref() && !matches!(t, Type::Str | Type::Fn(..) | Type::Ui(_))
 }
 
 /// Copy of borrowed value `v` of type `t` for a new object's slot (owned): plain values as they are,

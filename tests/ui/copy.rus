@@ -1,0 +1,11 @@
+use ui
+
+struct App:
+    win: ui.Window
+
+fn main():
+    let w = ui.window("a", 1, 1)
+    let w2 = copy(w)
+    let a = copy(App(win: w))
+    a.win.close()
+    w2.close()
