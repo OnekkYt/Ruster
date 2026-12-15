@@ -404,9 +404,10 @@ fn ui_crlf_to_lf() -> Func {
     f.finish()
 }
 
-/// The text box's line-ending helpers (also used by the Linux unit test).
-pub fn add_text_helpers(m: &mut Module) {
-    m.funcs.extend([ui_cstr(), ui_crlf_to_lf()]);
+/// The target-independent helpers: the text box's line endings and the canvas's unit scaling (also run by the
+/// Linux unit tests).
+pub fn add_portable_helpers(m: &mut Module) {
+    m.funcs.extend([ui_cstr(), ui_crlf_to_lf(), ui_scale()]);
 }
 
 /// ui_panic_box(name, line, msg): rt_panic's `panic at <name>:<line>: <msg>` in an error message box (title
@@ -696,7 +697,41 @@ fn rt_ui_redraw() -> Func {
     f.finish()
 }
 
-/// rt_ui_width / rt_ui_height(cv, loc) -> the canvas's client size in pixels.
+/// ui_scale(v, num, den) -> v * num / den, truncated toward zero. Canvas units are 96-DPI pixels, like the window
+/// size: ui_scale(v, dpi, 96) is device pixels, ui_scale(px, 96, dpi) back. Target-independent IR.
+fn ui_scale() -> Func {
+    let mut f = FnBuilder::new("ui_scale", 3);
+    let (v, num, den, r) = (f.param(0), f.param(1), f.param(2), f.vreg());
+    let p = bin(&mut f, BinOp::Mul, v, num);
+    f.push(Div(r, p, den));
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// ui_canvas_dpi(cv) -> the DPI of the (open) canvas's monitor; 96 if Windows gives 0 (it then divides by it).
+fn ui_canvas_dpi() -> Func {
+    let mut f = FnBuilder::new("ui_canvas_dpi", 1);
+    let cv = f.param(0);
+    let h = load(&mut f, cv, HWND);
+    let dpi = user(&mut f, "GetDpiForWindow", vec![h]);
+    let (dpi, zero, none) = (dword(&mut f, dpi), k(&mut f, 0), f.block());
+    let (bad, ok) = (cmp(&mut f, Cond::E, dpi, zero), f.block());
+    f.push(Branch(bad, none, ok));
+    f.switch_to(ok);
+    f.push(Ret(Some(dpi)));
+    f.switch_to(none);
+    let c96 = k(&mut f, 96);
+    f.push(Ret(Some(c96)));
+    f.finish()
+}
+
+/// Each of `vs` (canvas units) in the canvas's device pixels.
+fn to_px(f: &mut FnBuilder, cv: V, vs: &[V]) -> Vec<V> {
+    let (dpi, c96) = (call(f, "ui_canvas_dpi", vec![cv]), k(f, 96));
+    vs.iter().map(|&v| call(f, "ui_scale", vec![v, dpi, c96])).collect()
+}
+
+/// rt_ui_width / rt_ui_height(cv, loc) -> the canvas's client size in canvas units (96-DPI pixels).
 fn rt_ui_extent(name: &str, shift: i64) -> Func {
     let mut f = FnBuilder::new(name, 2);
     let (cv, loc) = (f.param(0), f.param(1));
@@ -709,6 +744,8 @@ fn rt_ui_extent(name: &str, shift: i64) -> Func {
     let shift = k(&mut f, shift);
     let v = bin(&mut f, BinOp::Shr, right_bottom, shift);
     let v = dword(&mut f, v);
+    let (dpi, c96) = (call(&mut f, "ui_canvas_dpi", vec![cv]), k(&mut f, 96));
+    let v = call(&mut f, "ui_scale", vec![v, c96, dpi]);
     f.push(Ret(Some(v)));
     f.finish()
 }
@@ -776,15 +813,18 @@ fn rt_ui_color() -> Func {
     f.finish()
 }
 
+// Drawing coordinates are canvas units (96-DPI pixels), scaled to device pixels at the GDI call; the pen stays 1 px.
 // shortcut: drawing coordinates go to GDI as 32-bit ints (bigger values wrap); clamp them if a program needs that.
 /// rt_ui_line(cv, x1, y1, x2, y2, loc): the current pen from (x1, y1) to (x2, y2), the end point excluded.
 fn rt_ui_line() -> Func {
     let mut f = FnBuilder::new("rt_ui_line", 6);
     let (cv, loc) = (f.param(0), f.param(5));
     let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let coords = [f.param(1), f.param(2), f.param(3), f.param(4)];
+    let p = to_px(&mut f, cv, &coords);
     let zero = k(&mut f, 0);
-    f.push(CallImport(None, GDI32, "MoveToEx", vec![dc, f.param(1), f.param(2), zero]));
-    f.push(CallImport(None, GDI32, "LineTo", vec![dc, f.param(3), f.param(4)]));
+    f.push(CallImport(None, GDI32, "MoveToEx", vec![dc, p[0], p[1], zero]));
+    f.push(CallImport(None, GDI32, "LineTo", vec![dc, p[2], p[3]]));
     f.push(Ret(None));
     f.finish()
 }
@@ -796,9 +836,10 @@ fn rt_ui_rect() -> Func {
     let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
     let hollow = k(&mut f, 5); // NULL_BRUSH
     let hollow = gdi(&mut f, "GetStockObject", vec![hollow]);
-    let old = gdi(&mut f, "SelectObject", vec![dc, hollow]);
     let (right, bottom) = (bin(&mut f, BinOp::Add, x, w), bin(&mut f, BinOp::Add, y, h));
-    f.push(CallImport(None, GDI32, "Rectangle", vec![dc, x, y, right, bottom]));
+    let p = to_px(&mut f, cv, &[x, y, right, bottom]); // the corners, so neighbouring rectangles still meet
+    let old = gdi(&mut f, "SelectObject", vec![dc, hollow]);
+    f.push(CallImport(None, GDI32, "Rectangle", vec![dc, p[0], p[1], p[2], p[3]]));
     f.push(CallImport(None, GDI32, "SelectObject", vec![dc, old]));
     f.push(Ret(None));
     f.finish()
@@ -810,9 +851,10 @@ fn rt_ui_fill_rect() -> Func {
     let (cv, x, y, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4), f.param(5));
     let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
     let (right, bottom) = (bin(&mut f, BinOp::Add, x, w), bin(&mut f, BinOp::Add, y, h));
+    let p = to_px(&mut f, cv, &[x, y, right, bottom]);
     let (size, mask, c32) = (k(&mut f, RECT_SIZE), k(&mut f, 0xffff_ffff), k(&mut f, 32));
     let r = call(&mut f, "rt_mem_alloc", vec![size]);
-    for (off, lo, hi) in [(0, x, y), (RECT_RIGHT, right, bottom)] {
+    for (off, lo, hi) in [(0, p[0], p[1]), (RECT_RIGHT, p[2], p[3])] {
         let lo = bin(&mut f, BinOp::And, lo, mask);
         let hi = bin(&mut f, BinOp::Shl, hi, c32);
         let both = bin(&mut f, BinOp::Or, lo, hi);
@@ -836,7 +878,8 @@ fn rt_ui_draw_text() -> Func {
     f.push(CallImport(Some(n), "kernel32.dll", "lstrlenW", vec![t])); // in UTF-16 units
     let (n, color) = (dword(&mut f, n), load(&mut f, cv, COLOR));
     f.push(CallImport(None, GDI32, "SetTextColor", vec![dc, color]));
-    f.push(CallImport(None, GDI32, "TextOutW", vec![dc, x, y, t, n]));
+    let p = to_px(&mut f, cv, &[x, y]); // the font is the window's, already scaled to its DPI
+    f.push(CallImport(None, GDI32, "TextOutW", vec![dc, p[0], p[1], t, n]));
     f.push(Call(None, "rt_mem_free".into(), vec![t]));
     f.push(Ret(None));
     f.finish()
@@ -1039,9 +1082,9 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool) {
         rt_ui_alert(), ui_drop_quit(), ui_wstr(), ui_panic_box(), ui_layout(), ui_wndproc(),
         ui_widget(), ui_widget_drop(), rt_ui_textbox(), rt_ui_button(), rt_ui_on_click(), rt_ui_click(), rt_ui_text(),
         rt_ui_set_text(), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(), rt_ui_extent("rt_ui_width", 0),
-        rt_ui_extent("rt_ui_height", 32), ui_canvas_dc(), ui_set_color(), rt_ui_color(), rt_ui_line(), rt_ui_rect(),
+        rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(), rt_ui_line(), rt_ui_rect(),
         rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);
-    add_text_helpers(m);
+    add_portable_helpers(m);
     for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"), ("msg_ui_create", "cannot create the window")] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
@@ -1238,6 +1281,23 @@ mod tests {
             assert_eq!((consts.get(&a[0]), consts.get(&a[1]), consts.get(&a[3])), (Some(&65001), Some(&0), Some(&-1)));
         }
         assert!(!calls(&m, "ui_wstr", "rt_utf8_to_utf16"));
+    }
+
+    /// Canvas coordinates are 96-DPI units: every drawing call scales each coordinate to device pixels with the
+    /// canvas's DPI (rect/fill_rect scale both corners, so neighbours tile), width()/height() scale back.
+    #[test]
+    fn canvas_units_follow_the_dpi() {
+        let m = windows_module(true);
+        let scales = |name: &str| {
+            let f = m.funcs.iter().find(|f| f.name == name).unwrap();
+            f.blocks.iter().flatten().filter(|i| matches!(i, Call(_, n, _) if n == "ui_scale")).count()
+        };
+        for (name, n) in [("rt_ui_line", 4), ("rt_ui_rect", 4), ("rt_ui_fill_rect", 4), ("rt_ui_draw_text", 2), ("rt_ui_width", 1), ("rt_ui_height", 1)] {
+            assert_eq!(scales(name), n, "{name}");
+            assert!(calls(&m, name, "ui_canvas_dpi"), "{name}");
+        }
+        let f = m.funcs.iter().find(|f| f.name == "ui_canvas_dpi").unwrap();
+        assert!(f.blocks.iter().flatten().any(|i| matches!(i, CallImport(_, _, "GetDpiForWindow", _))));
     }
 
     /// Only GUI programs get the window runtime, and their panics also show a message box.

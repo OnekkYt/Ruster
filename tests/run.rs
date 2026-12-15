@@ -553,10 +553,40 @@ mod ir_tests {
         f.push(Ret(None));
         m.funcs.push(f.finish());
         ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
-        ruster::ui_windows::add_text_helpers(&mut m);
+        ruster::ui_windows::add_portable_helpers(&mut m);
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
         assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&want));
+    }
+
+    /// The canvas's unit conversion (target-independent IR), run on Linux: `ui_scale(v, dpi, 96)` turns 96-DPI units
+    /// into pixels, `ui_scale(px, 96, dpi)` back; both truncate toward zero.
+    #[test]
+    fn canvas_dpi_scale() {
+        let cases = [(96, 100, 100, 100), (120, 100, 125, 80), (144, 100, 150, 66), (192, 100, 200, 50), (120, 10, 12, 8), (120, -10, -12, -8), (144, 0, 0, 0)];
+        let mut m = module(vec![]);
+        m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
+        let mut f = FnBuilder::new("u_main", 0);
+        let mut want = String::new();
+        let c96 = f.vreg();
+        f.push(Const(c96, 96));
+        for (dpi, v, px, back) in cases {
+            let (d, x, a, b) = (f.vreg(), f.vreg(), f.vreg(), f.vreg());
+            f.push(Const(d, dpi));
+            f.push(Const(x, v));
+            f.push(Call(Some(a), "ui_scale".into(), vec![x, d, c96]));
+            f.push(Call(Some(b), "ui_scale".into(), vec![x, c96, d]));
+            f.push(Call(None, "rt_print_int".into(), vec![a]));
+            f.push(Call(None, "rt_print_int".into(), vec![b]));
+            want += &format!("{px}\n{back}\n");
+        }
+        f.push(Ret(None));
+        m.funcs.push(f.finish());
+        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false);
+        ruster::ui_windows::add_portable_helpers(&mut m);
+        let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(String::from_utf8_lossy(&out), want);
     }
 
     #[test]
