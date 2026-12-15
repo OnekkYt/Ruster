@@ -1,6 +1,6 @@
 # Ruster
 
-A compiler written in Rust (std only) that emits Linux x86-64 ELF and Windows x86-64 PE executables directly, with no libc and no external tools.
+A compiler written in Rust (std only) that emits Linux x86-64 ELF (static with no libc for console programs; dynamic with GTK 3 for `use ui`) and Windows x86-64 PE executables directly, with no external tools.
 
 ## Usage
 
@@ -49,11 +49,11 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
                 notes = text.split("\n")
         return notes
 
-## Windows UI
+## UI (Windows and Linux)
 
-`use ui` gives a program one window with text boxes, buttons and drawing canvases. It works on the Windows target
-only: build with `--target windows`. On Linux, `use ui` is a compile error (`ui is not available on Linux yet
-(milestone 5)`).
+`use ui` gives a program one window with text boxes, buttons and drawing canvases. It works identically on both
+Windows (Win32) and Linux (GTK 3) from the same source (`ruster build app.rus` or `--target windows`). On Linux,
+programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console programs stay static with no libc.
 
     use ui
     use fs
@@ -85,9 +85,10 @@ only: build with `--target windows`. On Linux, `use ui` is a compile error (`ui 
 
 - Widgets stack top to bottom in the order they are made, full width; buttons keep their height, text boxes and
   canvases share the rest. Tab moves between the text box and the buttons.
-- A program that uses `ui` is a GUI program: it has no console, so `print` output is not visible. A panic, running
-  out of memory and a `--leak-check` report also show a message box. A stack overflow only ends the program
-  (exit code 101), with no box.
+- On Windows, a program that uses `ui` is a GUI program with no console, so `print` output is not visible; a panic,
+  running out of memory and a `--leak-check` report also show a message box (a stack overflow only ends the
+  program with exit code 101 and no box). On Linux, `use ui` programs still have stdout and stderr, so `print`,
+  panics, out of memory and `--leak-check` write there and exit 101/102 without a blocking dialog.
 - One window per program: a second `ui.window` panics with `only one window is supported`.
 - After the window is closed, every widget method panics with `the window is closed`.
 - Handlers are plain `fn()` closures, so they cannot use `try`: handle errors with `match`, as above.
@@ -114,4 +115,4 @@ only: build with `--target windows`. On Linux, `use ui` is a compile error (`ui 
 
 ## Next
 
-- M3-M6: see the project plan
+- M6–M7: threads + channels, typo fixer (see the project plan)

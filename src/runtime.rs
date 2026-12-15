@@ -1,5 +1,5 @@
 //! Runtime helpers, built as IR functions and appended to the user's module.
-use crate::ir::{BinOp, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
+use crate::ir::{Abi, BinOp, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::codegen::Target;
 use crate::x86::Cond;
 
@@ -1483,8 +1483,9 @@ fn rt_list_contains() -> Func {
     f.finish()
 }
 
-/// `gui`: the program uses `ui` (Windows only): add the window runtime and the panic message box.
+/// `gui`: the program uses `ui`: on Windows, add the window runtime and the panic message box; on Linux, use libc/GTK.
 pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) {
+    let win_gui = gui && target == Target::Windows;
     let mut s = FnBuilder::new("_start", 0);
     s.push(Call(None, "os_init".into(), vec![]));
     s.push(Call(None, "u_main".into(), vec![]));
@@ -1498,13 +1499,13 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
         s.push(Call(None, "rt_write".into(), vec![fd, pre]));
         s.push(Call(None, "rt_write_int".into(), vec![fd, n, zero]));
         s.push(Call(None, "rt_write".into(), vec![fd, post]));
-        if gui {
+        if win_gui {
             s.push(Call(None, "ui_leak_box".into(), vec![n])); // GUI programs have no console
         }
         exit_group(&mut s, 102);
         s.push(Ret(None));
         s.switch_to(ok);
-        if gui && target == Target::Windows {
+        if win_gui {
             // GDI objects a canvas paint did not give back (see ui_windows::ui_canvas_proc)
             let (gdi_leak, ok) = (s.block(), s.block());
             let flag = data(&mut s, "ui_gdi_leak");
@@ -1521,9 +1522,14 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
         }
     }
     exit_group(&mut s, 0);
-    s.push(Ret(None)); // unreachable: exit_group never returns
+    let ret_val = if target == Target::Linux && gui { Some(k(&mut s, 0)) } else { None };
+    s.push(Ret(ret_val)); // unreachable: exit_group never returns
+    let mut start = s.finish();
+    if target == Target::Linux && gui {
+        start.abi = Abi::SysV;
+    }
     m.funcs.extend([
-        s.finish(), rt_oom(gui), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(gui),
+        start, rt_oom(win_gui), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(win_gui),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_weak_set(), rt_weak_dec(), rt_weak_get(), rt_copy(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
@@ -1535,7 +1541,10 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
     crate::map::add_map_runtime(m);
     crate::fs::add_fs_runtime(m);
     match target {
-        Target::Linux => crate::os_linux::add_os_linux(m),
+        Target::Linux => {
+            crate::os_linux::add_os_linux(m, gui);
+            if gui { crate::ui_linux::add_ui_linux(m); }
+        }
         Target::Windows => {
             crate::os_windows::add_os_windows(m);
             if gui { crate::ui_windows::add_ui_windows(m, leak_check) }

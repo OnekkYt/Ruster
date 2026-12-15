@@ -1248,3 +1248,580 @@ fn module_uses_are_private() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("unknown name 'b'"), "{err:?}");
 }
+
+mod dyn_elf_tests {
+    use ruster::codegen::{self, Target};
+    use ruster::ir::{Abi, FnBuilder, Inst::*, Module, V};
+    use ruster::x86::Cond;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn u16at(b: &[u8], o: usize) -> u16 { u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) }
+    fn u32at(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
+    fn u64at(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
+    fn i64at(b: &[u8], o: usize) -> i64 { i64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
+
+    #[derive(Clone, Debug)]
+    struct Phdr { ty: u32, flags: u32, off: u64, va: u64, filesz: u64, memsz: u64 }
+
+    fn va_to_off(loads: &[Phdr], va: u64, len: u64) -> usize {
+        let seg = loads.iter().find(|p| va >= p.va && va + len <= p.va + p.filesz)
+            .unwrap_or_else(|| panic!("va {va:#x}+{len} not in file bytes of any PT_LOAD"));
+        (seg.off + va - seg.va) as usize
+    }
+
+    fn cstr_at(b: &[u8], off: usize) -> String {
+        let end = b[off..].iter().position(|&c| c == 0).expect("unterminated cstr");
+        String::from_utf8(b[off..off + end].to_vec()).unwrap()
+    }
+
+    /// Strictly validate dynamic ET_EXEC ELF64 structure and return `(needed_libs, rela_syms)`.
+    pub(super) fn parse_dyn_elf(bin: &[u8]) -> (Vec<String>, Vec<String>) {
+        assert!(bin.len() >= 64);
+        assert_eq!(&bin[0..16], &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(u16at(bin, 16), 2, "e_type must be ET_EXEC");
+        assert_eq!(u16at(bin, 18), 62, "e_machine must be EM_X86_64");
+        let e_entry = u64at(bin, 24);
+        assert!(e_entry < (1u64 << 32), "entry {e_entry:#x} must stay below 4 GiB");
+        let e_phoff = u64at(bin, 32) as usize;
+        let e_phentsize = u16at(bin, 54) as usize;
+        let e_phnum = u16at(bin, 56) as usize;
+        assert_eq!(e_phentsize, 56);
+        let mut phdrs = Vec::with_capacity(e_phnum);
+        for i in 0..e_phnum {
+            let o = e_phoff + i * 56;
+            phdrs.push(Phdr {
+                ty: u32at(bin, o),
+                flags: u32at(bin, o + 4),
+                off: u64at(bin, o + 8),
+                va: u64at(bin, o + 16),
+                filesz: u64at(bin, o + 32),
+                memsz: u64at(bin, o + 40),
+            });
+        }
+        assert!(phdrs.iter().any(|p| p.ty == 6), "missing PT_PHDR");
+        let interp = phdrs.iter().find(|p| p.ty == 3).expect("missing PT_INTERP");
+        assert_eq!(&bin[interp.off as usize..(interp.off + interp.filesz) as usize], b"/lib64/ld-linux-x86-64.so.2\0");
+        let loads: Vec<Phdr> = phdrs.iter().filter(|p| p.ty == 1).cloned().collect();
+        assert_eq!(loads.len(), 3, "expected 3 PT_LOAD segments (R, RX, RW)");
+        assert_eq!(loads.iter().map(|p| p.flags).collect::<Vec<_>>(), vec![4, 5, 6]);
+        for p in &loads {
+            assert_eq!(p.off % 4096, p.va % 4096, "PT_LOAD misalignment");
+        }
+        assert!(e_entry >= loads[1].va && e_entry < loads[1].va + loads[1].memsz, "e_entry outside RX PT_LOAD");
+        let gnu_stack = phdrs.iter().find(|p| p.ty == 0x6474e551).expect("missing PT_GNU_STACK");
+        assert_eq!(gnu_stack.flags, 6, "PT_GNU_STACK must be RW (non-executable)");
+        let dyn_ph = phdrs.iter().find(|p| p.ty == 2).expect("missing PT_DYNAMIC");
+
+        let (mut needed_offs, mut hash_va, mut strtab_va, mut symtab_va, mut rela_va) = (vec![], None, None, None, None);
+        let (mut relasz, mut strsz) = (0u64, 0u64);
+        let mut o = dyn_ph.off as usize;
+        let end = o + dyn_ph.filesz as usize;
+        let mut saw_null = false;
+        while o + 16 <= end {
+            let tag = i64at(bin, o);
+            let val = u64at(bin, o + 8);
+            o += 16;
+            match tag {
+                0 => { saw_null = true; break; }
+                1 => needed_offs.push(val),
+                4 => hash_va = Some(val),
+                5 => strtab_va = Some(val),
+                6 => symtab_va = Some(val),
+                7 => rela_va = Some(val),
+                8 => relasz = val,
+                9 => assert_eq!(val, 24, "DT_RELAENT"),
+                10 => strsz = val,
+                11 => assert_eq!(val, 24, "DT_SYMENT"),
+                _ => {}
+            }
+        }
+        assert!(saw_null, "missing DT_NULL");
+        let _hash_off = va_to_off(&loads, hash_va.expect("missing DT_HASH"), 8);
+        let strtab_off = va_to_off(&loads, strtab_va.expect("missing DT_STRTAB"), strsz);
+        let symtab_va = symtab_va.expect("missing DT_SYMTAB");
+        let rela_va = rela_va.expect("missing DT_RELA");
+        let rela_off = va_to_off(&loads, rela_va, relasz);
+
+        let needed_libs = needed_offs.into_iter().map(|no| {
+            assert!(no < strsz);
+            cstr_at(bin, strtab_off + no as usize)
+        }).collect();
+
+        let rw = &loads[2];
+        let mut rela_syms = vec![];
+        for i in 0..(relasz as usize / 24) {
+            let ro = rela_off + i * 24;
+            let r_offset = u64at(bin, ro);
+            let r_info = u64at(bin, ro + 8);
+            assert!(r_offset >= rw.va && r_offset + 8 <= rw.va + rw.filesz, "GOT slot {r_offset:#x} outside RW PT_LOAD");
+            assert_eq!(r_info & 0xffff_ffff, 6, "expected R_X86_64_GLOB_DAT");
+            let sym_idx = (r_info >> 32) as u64;
+            let sym_off = va_to_off(&loads, symtab_va + sym_idx * 24, 24);
+            let st_name = u32at(bin, sym_off) as u64;
+            assert!(st_name < strsz);
+            rela_syms.push(cstr_at(bin, strtab_off + st_name as usize));
+        }
+        (needed_libs, rela_syms)
+    }
+
+    fn tmp_bin(tag: &str, bin: &[u8]) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!("ruster_dyn_{}_{}_{}", tag, std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::write(&p, bin).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn k(f: &mut FnBuilder, v: i64) -> V { let r = f.vreg(); f.push(Const(r, v)); r }
+
+    #[test]
+    fn dyn_elf_exit_42() {
+        let mut s = FnBuilder::new("_start", 0);
+        let (c42, z) = (k(&mut s, 42), k(&mut s, 0));
+        s.push(CallSysV(None, "libc.so.6", "exit", vec![c42], vec![]));
+        s.push(Ret(Some(z)));
+        let mut s = s.finish();
+        s.abi = Abi::SysV;
+        let m = Module { funcs: vec![s], rodata: vec![], rodata_funcs: vec![], data: vec![] };
+        let bin = codegen::compile_image(&m, "_start", Target::Linux, true);
+        let (libs, syms) = parse_dyn_elf(&bin);
+        assert_eq!(libs, vec!["libc.so.6"]);
+        assert!(syms.contains(&"__libc_start_main".to_string()), "{syms:?}");
+        assert!(syms.contains(&"exit".to_string()), "{syms:?}");
+
+        let path = tmp_bin("exit42", &bin);
+        let re = Command::new("readelf").args(["-l", "-d"]).arg(&path).output().unwrap();
+        let ldd = Command::new("ldd").arg(&path).output().unwrap();
+        let run = super::exec_retry(&path, None);
+        let _ = std::fs::remove_file(&path);
+
+        let re_out = String::from_utf8_lossy(&re.stdout);
+        assert_eq!(re.status.code(), Some(0), "readelf stderr: {}", String::from_utf8_lossy(&re.stderr));
+        assert!(re_out.contains("INTERP") && re_out.contains("/lib64/ld-linux-x86-64.so.2") && re_out.contains("libc.so.6"), "{re_out}");
+        let ldd_out = String::from_utf8_lossy(&ldd.stdout);
+        assert_eq!(ldd.status.code(), Some(0), "ldd stderr: {}", String::from_utf8_lossy(&ldd.stderr));
+        assert!(ldd_out.contains("libc.so.6"), "{ldd_out}");
+        assert_eq!(run.status.code(), Some(42));
+        assert!(run.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    #[test]
+    fn dyn_elf_snprintf_floats_and_qsort_callback() {
+        let mut cmp = FnBuilder::new("cmp_i64", 2);
+        let (a, b, x, y) = (cmp.param(0), cmp.param(1), cmp.vreg(), cmp.vreg());
+        cmp.push(Load(x, a, 0));
+        cmp.push(Load(y, b, 0));
+        let (lt_blk, not_lt, gt_blk, eq_blk) = (cmp.block(), cmp.block(), cmp.block(), cmp.block());
+        let (c_lt, c_gt) = (cmp.vreg(), cmp.vreg());
+        cmp.push(Cmp(Cond::L, c_lt, x, y));
+        cmp.push(Branch(c_lt, lt_blk, not_lt));
+        cmp.switch_to(lt_blk);
+        let m1 = k(&mut cmp, -1);
+        cmp.push(Ret(Some(m1)));
+        cmp.switch_to(not_lt);
+        cmp.push(Cmp(Cond::G, c_gt, x, y));
+        cmp.push(Branch(c_gt, gt_blk, eq_blk));
+        cmp.switch_to(gt_blk);
+        let p1 = k(&mut cmp, 1);
+        cmp.push(Ret(Some(p1)));
+        cmp.switch_to(eq_blk);
+        let z = k(&mut cmp, 0);
+        cmp.push(Ret(Some(z)));
+        let mut cmp = cmp.finish();
+        cmp.abi = Abi::SysV;
+
+        let mut s = FnBuilder::new("_start", 0);
+        let (buf, arr, fmt1, fmt2, cmp_fn) = (s.vreg(), s.vreg(), s.vreg(), s.vreg(), s.vreg());
+        s.push(AddrData(buf, "buf".into()));
+        s.push(AddrData(arr, "arr".into()));
+        s.push(AddrData(fmt1, "fmt1".into()));
+        s.push(AddrData(fmt2, "fmt2".into()));
+        s.push(AddrFunc(cmp_fn, "cmp_i64".into()));
+        let (k0, k1, k5, k8, k64, mask) = (k(&mut s, 0), k(&mut s, 1), k(&mut s, 5), k(&mut s, 8), k(&mut s, 64), k(&mut s, 0xffff_ffff));
+        let (k7, k10, k20, k30) = (k(&mut s, 7), k(&mut s, 10), k(&mut s, 20), k(&mut s, 30));
+        let (f3_25, f1_5, fn2_5) = (
+            k(&mut s, 3.25f64.to_bits() as i64),
+            k(&mut s, 1.5f64.to_bits() as i64),
+            k(&mut s, (-2.5f64).to_bits() as i64),
+        );
+        let (n1_raw, n1, wr1) = (s.vreg(), s.vreg(), s.vreg());
+        s.push(CallSysV(Some(n1_raw), "libc.so.6", "snprintf", vec![buf, k64, fmt1, k7, k10, k20, k30], vec![f3_25, f1_5, fn2_5]));
+        s.push(Bin(ruster::ir::BinOp::And, n1, n1_raw, mask));
+        s.push(Syscall(wr1, vec![k1, k1, buf, n1]));
+
+        for (i, v) in [42i64, -5, 17, 0, 9].into_iter().enumerate() {
+            let kv = k(&mut s, v);
+            s.push(Store(arr, (i * 8) as i32, kv));
+        }
+        s.push(CallSysV(None, "libc.so.6", "qsort", vec![arr, k5, k8, cmp_fn], vec![]));
+        let vs: Vec<V> = (0..5).map(|i| { let v = s.vreg(); s.push(Load(v, arr, (i * 8) as i32)); v }).collect();
+        let (n2_raw, n2, wr2) = (s.vreg(), s.vreg(), s.vreg());
+        s.push(CallSysV(Some(n2_raw), "libc.so.6", "snprintf", vec![buf, k64, fmt2, vs[0], vs[1], vs[2], vs[3], vs[4]], vec![]));
+        s.push(Bin(ruster::ir::BinOp::And, n2, n2_raw, mask));
+        s.push(Syscall(wr2, vec![k1, k1, buf, n2]));
+        s.push(CallSysV(None, "libc.so.6", "exit", vec![k0], vec![]));
+        s.push(Ret(Some(k0)));
+        let mut s = s.finish();
+        s.abi = Abi::SysV;
+
+        let m = Module {
+            funcs: vec![cmp, s],
+            rodata: vec![
+                ("fmt1".into(), b"%ld %.2f %.1f %.1f %ld %ld %ld\n\0".to_vec()),
+                ("fmt2".into(), b"%ld %ld %ld %ld %ld\n\0".to_vec()),
+            ],
+            rodata_funcs: vec![],
+            data: vec![("buf".into(), 64), ("arr".into(), 40)],
+        };
+        let bin = codegen::compile_image(&m, "_start", Target::Linux, true);
+        let (libs, syms) = parse_dyn_elf(&bin);
+        assert_eq!(libs, vec!["libc.so.6"]);
+        for name in ["snprintf", "qsort", "exit", "__libc_start_main"] {
+            assert!(syms.contains(&name.to_string()), "{syms:?}");
+        }
+
+        let path = tmp_bin("snprintf_qsort", &bin);
+        let run = super::exec_retry(&path, None);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(run.status.code(), Some(0));
+        assert!(run.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "7 3.25 1.5 -2.5 10 20 30\n-5 0 9 17 42\n");
+    }
+}
+
+mod linux_ui_tests {
+    use ruster::codegen::{self, Target};
+    use ruster::ir::{Abi, FnBuilder, Inst::*, Module, V};
+    use ruster::x86::Cond;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+    use std::sync::Mutex;
+
+    static XVFB_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!("ruster_gtk_{}_{}_{}", tag, std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn build_linux_ui(src: &Path, leak_check: bool) -> Vec<u8> {
+        let out = super::unique_out(src);
+        let mut args = vec!["build", "--target", "linux", src.to_str().unwrap(), "-o", out.to_str().unwrap()];
+        if leak_check { args.push("--leak-check"); }
+        let r = super::ruster(&args);
+        assert_eq!(r.status.code(), Some(0), "{}: {}", src.display(), String::from_utf8_lossy(&r.stderr));
+        let bin = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        bin
+    }
+
+    fn run_xvfb(bin: &[u8], dir: &Path) -> Output {
+        let app = dir.join("app");
+        let err_path = dir.join("__stderr.txt");
+        std::fs::write(&app, bin).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _guard = XVFB_LOCK.lock().unwrap();
+        let mut out = Command::new("xvfb-run")
+            .args(["-a", "sh", "-c", "./app 2>__stderr.txt"])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        if let Ok(err) = std::fs::read(&err_path) {
+            out.stderr = err;
+            let _ = std::fs::remove_file(&err_path);
+        }
+        out
+    }
+
+    fn run_winpack_self_test(name: &str) -> (Output, String) {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack").join(format!("{name}.rus"));
+        let bin = build_linux_ui(&src, true);
+        let dir = temp_dir(name);
+        let out = run_xvfb(&bin, &dir);
+        let txt = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out, txt)
+    }
+
+    #[test]
+    fn linux_ui_click() {
+        let (out, txt) = run_winpack_self_test("ui_click");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_reentry() {
+        let (out, txt) = run_winpack_self_test("ui_reentry");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_text() {
+        let (out, txt) = run_winpack_self_test("ui_text");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_closed() {
+        let (out, _) = run_winpack_self_test("ui_closed");
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("the window is closed"));
+    }
+
+    #[test]
+    fn linux_ui_panic_in_click() {
+        let (out, _) = run_winpack_self_test("ui_panic_in_click");
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+    }
+
+    #[test]
+    fn linux_ui_second_window_panics() {
+        let dir = temp_dir("second_win");
+        let src = dir.join("two.rus");
+        std::fs::write(&src, "use ui\n\nfn main():\n    let w1 = ui.window(\"a\", 200, 100)\n    let w2 = ui.window(\"b\", 200, 100)\n").unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("only one window is supported"));
+    }
+
+    #[test]
+    fn linux_ui_set_title_and_unclosed_drop() {
+        let dir = temp_dir("unclosed_drop");
+        let src = dir.join("unclosed.rus");
+        std::fs::write(&src, "use ui\n\nfn main():\n    let win = ui.window(\"a\", 300, 200)\n    win.set_title(\"b\")\n    let tb = win.textbox()\n    let btn = win.button(\"OK\")\n    tb.set_text(\"hi\")\n").unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn k(f: &mut FnBuilder, v: i64) -> V { let r = f.vreg(); f.push(Const(r, v)); r }
+
+    fn immortal_str(bytes: &[u8]) -> Vec<u8> {
+        let mut b = [(-1i64).to_le_bytes(), [0; 8]].concat();
+        b.extend(ruster::runtime::lp(bytes));
+        b
+    }
+
+    #[test]
+    fn linux_ui_alert_live() {
+        let mut dismiss = FnBuilder::new("dismiss_alert", 1);
+        let skip = dismiss.param(0);
+        let lst = dismiss.vreg();
+        dismiss.push(CallSysV(Some(lst), "libgtk-3.so.0", "gtk_window_list_toplevels", vec![], vec![]));
+        let (cur, zero, resp_ok) = (dismiss.vreg(), k(&mut dismiss, 0), k(&mut dismiss, -5));
+        dismiss.push(Copy(cur, lst));
+        let (head, body, hit, next_b, done) = (dismiss.block(), dismiss.block(), dismiss.block(), dismiss.block(), dismiss.block());
+        dismiss.push(Jump(head));
+        dismiss.switch_to(head);
+        let has = dismiss.vreg();
+        dismiss.push(Cmp(Cond::Ne, has, cur, zero));
+        dismiss.push(Branch(has, body, done));
+        dismiss.switch_to(body);
+        let (w, nxt) = (dismiss.vreg(), dismiss.vreg());
+        dismiss.push(Load(w, cur, 0));
+        dismiss.push(Load(nxt, cur, 8));
+        let same = dismiss.vreg();
+        dismiss.push(Cmp(Cond::E, same, w, skip));
+        dismiss.push(Branch(same, next_b, hit));
+        dismiss.switch_to(hit);
+        dismiss.push(CallSysV(None, "libgtk-3.so.0", "gtk_dialog_response", vec![w, resp_ok], vec![]));
+        dismiss.push(Jump(done));
+        dismiss.switch_to(next_b);
+        dismiss.push(Copy(cur, nxt));
+        dismiss.push(Jump(head));
+        dismiss.switch_to(done);
+        dismiss.push(CallSysV(None, "libglib-2.0.so.0", "g_list_free", vec![lst], vec![]));
+        dismiss.push(Ret(Some(zero)));
+        let mut dismiss = dismiss.finish();
+        dismiss.abi = Abi::SysV;
+
+        let mut u = FnBuilder::new("u_main", 0);
+        let (cb, zero, loc, s1, s2, title) = (u.vreg(), k(&mut u, 0), k(&mut u, 1), u.vreg(), u.vreg(), u.vreg());
+        let (w200, h150) = (k(&mut u, 200), k(&mut u, 150));
+        u.push(AddrFunc(cb, "dismiss_alert".into()));
+        u.push(AddrData(s1, "alert_s1".into()));
+        u.push(AddrData(s2, "alert_s2".into()));
+        u.push(AddrData(title, "alert_title".into()));
+        u.push(CallSysV(None, "libglib-2.0.so.0", "g_idle_add", vec![cb, zero], vec![]));
+        u.push(Call(None, "rt_ui_alert".into(), vec![s1, loc]));
+        let win = u.vreg();
+        u.push(Call(Some(win), "rt_ui_window".into(), vec![title, w200, h150, loc]));
+        let gw = u.vreg();
+        u.push(Load(gw, win, 16));
+        u.push(CallSysV(None, "libglib-2.0.so.0", "g_idle_add", vec![cb, gw], vec![]));
+        u.push(Call(None, "rt_ui_alert".into(), vec![s2, loc]));
+        u.push(Call(None, "rt_ui_close".into(), vec![win, loc]));
+        u.push(Call(None, "rt_dec".into(), vec![win]));
+        u.push(Ret(None));
+
+        let mut m = Module {
+            funcs: vec![dismiss, u.finish()],
+            rodata: vec![
+                ("file_names".into(), ruster::runtime::lp(b"alert_test.rus")),
+                ("alert_s1".into(), immortal_str(b"Hello 100% %s %n")),
+                ("alert_s2".into(), immortal_str(b"With parent")),
+                ("alert_title".into(), immortal_str(b"Parent")),
+            ],
+            rodata_funcs: vec![],
+            data: vec![],
+        };
+        ruster::runtime::add_runtime(&mut m, true, Target::Linux, true);
+        ruster::ir::retain_reachable(&mut m, "_start");
+        let bin = codegen::compile_image(&m, "_start", Target::Linux, true);
+        let dir = temp_dir("alert_live");
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn linux_ui_canvas() {
+        let (out, txt) = run_winpack_self_test("ui_canvas");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_draw_outside() {
+        let (out, _) = run_winpack_self_test("ui_draw_outside");
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("draw outside on_draw"));
+    }
+
+    #[test]
+    fn linux_ui_panic_in_draw() {
+        let (out, _) = run_winpack_self_test("ui_panic_in_draw");
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+    }
+
+    #[test]
+    fn linux_ui_copy() {
+        let dir = temp_dir("copy");
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/copy.rus");
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn linux_ui_builds_and_elf_checks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = temp_dir("elf_checks");
+        for rel in [
+            "tools/winpack/notes_window.rus",
+            "tools/winpack/canvas_demo.rus",
+            "tests/ui/example.rus",
+            "tests/ui/notes.rus",
+        ] {
+            let p = root.join(rel);
+            let name = p.file_name().unwrap().to_str().unwrap();
+            let bin = build_linux_ui(&p, true);
+            let (libs, _) = super::dyn_elf_tests::parse_dyn_elf(&bin);
+            for lib in &libs {
+                assert!(lib.contains(".so."), "{name}: non-versioned library {lib:?}");
+            }
+            for req in ["libc.so.6", "libgtk-3.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0"] {
+                assert!(libs.iter().any(|l| l == req), "{name}: missing {req} in {libs:?}");
+            }
+            if matches!(name, "canvas_demo.rus" | "notes.rus") {
+                for req in ["libcairo.so.2", "libpangocairo-1.0.so.0"] {
+                    assert!(libs.iter().any(|l| l == req), "{name}: missing {req} in {libs:?}");
+                }
+            } else {
+                for un in ["libcairo.so.2", "libpangocairo-1.0.so.0"] {
+                    assert!(!libs.iter().any(|l| l == un), "{name}: unexpected {un} in {libs:?}");
+                }
+            }
+            let tmp = dir.join(name);
+            std::fs::write(&tmp, &bin).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let re = Command::new("readelf").args(["-l", "-d"]).arg(&tmp).output().unwrap();
+            let ldd = Command::new("ldd").arg(&tmp).output().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            let re_out = String::from_utf8_lossy(&re.stdout);
+            assert_eq!(re.status.code(), Some(0), "{name}: readelf stderr {}", String::from_utf8_lossy(&re.stderr));
+            assert!(re_out.contains("libgtk-3.so.0") && re_out.contains("libc.so.6"), "{name}: {re_out}");
+            let ldd_out = String::from_utf8_lossy(&ldd.stdout);
+            assert_eq!(ldd.status.code(), Some(0), "{name}: ldd stderr {}", String::from_utf8_lossy(&ldd.stderr));
+            assert!(ldd_out.contains("libgtk-3.so.0") && ldd_out.contains("libc.so.6"), "{name}: {ldd_out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_ui_without_display() {
+        let dir = temp_dir("no_display");
+        let no_win = dir.join("no_win.rus");
+        std::fs::write(&no_win, "use ui\n\nfn main():\n    print(1)\n").unwrap();
+        let bin = build_linux_ui(&no_win, true);
+        let (libs, _) = super::dyn_elf_tests::parse_dyn_elf(&bin);
+        assert_eq!(libs, vec!["libc.so.6"]);
+        let app1 = dir.join("app1");
+        std::fs::write(&app1, &bin).unwrap();
+        std::fs::set_permissions(&app1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(&app1)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+        let with_win = dir.join("with_win.rus");
+        std::fs::write(&with_win, "use ui\n\nfn main():\n    let w = ui.window(\"a\", 100, 100)\n").unwrap();
+        let bin2 = build_linux_ui(&with_win, true);
+        let app2 = dir.join("app2");
+        std::fs::write(&app2, &bin2).unwrap();
+        std::fs::set_permissions(&app2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out2 = Command::new(&app2)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out2.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+        assert!(String::from_utf8_lossy(&out2.stderr).contains("cannot create the window"));
+    }
+
+    #[test]
+    fn linux_ui_leak_check_reports_unclosed_cycle() {
+        let dir = temp_dir("leak_cycle");
+        let src = dir.join("leak.rus");
+        std::fs::write(&src, "use ui\n\nfn main():\n    let win = ui.window(\"leak\", 200, 100)\n    let b = win.button(\"Close\")\n    b.on_click(fn():\n        win.close()\n    )\n").unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(102), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("leak:"), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+

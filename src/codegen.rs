@@ -1,6 +1,6 @@
 //! IR -> x86-64. Every vreg lives in a stack slot; rax/rcx/rdx are scratch.
 //! Calls: args pushed right-to-left, caller pops; callee reads arg i at [rbp+16+8i]; result in rax.
-//! `CallImport` and `Abi::Win64` functions follow the Microsoft x64 convention instead.
+//! `CallImport`/`Abi::Win64` follow Microsoft x64; `CallSysV`/`Abi::SysV` follow System V AMD64.
 use crate::{elf, pe};
 use crate::ir::{Abi, BinOp, FCond, FOp, Inst, Module, V};
 use crate::x86::{Asm, Cond, Reg, Reg::*};
@@ -18,28 +18,32 @@ struct Fixups {
     funcs: Vec<(usize, String)>,
     data: Vec<(usize, String)>,
     imports: Vec<(usize, &'static str, &'static str)>,
+    sysv_imports: Vec<(usize, &'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target { Linux, Windows }
 
-/// Machine code before layout. Calls between functions are resolved; `data` and `imports` are the
-/// rip-relative disp32 sites still awaiting the address of a rodata/data symbol or of the IAT slot of (dll, symbol).
+/// Machine code before layout. Calls between functions are resolved; `data`, `imports`, and `sysv_imports` are the
+/// rip-relative disp32 sites still awaiting the address of a rodata/data symbol or of the IAT/GOT slot of (lib, symbol).
 pub struct Code {
     pub code: Vec<u8>,
     pub func_off: HashMap<String, usize>,
     pub data: Vec<(usize, String)>,
     pub imports: Vec<(usize, &'static str, &'static str)>,
+    pub sysv_imports: Vec<(usize, &'static str, &'static str)>,
 }
 
 pub fn generate(m: &Module) -> Code {
     let mut a = Asm::new();
-    let mut fx = Fixups { funcs: vec![], data: vec![], imports: vec![] };
+    let mut fx = Fixups { funcs: vec![], data: vec![], imports: vec![], sysv_imports: vec![] };
     let mut func_off: HashMap<String, usize> = HashMap::new();
     let win64: Vec<&str> = m.funcs.iter().filter(|f| f.abi == Abi::Win64).map(|f| f.name.as_str()).collect();
+    let sysv: Vec<&str> = m.funcs.iter().filter(|f| f.abi == Abi::SysV).map(|f| f.name.as_str()).collect();
     for inst in m.funcs.iter().flat_map(|f| f.blocks.iter().flatten()) {
         if let Inst::Call(_, n, _) = inst {
             assert!(!win64.contains(&n.as_str()), "internal call to Win64 function `{n}` (compiler bug)");
+            assert!(!sysv.contains(&n.as_str()), "internal call to SysV function `{n}` (compiler bug)");
         }
     }
     for f in &m.funcs {
@@ -50,16 +54,38 @@ pub fn generate(m: &Module) -> Code {
         let t = *func_off.get(name.as_str()).unwrap_or_else(|| panic!("unknown function `{name}`"));
         a.patch_rel32(*at, t);
     }
-    Code { code: a.code, func_off, data: fx.data, imports: fx.imports }
+    Code { code: a.code, func_off, data: fx.data, imports: fx.imports, sysv_imports: fx.sysv_imports }
 }
 
 /// A console program (see `compile_image`).
 pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> { compile_image(m, entry, target, false) }
 
-/// `gui`: on Windows, a GUI image (subsystem 2 and the manifest), for programs that use `ui`.
+/// `gui`: on Windows, a GUI image (subsystem 2 and the manifest); on Linux, a dynamic ELF for programs that use `ui`.
 pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<u8> {
-    let Code { code, func_off, data, imports } = generate(m);
+    let Code { code, func_off, data, imports, mut sysv_imports } = generate(m);
     let mut a = Asm { code };
+    let main_off = *func_off.get(entry).unwrap_or_else(|| panic!("unknown entry function `{entry}`"));
+    let entry_off = if target == Target::Linux && gui {
+        let ef = m.funcs.iter().find(|f| f.name == entry).unwrap();
+        assert_eq!(ef.abi, Abi::SysV, "dynamic Linux entry `{entry}` must use Abi::SysV (compiler bug)");
+        let start = a.code.len();
+        a.xor_rr(Rbp, Rbp);
+        a.mov_rr(R9, Rdx);
+        a.pop(Rsi);
+        a.mov_rr(Rdx, Rsp);
+        a.and_ri32(Rsp, -16);
+        a.push(Rax);
+        a.push(Rsp);
+        a.xor_rr(R8, R8);
+        a.xor_rr(Rcx, Rcx);
+        let main_at = a.lea_rip(Rdi);
+        a.patch_rel32(main_at, main_off);
+        sysv_imports.push((a.call_rip_mem(), "libc.so.6", "__libc_start_main"));
+        a.ud2();
+        start
+    } else {
+        main_off
+    };
     let code_len = a.code.len();
 
     // rodata items 16-aligned, data items 8-aligned; sym -> offset within its section
@@ -84,18 +110,32 @@ pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<
             None => dlls.push((dll, vec![s])),
         }
     }
+    // Dynamic Linux libraries and symbols in first-use order
+    let mut libs: Vec<&str> = vec![];
+    let mut syms: Vec<&str> = vec![];
+    for &(_, lib, s) in &sysv_imports {
+        if !libs.contains(&lib) { libs.push(lib); }
+        if !syms.contains(&s) { syms.push(s); }
+    }
     // Both images load at a fixed address, so absolute and rip-relative targets come from the same VAs.
-    let (code_va, ro_va, data_va, pl) = match target {
+    let (code_va, ro_va, data_va, dl, pl) = match target {
         Target::Linux => {
             assert!(imports.is_empty(), "CallImport on the Linux target (compiler bug)");
-            (elf::CODE_VADDR, elf::rodata_vaddr(code_len), elf::data_vaddr(code_len, rodata.len()), None)
+            assert!(gui || sysv_imports.is_empty(), "CallSysV on a static Linux image (compiler bug)");
+            if gui {
+                let dl = elf::dynamic_layout(code_len, rodata.len(), &libs, &syms);
+                (elf::CODE_VADDR, dl.rodata_vaddr, dl.data_vaddr, Some(dl), None)
+            } else {
+                (elf::CODE_VADDR, elf::rodata_vaddr(code_len), elf::data_vaddr(code_len, rodata.len()), None, None)
+            }
         }
         Target::Windows => {
+            assert!(sysv_imports.is_empty(), "CallSysV on the Windows target (compiler bug)");
             let syscall = m.funcs.iter().flat_map(|f| f.blocks.iter().flatten()).any(|i| matches!(i, Inst::Syscall(..)));
             assert!(!syscall, "Syscall on the Windows target (compiler bug)");
             let l = pe::layout(code_len, rodata.len(), &dlls);
             let va = |rva: u32| pe::IMAGE_BASE + rva as u64;
-            (va(pe::TEXT_RVA), va(l.rodata_rva), va(l.data_rva), Some(l))
+            (va(pe::TEXT_RVA), va(l.rodata_rva), va(l.data_rva), None, Some(l))
         }
     };
     // The object header packs a function address into 32 bits (runtime.rs `drop_addr`), so all code must sit below 4 GiB.
@@ -110,17 +150,26 @@ pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<
         let va = if is_data { data_va } else { ro_va } + off;
         a.patch_rel32(*at, (va - code_va) as usize);
     }
-    let e = *func_off.get(entry).unwrap_or_else(|| panic!("unknown entry function `{entry}`"));
-    let Some(l) = pl else { return elf::write_static(&a.code, &rodata, data_size, e) };
+    let Some(l) = pl else {
+        let Some(dl) = dl else {
+            return elf::write_static(&a.code, &rodata, data_size, entry_off);
+        };
+        for &(at, _, s) in &sysv_imports {
+            let j = syms.iter().position(|x| *x == s).unwrap();
+            a.patch_rel32(at, (dl.got[j] - elf::CODE_VADDR) as usize);
+        }
+        return elf::write_dynamic(&a.code, &rodata, data_size, entry_off, &libs, &syms);
+    };
     for &(at, dll, s) in &imports {
         let i = dlls.iter().position(|(d, _)| *d == dll).unwrap();
         let j = dlls[i].1.iter().position(|x| *x == s).unwrap();
         a.patch_rel32(at, (l.iat[i][j] - pe::TEXT_RVA) as usize);
     }
-    pe::write(&a.code, &rodata, data_size, e, &dlls, gui)
+    pe::write(&a.code, &rodata, data_size, entry_off, &dlls, gui)
 }
 
 const WIN64_ARGS: [Reg; 4] = [Rcx, Rdx, R8, R9];
+const SYSV_ARGS: [Reg; 6] = [Rdi, Rsi, Rdx, Rcx, R8, R9];
 
 /// What an instruction needs to know about its function.
 struct Frame { size: i32, abi: Abi, nvregs: u32 }
@@ -155,6 +204,14 @@ fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups) {
                 match WIN64_ARGS.get(i) {
                     Some(&r) => st(a, p, r),
                     None => { a.load(Rax, Rbp, 48 + 8 * (i as i32 - 4)); st(a, p, Rax) } // past ret addr + shadow space
+                }
+            }
+        }
+        Abi::SysV => {
+            for (i, &p) in f.params.iter().enumerate() {
+                match SYSV_ARGS.get(i) {
+                    Some(&r) => st(a, p, r),
+                    None => { a.load(Rax, Rbp, 16 + 8 * (i as i32 - 6)); st(a, p, Rax) }
                 }
             }
         }
@@ -309,6 +366,31 @@ fn emit_inst(a: &mut Asm, inst: &Inst, fr: &Frame, fx: &mut Fixups, jumps: &mut 
             a.sub_ri32(Rsp, fr.size);
             if let Some(d) = d { st(a, *d, Rax); }
         }
+        Inst::CallSysV(d, lib, sym, iargs, fargs) => {
+            assert!(fargs.len() <= 8, "CallSysV supports at most 8 float args");
+            // System V AMD64: rsp 16-aligned at the call, int args 7.. at [rsp+0], [rsp+8], ...,
+            // float args in xmm0..xmm7, int args 1..6 in rdi..r9, al = #xmm args for varargs.
+            let stack = iargs.len().saturating_sub(6) as i32;
+            a.and_ri32(Rsp, -16);
+            let space = (8 * stack + 15) & !15;
+            if space > 0 {
+                a.sub_ri32(Rsp, space);
+            }
+            for (i, v) in iargs.iter().enumerate().skip(6) {
+                ld(a, Rax, *v);
+                a.store(Rsp, 8 * (i as i32 - 6), Rax);
+            }
+            for (i, v) in fargs.iter().enumerate() {
+                ld(a, Rax, *v);
+                a.movq_xr(i as u8, Rax);
+            }
+            for (r, v) in SYSV_ARGS.iter().zip(iargs) { ld(a, *r, *v); }
+            a.mov_ri(Rax, fargs.len() as i64);
+            fx.sysv_imports.push((a.call_rip_mem(), *lib, *sym));
+            a.mov_rr(Rsp, Rbp);
+            a.sub_ri32(Rsp, fr.size);
+            if let Some(d) = d { st(a, *d, Rax); }
+        }
         Inst::AddrFunc(d, name) => { fx.funcs.push((a.lea_rip(Rax), name.clone())); st(a, *d, Rax) }
         Inst::AddrData(d, name) => { fx.data.push((a.lea_rip(Rax), name.clone())); st(a, *d, Rax) }
         Inst::Syscall(d, args) => {
@@ -448,5 +530,101 @@ mod tests {
             a.ret();
         });
         assert_eq!(c.code, want);
+    }
+
+    #[test]
+    fn call_sysv_aligns_and_loads_int_and_float_args() {
+        for (nvregs, frame) in [(1u32, 16i32), (3, 32), (513, 4112)] {
+            for (ni, nf, space) in [(0usize, 0usize, 0i32), (6, 0, 0), (7, 0, 16), (8, 3, 16), (1, 4, 0), (9, 8, 32)] {
+                let mut f = FnBuilder::new("f", 0);
+                for _ in 0..nvregs { f.vreg(); }
+                f.push(CallSysV(Some(0), "libc.so.6", "Probe", vec![0; ni], vec![0; nf]));
+                f.push(Ret(None));
+                let c = generate(&module(vec![f.finish()]));
+                assert_eq!(c.sysv_imports.len(), 1);
+                assert!(c.imports.is_empty());
+                let (at, lib, sym) = c.sysv_imports[0];
+                assert_eq!((lib, sym), ("libc.so.6", "Probe"));
+                let want = asm(|a| {
+                    a.and_ri32(Rsp, -16);
+                    if space > 0 { a.sub_ri32(Rsp, space); }
+                    for i in 6..ni { a.load(Rax, Rbp, -8); a.store(Rsp, 8 * (i as i32 - 6), Rax); }
+                    for i in 0..nf { a.load(Rax, Rbp, -8); a.movq_xr(i as u8, Rax); }
+                    for r in [Rdi, Rsi, Rdx, Rcx, R8, R9].iter().take(ni) { a.load(*r, Rbp, -8); }
+                    a.mov_ri(Rax, nf as i64);
+                    a.call_rip_mem();
+                    a.mov_rr(Rsp, Rbp);
+                    a.sub_ri32(Rsp, frame);
+                    a.store(Rbp, -8, Rax);
+                });
+                let start = at + 4 + 3 + 7 + 7 - want.len();
+                assert_eq!(&c.code[start..start + want.len()], &want[..], "nvregs {nvregs}, ni {ni}, nf {nf}");
+                assert_eq!(&c.code[at - 2..at], [0xff, 0x15]);
+            }
+        }
+    }
+
+    #[test]
+    fn sysv_entry_and_return() {
+        let mut s = FnBuilder::new("s", 8);
+        s.push(Ret(Some(7)));
+        let mut s = s.finish();
+        s.abi = Abi::SysV;
+        let c = generate(&module(vec![s]));
+        let want = asm(|a| {
+            a.push(Rbp);
+            a.mov_rr(Rbp, Rsp);
+            a.sub_ri32(Rsp, 64);
+            for (i, r) in [Rdi, Rsi, Rdx, Rcx, R8, R9].into_iter().enumerate() { a.store(Rbp, -8 * (i as i32 + 1), r); }
+            a.load(Rax, Rbp, 16);
+            a.store(Rbp, -56, Rax);
+            a.load(Rax, Rbp, 24);
+            a.store(Rbp, -64, Rax);
+            a.load(Rax, Rbp, -64);
+            a.leave();
+            a.ret();
+        });
+        assert_eq!(c.code, want);
+    }
+
+    #[test]
+    #[should_panic(expected = "CallSysV on the Windows target")]
+    fn call_sysv_on_windows_is_a_compiler_bug() {
+        let mut f = FnBuilder::new("_start", 0);
+        f.push(CallSysV(None, "libc.so.6", "exit", vec![], vec![]));
+        f.push(Ret(None));
+        compile(&module(vec![f.finish()]), "_start", Target::Windows);
+    }
+
+    #[test]
+    #[should_panic(expected = "CallSysV on a static Linux image")]
+    fn call_sysv_on_static_linux_is_a_compiler_bug() {
+        let mut f = FnBuilder::new("_start", 0);
+        f.push(CallSysV(None, "libc.so.6", "exit", vec![], vec![]));
+        f.push(Ret(None));
+        compile(&module(vec![f.finish()]), "_start", Target::Linux);
+    }
+
+    #[test]
+    #[should_panic(expected = "internal call to SysV function `s`")]
+    fn internal_call_to_sysv_function_is_a_compiler_bug() {
+        let mut s = FnBuilder::new("s", 0);
+        s.push(Ret(None));
+        let mut s = s.finish();
+        s.abi = Abi::SysV;
+        let mut f = FnBuilder::new("f", 0);
+        f.push(Call(None, "s".into(), vec![]));
+        f.push(Ret(None));
+        generate(&module(vec![s, f.finish()]));
+    }
+
+    #[test]
+    #[should_panic(expected = "CallSysV supports at most 8 float args")]
+    fn call_sysv_too_many_floats_panics() {
+        let mut f = FnBuilder::new("f", 0);
+        f.vreg();
+        f.push(CallSysV(None, "libc.so.6", "f", vec![], vec![0; 9]));
+        f.push(Ret(None));
+        generate(&module(vec![f.finish()]));
     }
 }

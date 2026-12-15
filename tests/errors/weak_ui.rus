@@ -1,4 +1,3 @@
-# target: windows
 # error: weak is not supported for ui types
 use ui
 

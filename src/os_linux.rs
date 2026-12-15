@@ -26,10 +26,14 @@ fn wrap(name: &str, n: u32, nr: i64, extra: &[i64]) -> Func {
     f.finish()
 }
 
-fn os_exit() -> Func {
+fn os_exit(gui: bool) -> Func {
     let mut f = FnBuilder::new("os_exit", 1);
     let c = f.param(0);
-    sys(&mut f, 231, &[c]);
+    if gui {
+        f.push(CallSysV(None, "libc.so.6", "exit", vec![c], vec![]));
+    } else {
+        sys(&mut f, 231, &[c]);
+    }
     f.push(Ret(None));
     f.finish()
 }
@@ -62,11 +66,15 @@ fn os_exists() -> Func {
 
 /// Handler for SIGSEGV/SIGBUS (runs on the alternate stack): `panic: stack overflow`, exit 101.
 /// shortcut: every SIGSEGV is reported as stack overflow; distinguish via si_addr vs stack bounds if compiler bugs start hiding behind it.
-fn overflow_handler() -> Func {
+fn overflow_handler(gui: bool) -> Func {
     let mut f = FnBuilder::new("os_overflow_handler", 0);
     let (fd, p, c) = (k(&mut f, 2), data(&mut f, "msg_stack_overflow"), k(&mut f, 101));
     f.push(Call(None, "rt_write".into(), vec![fd, p]));
-    f.push(Call(None, "os_exit".into(), vec![c]));
+    if gui {
+        sys(&mut f, 231, &[c]);
+    } else {
+        f.push(Call(None, "os_exit".into(), vec![c]));
+    }
     f.push(Ret(None));
     f.finish()
 }
@@ -106,11 +114,11 @@ fn os_init() -> Func {
     s.finish()
 }
 
-pub fn add_os_linux(m: &mut Module) {
+pub fn add_os_linux(m: &mut Module, gui: bool) {
     m.funcs.extend([
         wrap("os_write", 3, 1, &[]),
         wrap("os_read", 3, 0, &[]),
-        os_exit(),
+        os_exit(gui),
         os_alloc(),
         wrap("os_free", 2, 11, &[]),
         wrap("os_open_read", 1, 2, &[0, 0]),
@@ -118,7 +126,7 @@ pub fn add_os_linux(m: &mut Module) {
         wrap("os_close", 1, 3, &[]),
         os_exists(),
         os_init(),
-        overflow_handler(),
+        overflow_handler(gui),
         sigreturn_stub(),
     ]);
 }
