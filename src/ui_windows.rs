@@ -258,14 +258,14 @@ fn rt_ui_run() -> Func {
     let (quit, failed) = (cmp(&mut f, Cond::E, r, zero), cmp(&mut f, Cond::E, r, error));
     let stop = bin(&mut f, BinOp::Or, quit, failed);
     f.push(Branch(stop, done, keys));
-    // Keyboard navigation (Tab, Shift+Tab, Space on a button) as in a dialog. Not Esc: a multi-line edit in dialog
-    // mode answers it by posting WM_CLOSE to its parent, which would close the window and lose the text.
+    // Keyboard navigation (Tab, Shift+Tab, Space on a button) as in a dialog. Esc is dropped: a multi-line edit that
+    // has been in dialog mode answers it by posting WM_CLOSE to its parent, closing the window and losing the text.
     f.switch_to(keys);
     let (m, w) = (load(&mut f, msg, MSG_MESSAGE), load(&mut f, msg, MSG_WPARAM));
     let (m, keydown, esc) = (dword(&mut f, m), k(&mut f, WM_KEYDOWN), k(&mut f, 0x1b)); // VK_ESCAPE
     let (is_key, is_esc) = (cmp(&mut f, Cond::E, m, keydown), cmp(&mut f, Cond::E, w, esc));
     let (escape, dialog) = (bin(&mut f, BinOp::And, is_key, is_esc), f.block());
-    f.push(Branch(escape, dispatch, dialog));
+    f.push(Branch(escape, head, dialog));
     f.switch_to(dialog);
     let used = user(&mut f, "IsDialogMessageW", vec![hwnd, msg]);
     let used = dword(&mut f, used);
@@ -1504,6 +1504,11 @@ mod tests {
         let dialog = blocks.iter().find(|b| has(b, "IsDialogMessageW")).unwrap();
         let Some(Branch(_, _, no)) = dialog.last() else { panic!("{:?}", dialog.last()) };
         assert!(has(&blocks[*no as usize], "TranslateMessage") && !has(dialog, "TranslateMessage"));
+        // Esc never reaches the edit (WM_CLOSE from dialog mode): its branch goes back to GetMessageW
+        let keys = blocks.iter().position(|b| b.iter().any(|i| matches!(i, Const(_, 0x1b)))).unwrap();
+        let Some(Branch(_, esc, _)) = blocks[keys].last() else { panic!() };
+        let esc = &blocks[*esc as usize];
+        assert!(!has(esc, "TranslateMessage") && !has(esc, "DispatchMessageW") && !has(esc, "IsDialogMessageW"));
         assert!(calls(&m, "rt_ui_run", "ui_focus_text") && calls(&m, "ui_wndproc", "ui_focus_text"));
         assert_eq!(import_args("ui_focus_text", "SetFocus").len(), 1);
         assert_eq!(import_args("ui_wndproc", "GetNextDlgTabItem").len(), 1);
