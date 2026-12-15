@@ -1277,7 +1277,7 @@ mod dyn_elf_tests {
     }
 
     /// Strictly validate dynamic ET_EXEC ELF64 structure and return `(needed_libs, rela_syms)`.
-    fn parse_dyn_elf(bin: &[u8]) -> (Vec<String>, Vec<String>) {
+    pub(super) fn parse_dyn_elf(bin: &[u8]) -> (Vec<String>, Vec<String>) {
         assert!(bin.len() >= 64);
         assert_eq!(&bin[0..16], &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(u16at(bin, 16), 2, "e_type must be ET_EXEC");
@@ -1513,10 +1513,14 @@ mod linux_ui_tests {
     }
 
     fn build_linux_ui(src: &Path, leak_check: bool) -> Vec<u8> {
-        let (prog, files) = ruster::modules::load(src, Target::Windows).unwrap_or_else(|(f, e)| panic!("{f}:{}:{}: {}", e.line, e.col, e.msg));
-        ruster::types::check(&prog).unwrap_or_else(|(i, e)| panic!("{}:{}:{}: {}", files[i], e.line, e.col, e.msg));
-        let m = ruster::lower::lower(&prog, &files, leak_check, Target::Linux);
-        codegen::compile_image(&m, "_start", Target::Linux, true)
+        let out = super::unique_out(src);
+        let mut args = vec!["build", "--target", "linux", src.to_str().unwrap(), "-o", out.to_str().unwrap()];
+        if leak_check { args.push("--leak-check"); }
+        let r = super::ruster(&args);
+        assert_eq!(r.status.code(), Some(0), "{}: {}", src.display(), String::from_utf8_lossy(&r.stderr));
+        let bin = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        bin
     }
 
     fn run_xvfb(bin: &[u8], dir: &Path) -> Output {
@@ -1711,6 +1715,112 @@ mod linux_ui_tests {
         let (out, _) = run_winpack_self_test("ui_panic_in_draw");
         assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+    }
+
+    #[test]
+    fn linux_ui_copy() {
+        let dir = temp_dir("copy");
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/copy.rus");
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn linux_ui_builds_and_elf_checks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = temp_dir("elf_checks");
+        for rel in [
+            "tools/winpack/notes_window.rus",
+            "tools/winpack/canvas_demo.rus",
+            "tests/ui/example.rus",
+            "tests/ui/notes.rus",
+        ] {
+            let p = root.join(rel);
+            let name = p.file_name().unwrap().to_str().unwrap();
+            let bin = build_linux_ui(&p, true);
+            let (libs, _) = super::dyn_elf_tests::parse_dyn_elf(&bin);
+            for lib in &libs {
+                assert!(lib.contains(".so."), "{name}: non-versioned library {lib:?}");
+            }
+            for req in ["libc.so.6", "libgtk-3.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0"] {
+                assert!(libs.iter().any(|l| l == req), "{name}: missing {req} in {libs:?}");
+            }
+            if matches!(name, "canvas_demo.rus" | "notes.rus") {
+                for req in ["libcairo.so.2", "libpangocairo-1.0.so.0"] {
+                    assert!(libs.iter().any(|l| l == req), "{name}: missing {req} in {libs:?}");
+                }
+            } else {
+                for un in ["libcairo.so.2", "libpangocairo-1.0.so.0"] {
+                    assert!(!libs.iter().any(|l| l == un), "{name}: unexpected {un} in {libs:?}");
+                }
+            }
+            let tmp = dir.join(name);
+            std::fs::write(&tmp, &bin).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let re = Command::new("readelf").args(["-l", "-d"]).arg(&tmp).output().unwrap();
+            let ldd = Command::new("ldd").arg(&tmp).output().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            let re_out = String::from_utf8_lossy(&re.stdout);
+            assert_eq!(re.status.code(), Some(0), "{name}: readelf stderr {}", String::from_utf8_lossy(&re.stderr));
+            assert!(re_out.contains("libgtk-3.so.0") && re_out.contains("libc.so.6"), "{name}: {re_out}");
+            let ldd_out = String::from_utf8_lossy(&ldd.stdout);
+            assert_eq!(ldd.status.code(), Some(0), "{name}: ldd stderr {}", String::from_utf8_lossy(&ldd.stderr));
+            assert!(ldd_out.contains("libgtk-3.so.0") && ldd_out.contains("libc.so.6"), "{name}: {ldd_out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_ui_without_display() {
+        let dir = temp_dir("no_display");
+        let no_win = dir.join("no_win.rus");
+        std::fs::write(&no_win, "use ui\n\nfn main():\n    print(1)\n").unwrap();
+        let bin = build_linux_ui(&no_win, true);
+        let (libs, _) = super::dyn_elf_tests::parse_dyn_elf(&bin);
+        assert_eq!(libs, vec!["libc.so.6"]);
+        let app1 = dir.join("app1");
+        std::fs::write(&app1, &bin).unwrap();
+        std::fs::set_permissions(&app1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(&app1)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+        let with_win = dir.join("with_win.rus");
+        std::fs::write(&with_win, "use ui\n\nfn main():\n    let w = ui.window(\"a\", 100, 100)\n").unwrap();
+        let bin2 = build_linux_ui(&with_win, true);
+        let app2 = dir.join("app2");
+        std::fs::write(&app2, &bin2).unwrap();
+        std::fs::set_permissions(&app2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out2 = Command::new(&app2)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out2.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+        assert!(String::from_utf8_lossy(&out2.stderr).contains("cannot create the window"));
+    }
+
+    #[test]
+    fn linux_ui_leak_check_reports_unclosed_cycle() {
+        let dir = temp_dir("leak_cycle");
+        let src = dir.join("leak.rus");
+        std::fs::write(&src, "use ui\n\nfn main():\n    let win = ui.window(\"leak\", 200, 100)\n    let b = win.button(\"Close\")\n    b.on_click(fn():\n        win.close()\n    )\n").unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(102), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("leak:"), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
 

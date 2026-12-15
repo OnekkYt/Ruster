@@ -7,7 +7,7 @@ use crate::types::Type;
 use crate::x86::Cond;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// Whether the program has `use ui` (a compile error on Linux): it gets the window runtime and is a GUI image.
+/// Whether the program has `use ui`: it gets the window runtime and is a GUI/dynamic image.
 pub fn uses_ui(prog: &Program) -> bool { prog.uses.iter().flatten().any(|u| u == "ui") }
 
 /// `files`: source file names, indexed by a declaration's `file`; panics report them.

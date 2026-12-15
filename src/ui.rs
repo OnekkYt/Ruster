@@ -1,5 +1,5 @@
 //! `ui` std module: checker signatures of its functions, widget types and methods. The runtime is per target
-//! (`ui_windows.rs`); lowering calls `rt_ui_<name>(recv, args..., loc)` for each.
+//! (`ui_windows.rs`, `ui_linux.rs`); lowering calls `rt_ui_<name>(recv, args..., loc)` for each.
 use crate::types::{Type, UiKind};
 
 /// Parameter and result types of `ui.window` / `ui.alert`.

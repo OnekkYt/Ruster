@@ -1,4 +1,3 @@
-# target: windows
 # error: expected str, found int
 use ui
 
