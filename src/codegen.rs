@@ -117,11 +117,14 @@ pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<
         if !libs.contains(&lib) { libs.push(lib); }
         if !syms.contains(&s) { syms.push(s); }
     }
+    let has_static_linux_only = m.funcs.iter().flat_map(|f| f.blocks.iter().flatten())
+        .any(|i| matches!(i, Inst::TlsFs0(_) | Inst::LinuxClone(..)));
     // Both images load at a fixed address, so absolute and rip-relative targets come from the same VAs.
     let (code_va, ro_va, data_va, dl, pl) = match target {
         Target::Linux => {
             assert!(imports.is_empty(), "CallImport on the Linux target (compiler bug)");
             assert!(gui || sysv_imports.is_empty(), "CallSysV on a static Linux image (compiler bug)");
+            assert!(!gui || !has_static_linux_only, "TlsFs0/LinuxClone are only valid on static Linux (compiler bug)");
             if gui {
                 let dl = elf::dynamic_layout(code_len, rodata.len(), &libs, &syms);
                 (elf::CODE_VADDR, dl.rodata_vaddr, dl.data_vaddr, Some(dl), None)
@@ -131,6 +134,7 @@ pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<
         }
         Target::Windows => {
             assert!(sysv_imports.is_empty(), "CallSysV on the Windows target (compiler bug)");
+            assert!(!has_static_linux_only, "TlsFs0/LinuxClone are only valid on static Linux (compiler bug)");
             let syscall = m.funcs.iter().flat_map(|f| f.blocks.iter().flatten()).any(|i| matches!(i, Inst::Syscall(..)));
             assert!(!syscall, "Syscall on the Windows target (compiler bug)");
             let l = pe::layout(code_len, rodata.len(), &dlls);
@@ -339,6 +343,46 @@ fn emit_inst(a: &mut Asm, inst: &Inst, fr: &Frame, fx: &mut Fixups, jumps: &mut 
         Inst::Load8(d, b, off) => { ld(a, Rcx, *b); a.load8(Rax, Rcx, *off); st(a, *d, Rax) }
         Inst::Store(b, off, s) => { ld(a, Rcx, *b); ld(a, Rax, *s); a.store(Rcx, *off, Rax) }
         Inst::Store8(b, off, s) => { ld(a, Rcx, *b); ld(a, Rax, *s); a.store8(Rcx, *off, Rax) }
+        Inst::Load32(d, b, off) => { ld(a, Rcx, *b); a.load32(Rax, Rcx, *off); st(a, *d, Rax) }
+        Inst::Store32(b, off, s) => { ld(a, Rcx, *b); ld(a, Rax, *s); a.store32(Rcx, *off, Rax) }
+        Inst::AtomicAdd64(d, addr, val) => { ld(a, Rcx, *addr); ld(a, Rax, *val); a.lock_xadd64(Rcx, 0, Rax); st(a, *d, Rax) }
+        Inst::AtomicAdd32(d, addr, val) => { ld(a, Rcx, *addr); ld(a, Rax, *val); a.lock_xadd32(Rcx, 0, Rax); st(a, *d, Rax) }
+        Inst::AtomicCas32(d, addr, exp, des) => {
+            ld(a, Rcx, *addr);
+            a.load32(Rax, Rbp, slot(*exp));
+            ld(a, Rdx, *des);
+            a.lock_cmpxchg32(Rcx, 0, Rdx);
+            st(a, *d, Rax);
+        }
+        Inst::AtomicXchg32(d, addr, val) => { ld(a, Rcx, *addr); ld(a, Rax, *val); a.xchg32(Rcx, 0, Rax); st(a, *d, Rax) }
+        Inst::TlsFs0(d) => { a.load_fs0(Rax); st(a, *d, Rax) }
+        Inst::LinuxClone(d, flags, stack_top, ctid, tls, entry, arg) => {
+            // Child starts on a 16-aligned child stack (stack_top - 16 holds entry, arg) with no parent frame.
+            ld(a, Rsi, *stack_top);
+            a.sub_ri32(Rsi, 16);
+            ld(a, Rax, *entry);
+            a.store(Rsi, 0, Rax);
+            ld(a, Rax, *arg);
+            a.store(Rsi, 8, Rax);
+            ld(a, Rdi, *flags);
+            ld(a, Rdx, *ctid);
+            a.mov_rr(R10, Rdx);
+            ld(a, R8, *tls);
+            a.mov_ri(Rax, 56);
+            a.syscall();
+            a.test_rr(Rax, Rax);
+            let parent = a.jcc_rel32(Cond::Ne);
+            a.xor_rr(Rbp, Rbp);
+            a.pop(Rax);
+            a.pop(Rdi);
+            a.call_reg(Rax);
+            a.mov_ri(Rax, 60);
+            a.xor_rr(Rdi, Rdi);
+            a.syscall();
+            a.ud2();
+            a.patch_rel32(parent, a.code.len());
+            st(a, *d, Rax);
+        }
         Inst::Call(d, name, args) => {
             push_args(a, args);
             fx.funcs.push((a.call_rel32(), name.clone()));
@@ -626,5 +670,49 @@ mod tests {
         f.push(CallSysV(None, "libc.so.6", "f", vec![], vec![0; 9]));
         f.push(Ret(None));
         generate(&module(vec![f.finish()]));
+    }
+
+    #[test]
+    #[should_panic(expected = "TlsFs0/LinuxClone are only valid on static Linux")]
+    fn tls_fs0_on_windows_is_a_compiler_bug() {
+        let mut f = FnBuilder::new("_start", 0);
+        let v = f.vreg();
+        f.push(TlsFs0(v));
+        f.push(Ret(None));
+        compile_image(&module(vec![f.finish()]), "_start", Target::Windows, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "TlsFs0/LinuxClone are only valid on static Linux")]
+    fn tls_fs0_on_dynamic_linux_is_a_compiler_bug() {
+        let mut f = FnBuilder::new("_start", 0);
+        let v = f.vreg();
+        f.push(TlsFs0(v));
+        f.push(Ret(Some(v)));
+        let mut f = f.finish();
+        f.abi = Abi::SysV;
+        compile_image(&module(vec![f]), "_start", Target::Linux, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "TlsFs0/LinuxClone are only valid on static Linux")]
+    fn linux_clone_on_windows_is_a_compiler_bug() {
+        let mut f = FnBuilder::new("_start", 0);
+        let v = f.vreg();
+        f.push(LinuxClone(v, v, v, v, v, v, v));
+        f.push(Ret(None));
+        compile_image(&module(vec![f.finish()]), "_start", Target::Windows, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "TlsFs0/LinuxClone are only valid on static Linux")]
+    fn linux_clone_on_dynamic_linux_is_a_compiler_bug() {
+        let mut f = FnBuilder::new("_start", 0);
+        let v = f.vreg();
+        f.push(LinuxClone(v, v, v, v, v, v, v));
+        f.push(Ret(Some(v)));
+        let mut f = f.finish();
+        f.abi = Abi::SysV;
+        compile_image(&module(vec![f]), "_start", Target::Linux, true);
     }
 }

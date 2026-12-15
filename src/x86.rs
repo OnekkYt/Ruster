@@ -27,6 +27,16 @@ impl Asm {
         if base & 7 == 4 { self.code.push(0x24); }
         self.b(&disp.to_le_bytes());
     }
+    fn mem32(&mut self, op: &[u8], reg: u8, base: Reg, disp: i32) {
+        let base = base as u8;
+        if reg >= 8 || base >= 8 {
+            self.code.push(0x40 | ((reg >> 3) << 2) | (base >> 3));
+        }
+        self.b(op);
+        self.code.push(0x80 | (reg & 7) << 3 | (base & 7));
+        if base & 7 == 4 { self.code.push(0x24); }
+        self.b(&disp.to_le_bytes());
+    }
     fn ext(&mut self, op: u8, ext: u8, r: Reg) { self.rr(&[op], ext, r as u8); }
     fn imm(&mut self, ext: u8, r: Reg, v: i32) {
         self.rr(&[0x81], ext, r as u8);
@@ -46,8 +56,16 @@ impl Asm {
     }
     pub fn load(&mut self, dst: Reg, base: Reg, disp: i32) { self.mem(&[0x8B], dst as u8, base, disp) }
     pub fn store(&mut self, base: Reg, disp: i32, src: Reg) { self.mem(&[0x89], src as u8, base, disp) }
+    pub fn load32(&mut self, dst: Reg, base: Reg, disp: i32) { self.mem32(&[0x8B], dst as u8, base, disp) }
+    pub fn store32(&mut self, base: Reg, disp: i32, src: Reg) { self.mem32(&[0x89], src as u8, base, disp) }
     pub fn load8(&mut self, dst: Reg, base: Reg, disp: i32) { self.mem(&[0x0F, 0xB6], dst as u8, base, disp) }
     pub fn store8(&mut self, base: Reg, disp: i32, src: Reg) { self.mem(&[0x88], src as u8, base, disp) }
+    pub fn lock_xadd64(&mut self, base: Reg, disp: i32, reg: Reg) { self.code.push(0xF0); self.mem(&[0x0F, 0xC1], reg as u8, base, disp) }
+    pub fn lock_xadd32(&mut self, base: Reg, disp: i32, reg: Reg) { self.code.push(0xF0); self.mem32(&[0x0F, 0xC1], reg as u8, base, disp) }
+    pub fn lock_cmpxchg32(&mut self, base: Reg, disp: i32, src: Reg) { self.code.push(0xF0); self.mem32(&[0x0F, 0xB1], src as u8, base, disp) }
+    pub fn xchg32(&mut self, base: Reg, disp: i32, reg: Reg) { self.mem32(&[0x87], reg as u8, base, disp) }
+    pub fn load_fs0(&mut self, dst: Reg) { let d = dst as u8; self.b(&[0x64, rex(d, 0), 0x8B, (d & 7) << 3 | 4, 0x25, 0, 0, 0, 0]); }
+    pub fn pause(&mut self) { self.b(&[0xF3, 0x90]) }
     pub fn add_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x01], src as u8, dst as u8) }
     pub fn sub_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x29], src as u8, dst as u8) }
     pub fn imul_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x0F, 0xAF], dst as u8, src as u8) }
@@ -235,5 +253,20 @@ mod tests {
         assert_eq!(enc(|a| a.xor_rr(Rcx, Rcx)), h(&[0x48,0x31,0xc9]));
         assert_eq!(enc(|a| a.mov_rr(R9, Rdx)), h(&[0x49,0x89,0xd1]));
         assert_eq!(enc(|a| a.mov_rr(Rdx, Rsp)), h(&[0x48,0x89,0xe2]));
+        assert_eq!(enc(|a| a.load32(Rax, Rcx, 0)), h(&[0x8b,0x81,0,0,0,0]));
+        assert_eq!(enc(|a| a.load32(R8, R9, 16)), h(&[0x45,0x8b,0x81,0x10,0,0,0]));
+        assert_eq!(enc(|a| a.store32(Rcx, 0, Rax)), h(&[0x89,0x81,0,0,0,0]));
+        assert_eq!(enc(|a| a.store32(Rsp, 8, R10)), h(&[0x44,0x89,0x94,0x24,0x08,0,0,0]));
+        assert_eq!(enc(|a| a.lock_xadd64(Rcx, 0, Rax)), h(&[0xf0,0x48,0x0f,0xc1,0x81,0,0,0,0]));
+        assert_eq!(enc(|a| a.lock_xadd64(R8, 16, R9)), h(&[0xf0,0x4d,0x0f,0xc1,0x88,0x10,0,0,0]));
+        assert_eq!(enc(|a| a.lock_xadd32(Rcx, 0, Rax)), h(&[0xf0,0x0f,0xc1,0x81,0,0,0,0]));
+        assert_eq!(enc(|a| a.lock_cmpxchg32(Rcx, 0, Rdx)), h(&[0xf0,0x0f,0xb1,0x91,0,0,0,0]));
+        assert_eq!(enc(|a| a.xchg32(Rcx, 0, Rax)), h(&[0x87,0x81,0,0,0,0]));
+        assert_eq!(enc(|a| a.load_fs0(Rax)), h(&[0x64,0x48,0x8b,0x04,0x25,0,0,0,0]));
+        assert_eq!(enc(|a| a.load_fs0(R8)), h(&[0x64,0x4c,0x8b,0x04,0x25,0,0,0,0]));
+        assert_eq!(enc(|a| a.pause()), h(&[0xf3,0x90]));
+        assert_eq!(enc(|a| a.pop(Rax)), h(&[0x58]));
+        assert_eq!(enc(|a| a.pop(Rdi)), h(&[0x5f]));
+        assert_eq!(enc(|a| a.xor_rr(Rdi, Rdi)), h(&[0x48,0x31,0xff]));
     }
 }
