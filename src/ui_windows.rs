@@ -318,21 +318,22 @@ fn ui_drop_quit() -> Func {
 }
 
 /// ui_wstr(s, crlf) -> new NUL-terminated UTF-16 copy of s up to its first NUL (rt_mem_alloc block, caller frees),
-/// with lone `\n` made `\r\n` when crlf is 1 (see ui_cstr); empty when s is not valid UTF-8.
+/// with lone `\n` made `\r\n` when crlf is 1 (see ui_cstr). Invalid UTF-8 becomes U+FFFD.
 fn ui_wstr() -> Func {
     let mut f = FnBuilder::new("ui_wstr", 2);
     let (s, crlf) = (f.param(0), f.param(1));
     let c = call(&mut f, "ui_cstr", vec![s, crlf]);
-    let w = call(&mut f, "rt_utf8_to_utf16", vec![c]);
+    // flags 0, not MB_ERR_INVALID_CHARS: bad bytes become U+FFFD; -1: up to and including the NUL
+    let (utf8, zero, all, two) = (k(&mut f, 65001), k(&mut f, 0), k(&mut f, -1), k(&mut f, 2));
+    let n = f.vreg();
+    f.push(CallImport(Some(n), "kernel32.dll", "MultiByteToWideChar", vec![utf8, zero, c, all, zero, zero]));
+    let n = dword(&mut f, n); // the units the NUL included; 0 only on failure, leaving the zeroed block empty
+    let size = bin(&mut f, BinOp::Mul, n, two);
+    let size = bin(&mut f, BinOp::Add, size, two); // room for a NUL even then
+    let w = call(&mut f, "rt_mem_alloc", vec![size]);
+    f.push(CallImport(None, "kernel32.dll", "MultiByteToWideChar", vec![utf8, zero, c, all, w, n]));
     f.push(Call(None, "rt_mem_free".into(), vec![c]));
-    let (ok, empty) = (f.block(), f.block());
-    f.push(Branch(w, ok, empty));
-    f.switch_to(ok);
     f.push(Ret(Some(w)));
-    f.switch_to(empty);
-    let two = k(&mut f, 2);
-    let e = call(&mut f, "rt_mem_alloc", vec![two]);
-    f.push(Ret(Some(e)));
     f.finish()
 }
 
@@ -1221,6 +1222,22 @@ mod tests {
             assert!(start.blocks.iter().flatten().any(|i| matches!(i, AddrData(_, n) if n == "ui_gdi_leak")));
             assert!(m.rodata.iter().any(|(n, b)| n == "leak_gdi" && b.ends_with(b"leak: gdi objects\n")));
         }
+    }
+
+    /// Strings go to Win32 through MultiByteToWideChar(CP_UTF8, 0, ...): without MB_ERR_INVALID_CHARS, invalid UTF-8
+    /// becomes U+FFFD instead of failing (a text box loaded from a non-UTF-8 file must not come up empty).
+    #[test]
+    fn wide_strings_are_lossy() {
+        let m = windows_module(true);
+        let f = m.funcs.iter().find(|f| f.name == "ui_wstr").unwrap();
+        let ins: Vec<&crate::ir::Inst> = f.blocks.iter().flatten().collect();
+        let consts: std::collections::HashMap<V, i64> = ins.iter().filter_map(|i| match i { Const(v, n) => Some((*v, *n)), _ => None }).collect();
+        let conv: Vec<_> = ins.iter().filter_map(|i| match i { CallImport(_, _, "MultiByteToWideChar", a) => Some(a), _ => None }).collect();
+        assert_eq!(conv.len(), 2, "size, then convert");
+        for a in conv {
+            assert_eq!((consts.get(&a[0]), consts.get(&a[1]), consts.get(&a[3])), (Some(&65001), Some(&0), Some(&-1)));
+        }
+        assert!(!calls(&m, "ui_wstr", "rt_utf8_to_utf16"));
     }
 
     /// Only GUI programs get the window runtime, and their panics also show a message box.

@@ -2,7 +2,7 @@ use ui
 use fs
 
 # GUI self-test, built with --leak-check: text box text round trips through set_text/text(), `\r\n` comes back as
-# `\n`. Result in ui_text.txt: `ok` or the cases that failed.
+# `\n`, invalid UTF-8 comes back as U+FFFD (never an empty box). Result in ui_text.txt: `ok` or the cases that failed.
 fn report(msg: str):
     match fs.write("ui_text.txt", msg):
         ok: return
@@ -31,6 +31,8 @@ fn main():
     bad = bad + check(box, "a\r\nb", "a\nb")
     bad = bad + check(box, "\r\n", "\n")
     bad = bad + check(box, "x\r\ny\nz", "x\ny\nz")
+    let lone = "ż".slice(0, 1)      # a lead byte without its continuation byte
+    bad = bad + check(box, "a" + lone + "b", "a�b")
     win.close()
     win.run()
     if bad == "":
