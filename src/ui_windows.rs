@@ -1007,8 +1007,9 @@ fn ui_wndproc() -> Func {
     f.push(Call(None, "ui_layout".into(), vec![win]));
     f.push(Jump(ret0));
 
-    // BN_CLICKED (notification 0 in HIWORD(wparam)) from control LOWORD(wparam): run that widget's on_click. Other
-    // ids (IDOK/IDCANCEL from keys, ids not ours yet) and widgets without a handler are ignored. The closure is
+    // BN_CLICKED (notification 0 in HIWORD(wparam)) from control LOWORD(wparam), sent by that control (lparam): run
+    // that widget's on_click. Other ids (IDOK/IDCANCEL from keys, ids not ours yet), senders and widgets without a
+    // handler are ignored. The closure is
     // held for the call: the handler may replace itself or close the window, which releases it.
     f.switch_to(command);
     let (win, has_win, clicked, ours, has_cb) = (user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]), f.block(), f.block(), f.block(), f.block());
@@ -1028,6 +1029,10 @@ fn ui_wndproc() -> Func {
     f.switch_to(ours);
     let a = elem_at(&mut f, kids, i);
     let w = load(&mut f, a, 0);
+    let (sender, from_it) = (load(&mut f, w, HWND), f.block());
+    let same = cmp(&mut f, Cond::E, lp, sender);
+    f.push(Branch(same, from_it, ret0));
+    f.switch_to(from_it);
     let cb = load(&mut f, w, HANDLER);
     f.push(Branch(cb, has_cb, ret0));
     f.switch_to(has_cb);
@@ -1298,6 +1303,17 @@ mod tests {
         }
         let f = m.funcs.iter().find(|f| f.name == "ui_canvas_dpi").unwrap();
         assert!(f.blocks.iter().flatten().any(|i| matches!(i, CallImport(_, _, "GetDpiForWindow", _))));
+    }
+
+    /// WM_COMMAND runs a handler only when lparam is that widget's own HWND (IDOK/IDCANCEL from keys carry 0).
+    #[test]
+    fn command_checks_the_sender() {
+        let m = windows_module(true);
+        let wp = m.funcs.iter().find(|f| f.name == "ui_wndproc").unwrap();
+        let lp = wp.params[3];
+        let ins: Vec<&crate::ir::Inst> = wp.blocks.iter().flatten().collect();
+        let at = ins.iter().position(|i| matches!(i, CallInd(..))).unwrap();
+        assert!(ins[..at].iter().any(|i| matches!(i, Cmp(Cond::E, _, a, b) if *a == lp || *b == lp)));
     }
 
     /// Only GUI programs get the window runtime, and their panics also show a message box.
