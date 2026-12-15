@@ -1,0 +1,81 @@
+# Working on Ruster — instructions for AI assistants
+
+Ruster is a small, Python-looking, statically typed language whose compiler (written in Rust, std only, no crates)
+writes x86-64 machine code and the executable file itself: static Linux ELF (no libc) and Windows PE32+ (kernel32,
+user32, gdi32 imports). Memory is automatic reference counting with iterative freeing; there is no garbage collector
+and no `null`. The owner is one person who writes Ruster programs, does not read Rust, and tests Windows builds on
+their own PC. Read this whole file before changing anything.
+
+## Where things are
+
+| Path | What it is |
+|---|---|
+| `docs/superpowers/specs/2026-12-10-ruster-language-design.md` | The design spec: language, memory model, OS access, milestones. The authority. |
+| `docs/superpowers/plans/*.md` | One plan per milestone (M1–M4 done). Each has Global Constraints and a **Decisions** section that fixes syntax/semantics the spec left open — binding. |
+| `README.md` | User-facing usage, including the Windows UI section and limits. |
+| `src/lexer.rs` → `parser.rs` → `ast.rs` | Source → tokens (INDENT/DEDENT, bracket depth) → AST. Parser pre-scans `enum <Name>` so `Name.Variant` is an enum literal only for declared enums. |
+| `src/modules.rs` | `use x` loading (entry folder), qualified names `x.item`; `use fs`/`io`/`ui` are compiler-built std modules. |
+| `src/types.rs` | Type checker; fills `Expr.ty` and records implicit wraps (`Expr.wrap`: some/ok/err). All error messages live here. |
+| `src/ui.rs` | `ui` types/methods table (checker side). |
+| `src/lower.rs` | Typed AST → IR. Owns the ARC rules (below), closures/capture boxes, match, copy, drop functions. |
+| `src/ir.rs` | IR: 64-bit vregs, blocks, `Call`, `CallInd`, `CallImport` (Win64 DLL call), `Syscall` (Linux only), `Abi::{Internal, Win64}`. |
+| `src/runtime.rs` | Runtime written as IR built from Rust: allocator, rc, strings, lists, panics, printing, floats, `_start`. |
+| `src/map.rs`, `src/fs.rs` | Map runtime; files + stdin runtime. |
+| `src/os_linux.rs`, `src/os_windows.rs` | The `os_*` layer (write/read/exit/alloc/free/open/close/exists/init). Errors are **negative Linux errno numbers on both targets**. |
+| `src/ui_windows.rs` | Win32 UI runtime: window, message loop, EDIT/BUTTON, canvas + GDI, window procedures (Win64-entered IR functions). |
+| `src/x86.rs`, `src/codegen.rs` | Own instruction encoder (every encoding has an objdump-verified byte test) and IR → machine code (every vreg is a stack slot). |
+| `src/elf.rs`, `src/pe.rs` | Executable writers. PE image base is **0x400000** (must stay below 4 GiB, see below). `.rsrc` manifest for GUI builds. |
+| `src/main.rs` | CLI: `ruster build|run <file.rus> [-o out] [--leak-check] [--target windows|linux]`. |
+| `tests/run.rs` | Integration harness (see Testing). |
+| `tests/programs`, `tests/panics`, `tests/errors`, `tests/ui` | Test programs (see Testing). |
+| `tools/winpack.sh`, `tools/winpack/` | Builds the Windows test pack zip the owner runs on their PC. |
+
+## Commands
+
+```
+cargo build                      # compiler at target/debug/ruster
+cargo test                       # everything; must stay green with zero warnings
+target/debug/ruster run x.rus --leak-check
+target/debug/ruster build x.rus --target windows -o x.exe
+bash tools/winpack.sh            # → target/winpack/ruster-windows-tests.zip
+cargo build --release --target x86_64-pc-windows-gnu      # ruster.exe (needs: rustup target add x86_64-pc-windows-gnu; apt-get install -y gcc-mingw-w64-x86-64)
+cargo build --release --target x86_64-unknown-linux-musl  # portable Linux compiler (rustup target add x86_64-unknown-linux-musl)
+```
+
+## Testing
+
+- `tests/programs/x.rus` + `x.expected`: run with `--leak-check`, stdout must match exactly, stderr must be empty, exit 0. Optional `x.stdin` is piped in. A subfolder is one test with entry `main.rus` + `main.expected`.
+- `tests/panics/x.rus`: first line `# panic: <substring>`; must exit 101 with that substring on stderr.
+- `tests/errors/x.rus`: first line `# error: <substring>` (the header counts as line 1); optional `# target: windows`.
+- Programs run with cwd = a temp dir, so file tests use relative paths.
+- **Windows cannot be run here** (Wine crashes in this container). Windows code is verified by: unit/IR tests, byte-layout tests (`offset_of!` mirrors of Win32 structs), structural PE checks (`objdump -x/-d`, the strict PE walker in tests/run.rs), and then the owner running the pack on their Windows 11 PC. Never claim Windows behaviour works until the owner's run says so.
+- The pack (`tools/winpack.sh`): `run-tests.bat` (console programs, `results.txt`), `run-compiler-test.bat` (ruster.exe itself), `echo-test.bat` (typed non-ASCII input), `ui-tests.bat` (GUI self-tests that report via exit code + a result file; `ui-results.txt`), `ui-manual-test.txt` (steps the owner clicks through). Send the zip, ask for the results file contents.
+- After any change: console programs must stay **byte-identical** unless the change is meant to alter them — build `tests/programs` for both targets from `git archive <base>` in a scratch dir and compare.
+
+## Rules that are easy to break
+
+1. **Ownership ("owned everywhere").** Every expression of ref type yields an owned (+1) value; reading a local/field/element incs. User-function args are moved (callee releases ref params at every return). Runtime-helper args are borrowed (lowering releases the temps after the call). Stores: evaluate the new value, swap it in, release the old one. Closures passed to `ui` (`on_click`, `on_draw`) are moved into the runtime. Run every new program with `--leak-check`.
+2. **Freeing is iterative** (pending list in `rt_dec`); drop functions only dec, never recurse. Never add recursion over user data structures (`copy` is the one documented exception: ~35k deep limit, must become a worklist before threads).
+3. **Header word `[8]` packs the drop-function address (low 32 bits) with the weak count (high 32).** All code must stay below 4 GiB — that is why the PE image base is 0x400000; codegen asserts it. Read the drop address only through `drop_addr`.
+4. **rc sentinels:** `i64::MIN` = freed (poison), `i64::MIN+1` = zombie (weak target gone), `-1` = immortal (rodata). Check freed/zombie before the immortal test.
+5. **Microsoft x64 calls (`CallImport`):** 16-byte aligned rsp at the call, 32-byte shadow space, args 5+ at `[rsp+32]…`. Mask every 32-bit return (BOOL/DWORD/UINT/int; ATOM = 16-bit) before using it; HANDLE/HWND/pointers/LRESULT are 64-bit. Win64-entered IR functions (window procedures, the exception handler) save rsi/rdi; codegen never writes rbx/r12–r15/xmm2+ — keep it that way or save them.
+6. **Re-entrancy:** no global scratch slot may be read after a call that can re-enter Ruster code (SendMessageW, SetWindowTextW, MessageBoxW, DispatchMessageW, CreateWindowExW, DestroyWindow, MoveWindow, InvalidateRect…). Use per-call buffers (`rt_mem_alloc`) or vregs.
+7. **Generated symbol names** use `#` separators (`enum_E#V`, `drop#S`, `u_f#clo`) so they can never collide with user names; codegen asserts uniqueness.
+8. **Panic and error texts are exact** and tested; the lists are in the plans' Global Constraints. Keep `file:line:col: error: msg` (exit 1) and `panic at file:line: msg` (exit 101); `--leak-check` leaks exit 102.
+9. **UTF-8 everywhere** in Ruster strings; UTF-16 only at `...W` calls (invalid UTF-8 becomes U+FFFD there, never an empty string). Text boxes use `\n` inside Ruster.
+10. **Linux console binaries have no libc** and use raw syscalls only through `os_linux.rs`; `Syscall` must never reach a Windows build (asserted).
+
+## How work is done here
+
+- Each milestone: a plan in `docs/superpowers/plans/` (Goal, Global Constraints, Decisions, Review Focus, tasks with interfaces and tests) → one implementer per task → an independent review per task → fixes → a final whole-milestone review → one fix wave → the owner runs the Windows pack → fast-forward `main`.
+- Work on the branch the session names (so far `claude/nice-curie-3z4s5y`); `main` is fast-forwarded only after a milestone passes the owner's Windows run. Commit messages end with the attribution lines the session asks for.
+- TDD: write the failing test first (program + `.expected`, a panic header, an error header, or a byte test), see it fail, then implement.
+- Prefer the smallest change that fully works; follow the existing pattern in the file you touch (e.g. new std functions follow `fs`/`io`; new `ui` methods follow `src/ui.rs` + `rt_ui_*`).
+- Record judgment calls ("rulings") in your report and in the plan or README when users can see them.
+- The owner is not a Rust reader: explain results in plain words, give exact steps for anything they must run, and say what was not tested.
+
+## Status and what's next
+
+- Done: M1 Linux console core, M2 core language (floats, enums/match, `T?`, `T!`/try, maps, closures, modules, files/stdin, weak, copy), M3 Windows `.exe` output + `ruster.exe`, M4 Windows UI (window, text box, buttons, canvas).
+- Next: **M5 UI on Linux** (dynamic ELF + GTK 3; same `ui` API and the same notes program unchanged), M6 threads + channels (needs `copy` as a worklist and per-thread runtime state), M7 typo fixer (`use autofix`, design in spec §9).
+- Known limits are listed in README "Limits" and the plans' deferred items (e.g. Windows paths > 260 chars, decimal printing 15 digits, canvas width/height truncation at fractional DPI, Enter on a focused button does nothing).
