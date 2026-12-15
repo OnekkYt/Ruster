@@ -113,7 +113,9 @@ pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> {
         let j = dlls[i].1.iter().position(|x| *x == s).unwrap();
         a.patch_rel32(at, (l.iat[i][j] - pe::TEXT_RVA) as usize);
     }
-    pe::write(&a.code, &rodata, data_size, e, &dlls)
+    // GUI exactly when the program uses ui: only then does the ui runtime add its rodata (never pruned)
+    let gui = m.rodata.iter().any(|(n, _)| n == crate::ui_windows::CLASS_NAME);
+    pe::write(&a.code, &rodata, data_size, e, &dlls, gui)
 }
 
 const WIN64_ARGS: [Reg; 4] = [Rcx, Rdx, R8, R9];

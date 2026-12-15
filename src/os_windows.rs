@@ -22,7 +22,7 @@ fn imp(f: &mut FnBuilder, sym: &'static str, args: Vec<V>) -> V {
 }
 
 /// Low 32 bits of `v`: a BOOL/DWORD result.
-fn dword(f: &mut FnBuilder, v: V) -> V {
+pub(crate) fn dword(f: &mut FnBuilder, v: V) -> V {
     let m = k(f, 0xffff_ffff);
     bin(f, BinOp::And, v, m)
 }

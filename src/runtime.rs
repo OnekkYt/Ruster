@@ -148,7 +148,8 @@ fn rt_print_bool() -> Func {
 
 /// rt_panic(msg, loc): `panic at <file>:<line>: <msg>\n` on stderr, exit 101. `loc` is
 /// `(file index << 32) | line`; rodata `file_names` holds the length-prefixed names back to back.
-fn rt_panic() -> Func {
+/// `gui`: also show it in a message box, as GUI programs have no console.
+fn rt_panic(gui: bool) -> Func {
     let mut f = FnBuilder::new("rt_panic", 2);
     let (msg, loc) = (f.param(0), f.param(1));
     let (fd, zero) = (k(&mut f, 2), k(&mut f, 0));
@@ -182,6 +183,9 @@ fn rt_panic() -> Func {
     write(&mut f, msg);
     let p = sym(&mut f, "str_nl");
     write(&mut f, p);
+    if gui {
+        f.push(Call(None, "ui_panic_box".into(), vec![name, line, msg]));
+    }
     exit_group(&mut f, 101);
     f.push(Ret(None));
     f.finish()
@@ -992,7 +996,7 @@ fn rt_print_str() -> Func {
 // ---- lists: header, [16] len, [24] cap, [32] buf (rt_mem_alloc block, 8 bytes per element) ----
 
 /// Branch to a new block that panics with rodata `msg` at `line` when `bad` is nonzero; continue in another.
-fn panic_if(f: &mut FnBuilder, bad: V, msg: &str, line: V) {
+pub(crate) fn panic_if(f: &mut FnBuilder, bad: V, msg: &str, line: V) {
     let (p, ok) = (f.block(), f.block());
     f.push(Branch(bad, p, ok));
     f.switch_to(p);
@@ -1476,7 +1480,8 @@ fn rt_list_contains() -> Func {
     f.finish()
 }
 
-pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target) {
+/// `gui`: the program uses `ui` (Windows only): add the window runtime and the panic message box.
+pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) {
     let mut s = FnBuilder::new("_start", 0);
     s.push(Call(None, "os_init".into(), vec![]));
     s.push(Call(None, "u_main".into(), vec![]));
@@ -1497,7 +1502,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target) {
     exit_group(&mut s, 0);
     s.push(Ret(None)); // unreachable: exit_group never returns
     m.funcs.extend([
-        s.finish(), rt_oom(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(),
+        s.finish(), rt_oom(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(gui),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_weak_set(), rt_weak_dec(), rt_weak_get(), rt_copy(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
@@ -1512,7 +1517,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target) {
         Target::Linux => crate::os_linux::add_os_linux(m),
         Target::Windows => {
             crate::os_windows::add_os_windows(m);
-            crate::ui_windows::add_ui_windows(m);
+            if gui { crate::ui_windows::add_ui_windows(m) }
         }
     }
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.

@@ -1,0 +1,10 @@
+use ui
+
+fn main():
+    let win = ui.window("Notes", 600, 400)     # title, width, height
+    let box = win.textbox()                    # fills the free space
+    let save = win.button("Save")
+    save.on_click(fn():
+        ui.alert("Saved " + box.text().len().to_str() + " bytes")
+    )
+    win.run()                                  # returns when the window is closed

@@ -398,7 +398,7 @@ mod ir_tests {
         f.push(Ret(None));
         let mut m = module(vec![f.finish()]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
-        ruster::runtime::add_runtime(&mut m, leak_check, codegen::Target::Linux);
+        ruster::runtime::add_runtime(&mut m, leak_check, codegen::Target::Linux, false);
         m
     }
 
@@ -442,7 +442,7 @@ mod ir_tests {
         }
         f.push(Ret(None));
         m.funcs.push(f.finish());
-        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux);
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
         m.funcs.push(ruster::os_windows::rt_utf8_to_utf16());
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
@@ -511,7 +511,7 @@ mod ir_tests {
         want += "2\nhe1\n3\nllo1\n0\n1\n";
         f.push(Ret(None));
         m.funcs.push(f.finish());
-        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux);
+        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false);
         ruster::os_windows::add_console_input(&mut m);
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
@@ -562,7 +562,7 @@ mod ir_tests {
         f.push(Ret(None));
         let mut m = module(vec![f.finish(), d.finish()]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
-        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux);
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
         let (code, _, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
     }
@@ -582,7 +582,8 @@ mod pe_tests {
 
     struct Section { name: String, rva: u32, vsize: u32, raw_size: u32, raw_ptr: u32, chars: u32 }
 
-    struct Pe { bin: Vec<u8>, entry: u32, sections: Vec<Section>, imports: Vec<(String, Vec<(String, u32)>)> }
+    /// `manifest`: the RT_MANIFEST resource a GUI image (subsystem 2) carries in `.rsrc`.
+    struct Pe { bin: Vec<u8>, entry: u32, subsystem: u16, sections: Vec<Section>, imports: Vec<(String, Vec<(String, u32)>)>, manifest: Option<Vec<u8>> }
 
     impl Pe {
         fn section(&self, name: &str) -> &Section { self.sections.iter().find(|s| s.name == name).unwrap() }
@@ -607,7 +608,7 @@ mod pe_tests {
         }
     }
 
-    /// Parse `bin` as a PE32+ console image, asserting the header fields and invariants the Windows loader relies on.
+    /// Parse `bin` as a PE32+ console or GUI image, asserting the header fields and invariants the Windows loader relies on.
     fn parse(bin: Vec<u8>) -> Pe {
         assert_eq!(&bin[0..2], b"MZ");
         let pe = u32at(&bin, 0x3c) as usize;
@@ -628,7 +629,8 @@ mod pe_tests {
         assert_eq!(u16at(&bin, o + 48), 6, "MajorSubsystemVersion");
         let (size_of_image, size_of_headers) = (u32at(&bin, o + 56), u32at(&bin, o + 60));
         assert_eq!(u32at(&bin, o + 64), 0, "CheckSum");
-        assert_eq!(u16at(&bin, o + 68), 3, "console subsystem");
+        let subsystem = u16at(&bin, o + 68);
+        assert!(subsystem == 3 || subsystem == 2, "console or GUI subsystem: {subsystem}");
         let dllch = u16at(&bin, o + 70);
         assert_eq!(dllch & 0x40, 0, "no DYNAMIC_BASE: there are no relocations");
         assert_eq!(dllch & 0x100, 0x100, "NX_COMPAT");
@@ -636,7 +638,8 @@ mod pe_tests {
         assert_eq!((u64at(&bin, o + 72), u64at(&bin, o + 80)), (8 << 20, 64 << 10), "stack reserve/commit");
         assert_eq!(u32at(&bin, o + 108), 16, "NumberOfRvaAndSizes");
         let dir = |i: usize| (u32at(&bin, o + 112 + 8 * i), u32at(&bin, o + 116 + 8 * i));
-        for i in [0, 2, 3, 4, 5, 6, 9, 10, 11, 13, 14, 15] { assert_eq!(dir(i), (0, 0), "data directory {i}"); }
+        for i in [0, 3, 4, 5, 6, 9, 10, 11, 13, 14, 15] { assert_eq!(dir(i), (0, 0), "data directory {i}"); }
+        assert_eq!(dir(2) == (0, 0), subsystem == 3, "a resource directory exactly in GUI images");
         let sh = o + 240;
         assert_eq!(size_of_headers, align(sh as u32 + 40 * nsec as u32, 0x200), "SizeOfHeaders");
         let mut sections: Vec<Section> = vec![];
@@ -657,8 +660,8 @@ mod pe_tests {
             sections.push(sec);
         }
         assert_eq!(size_of_image, next_rva, "SizeOfImage");
-        let ((idir, isize), (iat, iat_size)) = (dir(1), dir(12));
-        let mut pe = Pe { bin, entry, sections, imports: vec![] };
+        let ((idir, isize), (iat, iat_size), rsrc) = (dir(1), dir(12), dir(2));
+        let mut pe = Pe { bin, entry, subsystem, sections, imports: vec![], manifest: None };
         let t = pe.section(".text");
         assert!(entry >= t.rva && entry < t.rva + t.vsize, "entry in .text");
         // Import directory: descriptors up to an all-zero one; per DLL an ILT and an IAT, equal and zero-terminated.
@@ -688,7 +691,36 @@ mod pe_tests {
             imports.push((pe.cstr(name), syms));
         }
         pe.imports = imports;
+        if subsystem == 2 { pe.manifest = Some(manifest(&pe, rsrc)); }
         pe
+    }
+
+    /// Walk the resource directory (type -> name -> language, one entry each) to the RT_MANIFEST (24) resource
+    /// with id 1 (CREATEPROCESS_MANIFEST_RESOURCE_ID), language en-US, and return its bytes.
+    fn manifest(pe: &Pe, (rva, size): (u32, u32)) -> Vec<u8> {
+        let s = pe.section(".rsrc");
+        assert_eq!((rva, s.chars), (s.rva, 0x4000_0040), ".rsrc: the resource directory, INITIALIZED_DATA | READ");
+        let base = pe.off(rva, size);
+        let b = &pe.bin;
+        // IMAGE_RESOURCE_DIRECTORY (16 bytes, no named entries, one id entry) and its entry: (id, offset)
+        let entry = |dir: u32, id: u32| {
+            assert!(dir + 24 <= size, "directory at {dir} inside the resource data");
+            let d = base + dir as usize;
+            assert_eq!((u16at(b, d + 12), u16at(b, d + 14)), (0, 1), "named and id entries of the directory at {dir}");
+            assert_eq!(u32at(b, d + 16), id, "entry id");
+            u32at(b, d + 20)
+        };
+        let names = entry(0, 24);
+        assert_ne!(names & 0x8000_0000, 0, "type entry points at a subdirectory");
+        let langs = entry(names & 0x7fff_ffff, 1);
+        assert_ne!(langs & 0x8000_0000, 0, "name entry points at a subdirectory");
+        let leaf = entry(langs & 0x7fff_ffff, 0x409);
+        assert_eq!(leaf & 0x8000_0000, 0, "language entry points at a data entry");
+        assert!(leaf + 16 <= size);
+        let d = base + leaf as usize; // IMAGE_RESOURCE_DATA_ENTRY: OffsetToData is an RVA
+        let (data, len) = (u32at(b, d), u32at(b, d + 4));
+        assert!(data >= rva && data + len <= rva + size, "manifest inside the resource directory's range");
+        b[pe.off(data, len)..][..len as usize].to_vec()
     }
 
     fn tmp_exe(name: &str, bin: &[u8]) -> std::path::PathBuf {
@@ -812,13 +844,45 @@ mod pe_tests {
         use ruster::pe;
         let imports = [("a.dll", vec!["x", "yy"]), ("bb.dll", vec!["z"])];
         let rodata = [7u8; 5];
-        let pe = parse(pe::write(&[0x90, 0xc3], &rodata, 1, 1, &imports));
+        let pe = parse(pe::write(&[0x90, 0xc3], &rodata, 1, 1, &imports, false));
         let l = pe::layout(2, rodata.len(), &imports);
         let got: Vec<(&str, Vec<(&str, u32)>)> =
             pe.imports.iter().map(|(d, s)| (d.as_str(), s.iter().map(|(n, r)| (n.as_str(), *r)).collect())).collect();
         assert_eq!(got, [("a.dll", vec![("x", l.iat[0][0]), ("yy", l.iat[0][1])]), ("bb.dll", vec![("z", l.iat[1][0])])]);
         assert_eq!((l.rodata_rva % 16, &pe.bin[pe.off(l.rodata_rva, 5)..][..5]), (0, &rodata[..]));
         assert_eq!((pe.section(".data").rva, pe.entry), (l.data_rva, 0x1001));
+    }
+
+    /// A GUI image: subsystem 2 and a `.rsrc` section after the others whose directory leads to the manifest;
+    /// everything else as in the console image.
+    #[test]
+    fn gui_image() {
+        use ruster::pe;
+        let imports = [("user32.dll", vec!["MessageBoxW"])];
+        for data in [0, 24] {
+            let console = pe::write(&[0x90, 0xc3], &[7; 5], data, 1, &imports, false);
+            let gui = parse(pe::write(&[0x90, 0xc3], &[7; 5], data, 1, &imports, true));
+            assert_eq!((gui.subsystem, gui.manifest.as_deref()), (2, Some(pe::MANIFEST)));
+            let names: Vec<&str> = gui.sections.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names.last(), Some(&".rsrc"));
+            let console = parse(console);
+            assert_eq!((console.subsystem, console.manifest, console.imports), (3, None, gui.imports.clone()));
+            let path = tmp_exe(&format!("gui{data}.exe"), &gui.bin);
+            let x = objdump("-x", &path);
+            let _ = std::fs::remove_file(&path);
+            assert!(x.contains("Subsystem\t\t00000002\t(Windows GUI)"), "{x}");
+            assert_eq!(section_flags(&x, ".rsrc"), "CONTENTS, ALLOC, LOAD, READONLY, DATA", "{x}");
+            // objdump's own resource walk: type 24 -> id 1 -> language 0x409 -> the manifest's RVA and size
+            let leaf = format!("Leaf: Addr: 0x{:06x}, Size: 0x{:06x}, Codepage: 0", gui.section(".rsrc").rva + 0x58, pe::MANIFEST.len());
+            for want in ["Entry: ID: 0x000018, Value: 0x80000018", "Entry: ID: 0x000001, Value: 0x80000030", "Entry: ID: 0x000409, Value: 0x000048", &leaf] {
+                assert!(x.contains(want), "{want} not in {x}");
+            }
+        }
+        let m = std::str::from_utf8(pe::MANIFEST).unwrap();
+        for want in [r#"name="Microsoft.Windows.Common-Controls""#, r#"version="6.0.0.0""#, r#"processorArchitecture="*""#,
+            r#"publicKeyToken="6595b64144ccf1df""#, ">PerMonitorV2</dpiAwareness>", ">true/pm</dpiAware>"] {
+            assert!(m.contains(want), "manifest lacks {want}: {m}");
+        }
     }
 
     /// Instructions of `objdump -d` output (continuation lines holding only bytes dropped).
@@ -858,6 +922,7 @@ mod pe_tests {
             let bin = build_windows(&p);
             let pe = parse(bin.clone());
             assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"), "{}: {:?}", p.display(), pe.imports);
+            assert_eq!(pe.subsystem, 3, "{}: console programs stay console programs", p.display());
             let path = tmp_exe(&format!("{}.exe", p.file_stem().unwrap().to_string_lossy()), &bin);
             let (x, d) = (objdump("-x", &path), objdump("-d", &path));
             let _ = std::fs::remove_file(&path);
@@ -866,14 +931,34 @@ mod pe_tests {
         }
     }
 
-    /// The `ui` example builds for Windows (stub runtime for now); console-only programs keep their imports.
+    /// `ui` programs (the plan's example, every widget method, copy() of ui objects) build as GUI images with
+    /// the manifest, window code from user32 and every import call aligned.
     #[test]
-    fn ui_example_builds_for_windows() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/notes.rus");
-        let pe = parse(build_windows(&p));
-        assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"));
-        // copy() shares ui objects instead of deep-copying them
-        build_windows(&p.with_file_name("copy.rus"));
+    fn ui_programs_build_as_gui_images() {
+        // `use ui` alone makes a GUI program, whatever code it reaches
+        let dir = std::env::temp_dir().join(format!("ruster_uionly_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ui_only.rus"), "use ui\n\nfn main():\n    print(1)\n").unwrap();
+        let pe = parse(build_windows(&dir.join("ui_only.rus")));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "ui_only.rus");
+        for name in ["example.rus", "notes.rus", "copy.rus"] {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui").join(name);
+            let pe = parse(build_windows(&p));
+            assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "{name}");
+            let user32 = &pe.imports.iter().find(|(d, _)| d == "user32.dll").unwrap_or_else(|| panic!("{name}: no user32")).1;
+            let window = ["RegisterClassExW", "CreateWindowExW", "AdjustWindowRectEx", "SetWindowLongPtrW", "GetWindowLongPtrW",
+                "DefWindowProcW", "PostQuitMessage", "DestroyWindow", "MessageBoxW", "PeekMessageW"];
+            let run = ["ShowWindow", "GetMessageW", "TranslateMessage", "DispatchMessageW"];
+            for sym in window.into_iter().chain(run.into_iter().filter(|_| name != "copy.rus")) { // copy.rus never calls run()
+                assert!(user32.iter().any(|(n, _)| n == sym), "{name} lacks {sym}: {user32:?}");
+            }
+            let path = tmp_exe(name, &pe.bin);
+            let (x, d) = (objdump("-x", &path), objdump("-d", &path));
+            let _ = std::fs::remove_file(&path);
+            assert!(x.contains("Subsystem\t\t00000002\t(Windows GUI)"), "{x}");
+            assert!(import_calls_aligned(&d) > 0, "{name}");
+        }
     }
 
     fn import_names(p: &str) -> Vec<String> {

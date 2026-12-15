@@ -86,7 +86,8 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
         b.extend(lp(t.as_bytes()));
         m.rodata.push((format!("strlit_{i}"), b));
     }
-    crate::runtime::add_runtime(&mut m, leak_check, target);
+    let gui = prog.uses.iter().flatten().any(|u| u == "ui"); // `use ui` is a compile error on Linux
+    crate::runtime::add_runtime(&mut m, leak_check, target, gui);
     // Windows imports only what the program can reach. shortcut: Linux keeps every runtime function so its
     // output stays byte-identical to M2; prune it too when Linux output may change.
     if target == Target::Windows {
