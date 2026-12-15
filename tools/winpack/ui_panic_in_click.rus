@@ -1,0 +1,14 @@
+use ui
+
+# GUI self-test, built with --leak-check: a click handler that panics (it indexes past a list; click() runs it before
+# run()) exits with code 101 and shows the panic in a message box to dismiss.
+# panic: index out of bounds
+fn main():
+    let win = ui.window("ui_panic_in_click", 400, 300)
+    let b = win.button("Boom")
+    let items = [1, 2, 3]
+    b.on_click(fn():
+        print(items[5])
+    )
+    b.click()
+    win.run()

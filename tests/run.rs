@@ -1056,9 +1056,9 @@ mod pe_tests {
             let user32 = &pe.imports.iter().find(|(d, _)| d == "user32.dll").unwrap_or_else(|| panic!("{name}: no user32")).1;
             let window = ["RegisterClassExW", "CreateWindowExW", "AdjustWindowRectExForDpi", "SetWindowLongPtrW", "GetWindowLongPtrW",
                 "DefWindowProcW", "PostQuitMessage", "DestroyWindow", "MessageBoxW", "PeekMessageW", "GetDpiForWindow",
-                "SystemParametersInfoForDpi", "MoveWindow", "GetClientRect"];
+                "SystemParametersInfoForDpi", "MoveWindow", "GetClientRect", "SetFocus", "GetFocus", "GetNextDlgTabItem"];
             // copy.rus never calls run() and makes no widgets; text() and set_text where they are used
-            let run = ["ShowWindow", "GetMessageW", "TranslateMessage", "DispatchMessageW", "SendMessageW"].into_iter().filter(|_| name != "copy.rus");
+            let run = ["ShowWindow", "GetMessageW", "IsDialogMessageW", "TranslateMessage", "DispatchMessageW", "SendMessageW"].into_iter().filter(|_| name != "copy.rus");
             let text = ["GetWindowTextLengthW", "GetWindowTextW"].into_iter().filter(|_| name != "copy.rus");
             let set_text = ["SetWindowTextW"].into_iter().filter(|_| !["copy.rus", "example.rus", "ui_closed.rus"].contains(&name));
             let click = ["GetParent", "GetDlgCtrlID"].into_iter().filter(|_| ["notes.rus", "ui_click.rus", "ui_reentry.rus"].contains(&name));
@@ -1069,6 +1069,8 @@ mod pe_tests {
             for sym in ["CreateFontIndirectW", "DeleteObject"] { // the widgets' font
                 assert!(gdi32.iter().any(|(n, _)| n == sym), "{name} lacks {sym}: {gdi32:?}");
             }
+            let kernel32 = &pe.imports.iter().find(|(d, _)| d == "kernel32.dll").unwrap().1;
+            assert!(kernel32.iter().any(|(n, _)| n == "MultiByteToWideChar"), "{name}: strings to UTF-16");
             let path = tmp_exe(name, &pe.bin);
             let (x, d) = (objdump("-x", &path), objdump("-d", &path));
             let _ = std::fs::remove_file(&path);
@@ -1082,7 +1084,7 @@ mod pe_tests {
     #[test]
     fn canvas_programs_import_drawing_functions() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        for name in ["ui_canvas.rus", "ui_draw_outside.rus", "canvas_demo.rus"] {
+        for name in ["ui_canvas.rus", "ui_draw_outside.rus", "canvas_demo.rus", "ui_panic_in_click.rus", "ui_panic_in_draw.rus"] {
             let pe = parse(build_windows_with(&root.join("tools/winpack").join(name), &["--leak-check"]));
             assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "{name}");
             if name != "ui_canvas.rus" { continue }

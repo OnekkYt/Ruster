@@ -1,0 +1,13 @@
+use ui
+
+# GUI self-test, built with --leak-check: on_draw panics on its first paint, while run() is looping; the program
+# exits with code 101 and shows the panic in a message box to dismiss (once: no repaint runs on_draw again).
+# panic: index out of bounds
+fn main():
+    let win = ui.window("ui_panic_in_draw", 400, 300)
+    let cv = win.canvas()
+    let ends = [10, 20]
+    cv.on_draw(fn():
+        cv.line(0, 0, ends[0], ends[2])
+    )
+    win.run()
