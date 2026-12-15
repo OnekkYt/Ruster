@@ -76,13 +76,12 @@ cargo build --release --target x86_64-unknown-linux-musl  # portable Linux compi
 
 ## Status and what's next
 
-- Done: M1 Linux console core, M2 core language (floats, enums/match, `T?`, `T!`/try, maps, closures, modules, files/stdin, weak, copy), M3 Windows `.exe` output + `ruster.exe`, M4 Windows UI (window, text box, buttons, canvas).
-- Next: **M5 UI on Linux** (dynamic ELF + GTK 3; same `ui` API and the same notes program unchanged), M6 threads + channels (needs `copy` as a worklist and per-thread runtime state), M7 typo fixer (`use autofix`, design in spec §9).
+- Done: M1 Linux console core, M2 core language (floats, enums/match, `T?`, `T!`/try, maps, closures, modules, files/stdin, weak, copy), M3 Windows `.exe` output + `ruster.exe`, M4 Windows UI (window, text box, buttons, canvas), M5 Linux UI (GTK 3, dynamic ELF; plan `docs/superpowers/plans/2026-12-15-m5-linux-ui.md`).
+- Next: M6 threads + channels (needs `copy` as a worklist and per-thread runtime state), M7 typo fixer (`use autofix`, design in spec §9).
 - Known limits are listed in README "Limits" and the plans' deferred items (e.g. Windows paths > 260 chars, decimal printing 15 digits, canvas width/height truncation at fractional DPI, Enter on a focused button does nothing).
 
-## Handoff: starting M5 (UI on Linux)
+## Notes from the M5 handoff (M5 is done; kept for reference)
 
-Nothing for M5 is written yet (no plan, no code). Notes for whoever starts it:
 
 - This container has GTK 3 (`/usr/lib/x86_64-linux-gnu/libgtk-3.so.0`) and `Xvfb`/`xvfb-run`, so Linux GUI programs can be **run and tested here** headless (`xvfb-run target/debug/ruster run x.rus`) — unlike Windows. They may be missing in a fresh container: `apt-get install -y libgtk-3-0t64 xvfb`.
 - Needed pieces (spec §7–§8): a dynamic ELF writer for programs that `use ui` (PT_INTERP `/lib64/ld-linux-x86-64.so.2`, PT_DYNAMIC, DT_NEEDED `libgtk-3.so.0` `libgobject-2.0.so.0` `libglib-2.0.so.0` `libcairo.so.2` `libc.so.6`, symbols bound through a GOT; console programs must stay static and byte-identical); a System V C-call IR instruction next to `CallImport` (args rdi rsi rdx rcx r8 r9 then stack, rsp 16-aligned, `al` = number of vector args for varargs, **double args in xmm0–7** — cairo needs them); an `Abi::SysV` entry for GTK signal callbacks (callee-saved rbx rbp r12–r15; codegen does not touch them); entry through `__libc_start_main` and exit through `exit()` for GUI programs.
