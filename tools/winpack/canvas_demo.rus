@@ -1,0 +1,35 @@
+use ui
+
+# Manual test: a canvas with shapes, a line grid and text; "Change colour" cycles the big square's colour.
+fn main():
+    let win = ui.window("Ruster Canvas", 480, 400)
+    let cv = win.canvas()
+    let change = win.button("Change colour")
+    var pick = 0
+    cv.on_draw(fn():
+        let w = cv.width()
+        let h = cv.height()
+        cv.color(220, 220, 220)
+        var x = 0
+        while x < w:
+            cv.line(x, 0, x, h)
+            x += 20
+        var y = 0
+        while y < h:
+            cv.line(0, y, w, y)
+            y += 20
+        let colours = [[200, 40, 40], [40, 160, 40], [40, 80, 220], [230, 160, 0]]
+        let c = colours[pick % 4]
+        cv.color(c[0], c[1], c[2])
+        cv.fill_rect(20, 20, 120, 120)
+        cv.color(0, 0, 0)
+        cv.rect(160, 20, 120, 80)
+        cv.line(160, 20, 280, 100)
+        cv.text(20, 160, "Zażółć gęślą jaźń — colour " + (pick % 4 + 1).to_str() + " of 4")
+        cv.text(20, 190, "Canvas " + w.to_str() + " x " + h.to_str())
+    )
+    change.on_click(fn():
+        pick += 1
+        cv.redraw()
+    )
+    win.run()

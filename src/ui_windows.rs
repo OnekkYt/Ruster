@@ -2,12 +2,13 @@
 //! Only programs that `use ui` get it (`add_runtime`'s `gui`), and they are built as GUI images.
 //! Window object (rt_alloc, drop fn `ui_window_drop`): [16] HWND, [24] closed (set on WM_NCDESTROY, never cleared),
 //! [32] list of its widgets (owned) in creation order: widget i has control id FIRST_ID + i, [40] the widgets' font.
-//! Widget object (drop fn `ui_widget_drop`): [16] HWND, [24] closed (set with the window's), [32] on_click closure
-//! (owned, 0 for none), [40] 1 if it keeps a fixed height. Widgets do not point back at the window, so either can
-//! outlive the other. The window -> widget -> closure -> window cycle is broken on WM_NCDESTROY, which releases
-//! every closure. The HWND leads back to the window object through GWLP_USERDATA, and `ui_window` holds the
-//! current one: both non-owning.
-//! shortcut: canvas functions are still stubs that panic `ui not implemented yet` (task 5).
+//! Widget object (drop fn `ui_widget_drop`): [16] HWND, [24] closed (set with the window's), [32] handler closure:
+//! a button's on_click, a canvas's on_draw (owned, 0 for none), [40] 1 if it keeps a fixed height; a canvas also has
+//! [48] the device context while on_draw runs (else 0), [56] its pen, [64] its brush (both made by the paint or
+//! color(), deleted when replaced and when the paint ends), [72] its COLORREF, [80] the window's font (not owned).
+//! Widgets do not point back at the window, so either can outlive the other. The window -> widget -> closure ->
+//! window cycle is broken on WM_NCDESTROY, which releases every closure. A window's or canvas's HWND leads back to
+//! its object through GWLP_USERDATA, and `ui_window` holds the current window: all non-owning.
 use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::os_windows::dword;
 use crate::runtime::{bin, call, cmp, count_loop, data, elem_at, k, load, lp, panic_if, str_new};
@@ -16,6 +17,7 @@ use crate::x86::Cond;
 const USER32: &str = "user32.dll";
 const GDI32: &str = "gdi32.dll";
 const CLASS_NAME: &str = "ui_class_name";
+const CANVAS_CLASS: &str = "ui_canvas_class";
 // window object fields
 const HWND: i32 = 16;
 const CLOSED: i32 = 24;
@@ -23,9 +25,14 @@ const CHILDREN: i32 = 32;
 const FONT: i32 = 40;
 const WINDOW_SIZE: i64 = 48;
 // widget object fields; HWND and CLOSED as in the window
-const ON_CLICK: i32 = 32;
+const HANDLER: i32 = 32;
 const FIXED: i32 = 40;
-const WIDGET_SIZE: i64 = 48;
+const DC: i32 = 48;
+const PEN: i32 = 56;
+const BRUSH: i32 = 64;
+const COLOR: i32 = 72;
+const CV_FONT: i32 = 80;
+const WIDGET_SIZE: i64 = 88;
 const FIRST_ID: i64 = 100;
 // Win32 struct layouts, checked against the C declarations in the tests
 const WC_SIZE: i64 = 80; // WNDCLASSEXW; cbSize at 0, style (0) at 4
@@ -37,6 +44,7 @@ const WC_CLASS_NAME: i32 = 64;
 const MSG_SIZE: i64 = 48;
 const RECT_SIZE: i64 = 16; // left, top at 0; right, bottom at RECT_RIGHT
 const RECT_RIGHT: i32 = 8;
+const PAINTSTRUCT_SIZE: i64 = 72;
 /// NONCLIENTMETRICSW (for the system message font): its size and lfMessageFont's offset.
 const NCM_SIZE: i64 = 504;
 const NCM_MESSAGE_FONT: i32 = 408;
@@ -53,19 +61,18 @@ const ES_WANTRETURN: i64 = 0x1000;
 const WS_EX_CLIENTEDGE: i64 = 0x200;
 const WM_DESTROY: i64 = 0x2;
 const WM_SIZE: i64 = 0x5;
+const WM_PAINT: i64 = 0xf;
+const WM_CLOSE: i64 = 0x10;
 const WM_QUIT: i64 = 0x12;
 const WM_SETFONT: i64 = 0x30;
 const WM_NCDESTROY: i64 = 0x82;
 const WM_COMMAND: i64 = 0x111;
 const EM_SETLIMITTEXT: i64 = 0xc5;
 const SPI_GETNONCLIENTMETRICS: i64 = 0x29;
+const CS_VREDRAW_HREDRAW: i64 = 0x3;
 // layout, in 96-DPI pixels
 const MARGIN: i64 = 8;
 const BUTTON_HEIGHT: i64 = 28;
-
-/// Functions of `crate::ui::RT` implemented here; the rest are stubs.
-const DONE: &[&str] = &["rt_ui_window", "rt_ui_run", "rt_ui_close", "rt_ui_set_title", "rt_ui_alert", "rt_ui_textbox",
-    "rt_ui_button", "rt_ui_text", "rt_ui_set_text", "rt_ui_on_click", "rt_ui_click"];
 
 fn user(f: &mut FnBuilder, sym: &'static str, args: Vec<V>) -> V {
     let r = f.vreg();
@@ -73,11 +80,17 @@ fn user(f: &mut FnBuilder, sym: &'static str, args: Vec<V>) -> V {
     r
 }
 
+fn gdi(f: &mut FnBuilder, sym: &'static str, args: Vec<V>) -> V {
+    let r = f.vreg();
+    f.push(CallImport(Some(r), GDI32, sym, args));
+    r
+}
+
 /// NUL-terminated UTF-16LE.
 fn wide(s: &str) -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() }
 
-/// rt_ui_window(title, w, h, loc) -> window: registers the class, creates the (hidden) window with a w x h client
-/// area in 96-DPI pixels, scaled to the system DPI.
+/// rt_ui_window(title, w, h, loc) -> window: registers the window and canvas classes, creates the (hidden) window
+/// with a w x h client area in 96-DPI pixels, scaled to the system DPI.
 fn rt_ui_window() -> Func {
     let mut f = FnBuilder::new("rt_ui_window", 4);
     let (title, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3));
@@ -85,23 +98,29 @@ fn rt_ui_window() -> Func {
     let again = load(&mut f, made, 0);
     panic_if(&mut f, again, "msg_ui_one_window", loc);
     f.push(Store(made, 0, one));
-    // the class, registered once as there is only one window
-    let (wc, size, proc_, cls) = (data(&mut f, "ui_wndclass"), k(&mut f, WC_SIZE), f.vreg(), data(&mut f, CLASS_NAME));
-    f.push(AddrFunc(proc_, "ui_wndproc".into()));
+    // the classes, registered once as there is only one window
+    let (wc, cls) = (data(&mut f, "ui_wndclass"), data(&mut f, CLASS_NAME));
     let inst = f.vreg();
     f.push(CallImport(Some(inst), "kernel32.dll", "GetModuleHandleW", vec![zero]));
     let arrow = k(&mut f, 32512); // IDC_ARROW
     let cursor = user(&mut f, "LoadCursorW", vec![zero, arrow]);
     let brush = k(&mut f, 6); // COLOR_WINDOW + 1
-    f.push(Store(wc, 0, size)); // cbSize, and style 0
-    for (off, v) in [(WC_PROC, proc_), (WC_INSTANCE, inst), (WC_CURSOR, cursor), (WC_BACKGROUND, brush), (WC_CLASS_NAME, cls)] {
+    for (off, v) in [(WC_INSTANCE, inst), (WC_CURSOR, cursor), (WC_BACKGROUND, brush)] {
         f.push(Store(wc, off, v));
     }
-    let atom = user(&mut f, "RegisterClassExW", vec![wc]);
-    let low16 = k(&mut f, 0xffff);
-    let atom = bin(&mut f, BinOp::And, atom, low16);
-    let failed = cmp(&mut f, Cond::E, atom, zero);
-    panic_if(&mut f, failed, "msg_ui_create", loc);
+    // the canvas repaints all of itself when resized
+    for (style, wndproc, class) in [(0, "ui_wndproc", CLASS_NAME), (CS_VREDRAW_HREDRAW, "ui_canvas_proc", CANVAS_CLASS)] {
+        let (head, proc_, name) = (k(&mut f, WC_SIZE | style << 32), f.vreg(), data(&mut f, class));
+        f.push(AddrFunc(proc_, wndproc.into()));
+        f.push(Store(wc, 0, head)); // cbSize, and style
+        f.push(Store(wc, WC_PROC, proc_));
+        f.push(Store(wc, WC_CLASS_NAME, name));
+        let atom = user(&mut f, "RegisterClassExW", vec![wc]);
+        let low16 = k(&mut f, 0xffff);
+        let atom = bin(&mut f, BinOp::And, atom, low16);
+        let failed = cmp(&mut f, Cond::E, atom, zero);
+        panic_if(&mut f, failed, "msg_ui_create", loc);
+    }
 
     let dpi = user(&mut f, "GetDpiForSystem", vec![]);
     let (dpi, c96, cw, ch) = (dword(&mut f, dpi), k(&mut f, 96), f.vreg(), f.vreg());
@@ -222,16 +241,24 @@ fn rt_ui_run() -> Func {
     f.finish()
 }
 
-/// rt_ui_close(win, loc): destroys the window; nothing once it is closed.
+/// rt_ui_close(win, loc): destroys the window; nothing once it is closed. During a paint (on_draw) it only posts
+/// WM_CLOSE, so the window is destroyed by the message loop once the paint is over.
 fn rt_ui_close() -> Func {
     let mut f = FnBuilder::new("rt_ui_close", 2);
     let win = f.param(0);
-    let (open, done) = (f.block(), f.block());
+    let (open, now, later, done) = (f.block(), f.block(), f.block(), f.block());
     let closed = load(&mut f, win, CLOSED);
     f.push(Branch(closed, done, open));
     f.switch_to(open);
-    let hwnd = load(&mut f, win, HWND);
+    let (hwnd, painting) = (load(&mut f, win, HWND), data(&mut f, "ui_painting"));
+    let painting = load(&mut f, painting, 0);
+    f.push(Branch(painting, later, now));
+    f.switch_to(now);
     f.push(CallImport(None, USER32, "DestroyWindow", vec![hwnd]));
+    f.push(Jump(done));
+    f.switch_to(later);
+    let (close, zero) = (k(&mut f, WM_CLOSE), k(&mut f, 0));
+    f.push(CallImport(None, USER32, "PostMessageW", vec![hwnd, close, zero, zero]));
     f.push(Jump(done));
     f.switch_to(done);
     f.push(Ret(None));
@@ -517,7 +544,7 @@ fn ui_widget() -> Func {
     let (size, drop) = (k(&mut f, WIDGET_SIZE), f.vreg());
     f.push(AddrFunc(drop, "ui_widget_drop".into()));
     let w = call(&mut f, "rt_alloc", vec![size, drop]);
-    for (off, v) in [(HWND, h), (CLOSED, zero), (ON_CLICK, zero), (FIXED, fixed)] {
+    for (off, v) in [(HWND, h), (CLOSED, zero), (HANDLER, zero), (FIXED, fixed)] {
         f.push(Store(w, off, v));
     }
     f.push(Call(None, "rt_inc".into(), vec![w])); // one reference for the window's list, one for the caller
@@ -527,12 +554,12 @@ fn ui_widget() -> Func {
     f.finish()
 }
 
-/// ui_widget_drop(w): releases its on_click closure (normally already released on WM_NCDESTROY). The native
+/// ui_widget_drop(w): releases its handler closure (normally already released on WM_NCDESTROY). The native
 /// control dies with its parent window.
 fn ui_widget_drop() -> Func {
     let mut f = FnBuilder::new("ui_widget_drop", 1);
     let w = f.param(0);
-    let cb = load(&mut f, w, ON_CLICK);
+    let cb = load(&mut f, w, HANDLER);
     f.push(Call(None, "rt_dec".into(), vec![cb]));
     f.push(Ret(None));
     f.finish()
@@ -565,13 +592,13 @@ fn rt_ui_button() -> Func {
     f.finish()
 }
 
-/// rt_ui_on_click(btn, f, loc): f moves in, replacing (and releasing) the previous handler.
+/// rt_ui_on_click(btn, f, loc): f moves in, replacing (and releasing) the previous handler. Also the canvas's on_draw.
 fn rt_ui_on_click() -> Func {
     let mut f = FnBuilder::new("rt_ui_on_click", 3);
     let (btn, cb, loc) = (f.param(0), f.param(1), f.param(2));
     f.push(Call(None, "ui_check_open".into(), vec![btn, loc]));
-    let old = load(&mut f, btn, ON_CLICK);
-    f.push(Store(btn, ON_CLICK, cb));
+    let old = load(&mut f, btn, HANDLER);
+    f.push(Store(btn, HANDLER, cb));
     f.push(Call(None, "rt_dec".into(), vec![old]));
     f.push(Ret(None));
     f.finish()
@@ -633,6 +660,258 @@ fn rt_ui_set_text() -> Func {
     f.finish()
 }
 
+/// rt_ui_canvas(win, loc) -> a drawing area (class RusterCanvas, painted by ui_canvas_proc) sharing the free height.
+fn rt_ui_canvas() -> Func {
+    let mut f = FnBuilder::new("rt_ui_canvas", 2);
+    let (win, loc) = (f.param(0), f.param(1));
+    let (class, zero, style) = (data(&mut f, CANVAS_CLASS), k(&mut f, 0), k(&mut f, WS_CHILD | WS_VISIBLE));
+    let cv = call(&mut f, "ui_widget", vec![win, class, zero, style, zero, zero, loc]);
+    let (h, idx, font) = (load(&mut f, cv, HWND), k(&mut f, GWLP_USERDATA), load(&mut f, win, FONT));
+    f.push(Store(cv, CV_FONT, font));
+    f.push(CallImport(None, USER32, "SetWindowLongPtrW", vec![h, idx, cv]));
+    f.push(Ret(Some(cv)));
+    f.finish()
+}
+
+/// rt_ui_on_draw(cv, f, loc): f becomes the canvas's painter, and the canvas is repainted with it.
+fn rt_ui_on_draw() -> Func {
+    let mut f = FnBuilder::new("rt_ui_on_draw", 3);
+    let (cv, cb, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "rt_ui_on_click".into(), vec![cv, cb, loc]));
+    f.push(Call(None, "rt_ui_redraw".into(), vec![cv, loc]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_redraw(cv, loc): asks for a paint (all of the canvas, background erased); on_draw runs from the message loop.
+fn rt_ui_redraw() -> Func {
+    let mut f = FnBuilder::new("rt_ui_redraw", 2);
+    let (cv, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![cv, loc]));
+    let (h, zero, one) = (load(&mut f, cv, HWND), k(&mut f, 0), k(&mut f, 1));
+    f.push(CallImport(None, USER32, "InvalidateRect", vec![h, zero, one]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_width / rt_ui_height(cv, loc) -> the canvas's client size in pixels.
+fn rt_ui_extent(name: &str, shift: i64) -> Func {
+    let mut f = FnBuilder::new(name, 2);
+    let (cv, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![cv, loc]));
+    let (h, size) = (load(&mut f, cv, HWND), k(&mut f, RECT_SIZE));
+    let r = call(&mut f, "rt_mem_alloc", vec![size]);
+    f.push(CallImport(None, USER32, "GetClientRect", vec![h, r]));
+    let right_bottom = load(&mut f, r, RECT_RIGHT); // left and top are 0
+    f.push(Call(None, "rt_mem_free".into(), vec![r]));
+    let shift = k(&mut f, shift);
+    let v = bin(&mut f, BinOp::Shr, right_bottom, shift);
+    let v = dword(&mut f, v);
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
+/// ui_canvas_dc(cv, loc) -> the device context on_draw draws on; panics outside on_draw.
+fn ui_canvas_dc() -> Func {
+    let mut f = FnBuilder::new("ui_canvas_dc", 2);
+    let (cv, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![cv, loc]));
+    let (dc, zero) = (load(&mut f, cv, DC), k(&mut f, 0));
+    let outside = cmp(&mut f, Cond::E, dc, zero);
+    panic_if(&mut f, outside, "msg_ui_draw_outside", loc);
+    f.push(Ret(Some(dc)));
+    f.finish()
+}
+
+/// v clamped to 0..=255
+fn clamp_byte(f: &mut FnBuilder, v: V) -> V {
+    let (r, max, over, done) = (clamp0(f, v), k(f, 255), f.block(), f.block());
+    let above = cmp(f, Cond::G, r, max);
+    f.push(Branch(above, over, done));
+    f.switch_to(over);
+    f.push(Copy(r, max));
+    f.push(Jump(done));
+    f.switch_to(done);
+    r
+}
+
+/// ui_set_color(cv, dc, colorref) -> the pen dc had: a new pen (solid, 1 px) and brush of that colour replace the
+/// canvas's ones; the pen is selected into dc before the old one is deleted.
+fn ui_set_color() -> Func {
+    let mut f = FnBuilder::new("ui_set_color", 3);
+    let (cv, dc, c) = (f.param(0), f.param(1), f.param(2));
+    let (solid, one) = (k(&mut f, 0), k(&mut f, 1)); // PS_SOLID
+    let pen = gdi(&mut f, "CreatePen", vec![solid, one, c]);
+    let brush = gdi(&mut f, "CreateSolidBrush", vec![c]);
+    let had = gdi(&mut f, "SelectObject", vec![dc, pen]);
+    for (off, new) in [(PEN, pen), (BRUSH, brush)] {
+        let old = load(&mut f, cv, off);
+        f.push(CallImport(None, GDI32, "DeleteObject", vec![old])); // nothing for 0 (the paint's first colour)
+        f.push(Store(cv, off, new));
+    }
+    f.push(Store(cv, COLOR, c));
+    f.push(Ret(Some(had)));
+    f.finish()
+}
+
+/// rt_ui_color(cv, r, g, b, loc): each part clamped to 0..=255; lines, outlines, fills and text use it.
+fn rt_ui_color() -> Func {
+    let mut f = FnBuilder::new("rt_ui_color", 5);
+    let (cv, loc) = (f.param(0), f.param(4));
+    let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let c = f.vreg();
+    let zero = k(&mut f, 0);
+    f.push(Copy(c, zero));
+    for (i, shift) in [(1, 0), (2, 8), (3, 16)] {
+        let part = f.param(i);
+        let part = clamp_byte(&mut f, part);
+        let shift = k(&mut f, shift);
+        let part = bin(&mut f, BinOp::Shl, part, shift);
+        f.push(Bin(BinOp::Or, c, c, part));
+    }
+    f.push(Call(None, "ui_set_color".into(), vec![cv, dc, c])); // the pen it had is the one it deleted
+    f.push(Ret(None));
+    f.finish()
+}
+
+// shortcut: drawing coordinates go to GDI as 32-bit ints (bigger values wrap); clamp them if a program needs that.
+/// rt_ui_line(cv, x1, y1, x2, y2, loc): the current pen from (x1, y1) to (x2, y2), the end point excluded.
+fn rt_ui_line() -> Func {
+    let mut f = FnBuilder::new("rt_ui_line", 6);
+    let (cv, loc) = (f.param(0), f.param(5));
+    let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let zero = k(&mut f, 0);
+    f.push(CallImport(None, GDI32, "MoveToEx", vec![dc, f.param(1), f.param(2), zero]));
+    f.push(CallImport(None, GDI32, "LineTo", vec![dc, f.param(3), f.param(4)]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_rect(cv, x, y, w, h, loc): the outline of that rectangle in the current pen, inside unchanged.
+fn rt_ui_rect() -> Func {
+    let mut f = FnBuilder::new("rt_ui_rect", 6);
+    let (cv, x, y, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4), f.param(5));
+    let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let hollow = k(&mut f, 5); // NULL_BRUSH
+    let hollow = gdi(&mut f, "GetStockObject", vec![hollow]);
+    let old = gdi(&mut f, "SelectObject", vec![dc, hollow]);
+    let (right, bottom) = (bin(&mut f, BinOp::Add, x, w), bin(&mut f, BinOp::Add, y, h));
+    f.push(CallImport(None, GDI32, "Rectangle", vec![dc, x, y, right, bottom]));
+    f.push(CallImport(None, GDI32, "SelectObject", vec![dc, old]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_fill_rect(cv, x, y, w, h, loc): that rectangle filled with the current colour.
+fn rt_ui_fill_rect() -> Func {
+    let mut f = FnBuilder::new("rt_ui_fill_rect", 6);
+    let (cv, x, y, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4), f.param(5));
+    let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let (right, bottom) = (bin(&mut f, BinOp::Add, x, w), bin(&mut f, BinOp::Add, y, h));
+    let (size, mask, c32) = (k(&mut f, RECT_SIZE), k(&mut f, 0xffff_ffff), k(&mut f, 32));
+    let r = call(&mut f, "rt_mem_alloc", vec![size]);
+    for (off, lo, hi) in [(0, x, y), (RECT_RIGHT, right, bottom)] {
+        let lo = bin(&mut f, BinOp::And, lo, mask);
+        let hi = bin(&mut f, BinOp::Shl, hi, c32);
+        let both = bin(&mut f, BinOp::Or, lo, hi);
+        f.push(Store(r, off, both));
+    }
+    let brush = load(&mut f, cv, BRUSH);
+    f.push(CallImport(None, USER32, "FillRect", vec![dc, r, brush]));
+    f.push(Call(None, "rt_mem_free".into(), vec![r]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_draw_text(cv, x, y, s, loc): s in the window's font and the current colour, top left at (x, y), no background.
+fn rt_ui_draw_text() -> Func {
+    let mut f = FnBuilder::new("rt_ui_draw_text", 5);
+    let (cv, x, y, s, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
+    let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let zero = k(&mut f, 0);
+    let t = call(&mut f, "ui_wstr", vec![s, zero]);
+    let n = f.vreg();
+    f.push(CallImport(Some(n), "kernel32.dll", "lstrlenW", vec![t])); // in UTF-16 units
+    let (n, color) = (dword(&mut f, n), load(&mut f, cv, COLOR));
+    f.push(CallImport(None, GDI32, "SetTextColor", vec![dc, color]));
+    f.push(CallImport(None, GDI32, "TextOutW", vec![dc, x, y, t, n]));
+    f.push(Call(None, "rt_mem_free".into(), vec![t]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// The canvas's window procedure (Microsoft x64, like ui_wndproc). WM_PAINT runs on_draw between BeginPaint and
+/// EndPaint, with the device context, a black pen and brush, the window's font and a transparent text background
+/// set up on the canvas object, and afterwards puts the dc's own pen and font back and deletes what the paint made.
+/// A paint can nest (on_draw -> redraw() -> a modal loop such as alert's): the outer paint's fields are saved in
+/// vregs and put back at the end.
+fn ui_canvas_proc() -> Func {
+    let mut f = FnBuilder::new("ui_canvas_proc", 4);
+    let (hwnd, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    let (live, paint, has_cv, draw, end, def) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let (zero, one, idx) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, GWLP_USERDATA));
+    let panicking = data(&mut f, "ui_panicking");
+    let p = load(&mut f, panicking, 0);
+    f.push(Branch(p, def, live));
+    f.switch_to(live);
+    let (m, wm_paint) = (dword(&mut f, msg), k(&mut f, WM_PAINT)); // a UINT
+    let hit = cmp(&mut f, Cond::E, m, wm_paint);
+    f.push(Branch(hit, paint, def));
+    f.switch_to(paint);
+    // no object while ui_widget creates and lays out the canvas, before rt_ui_canvas sets GWLP_USERDATA
+    let cv = user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]);
+    f.push(Branch(cv, has_cv, def));
+    f.switch_to(has_cv);
+    let size = k(&mut f, PAINTSTRUCT_SIZE);
+    let ps = call(&mut f, "rt_mem_alloc", vec![size]);
+    let dc = user(&mut f, "BeginPaint", vec![hwnd, ps]);
+    let cb = load(&mut f, cv, HANDLER);
+    f.push(Branch(cb, draw, end)); // no on_draw: the class brush has erased the background
+    f.switch_to(draw);
+    f.push(Call(None, "rt_inc".into(), vec![cv])); // used after on_draw, which may drop every other reference
+    let saved: Vec<(i32, V)> = [DC, PEN, BRUSH, COLOR].into_iter().map(|off| (off, load(&mut f, cv, off))).collect();
+    for off in [PEN, BRUSH] {
+        f.push(Store(cv, off, zero));
+    }
+    f.push(Store(cv, DC, dc));
+    let own_pen = call(&mut f, "ui_set_color", vec![cv, dc, zero]); // black
+    let font = load(&mut f, cv, CV_FONT);
+    let own_font = gdi(&mut f, "SelectObject", vec![dc, font]);
+    f.push(CallImport(None, GDI32, "SetBkMode", vec![dc, one])); // TRANSPARENT
+    let painting = data(&mut f, "ui_painting");
+    let n = load(&mut f, painting, 0);
+    let n = bin(&mut f, BinOp::Add, n, one);
+    f.push(Store(painting, 0, n));
+    f.push(Call(None, "rt_inc".into(), vec![cb])); // on_draw may replace itself or close the window
+    let code = load(&mut f, cb, 16);
+    f.push(CallInd(None, code, vec![cb]));
+    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    let n = load(&mut f, painting, 0);
+    let n = bin(&mut f, BinOp::Sub, n, one);
+    f.push(Store(painting, 0, n));
+    f.push(CallImport(None, GDI32, "SelectObject", vec![dc, own_pen]));
+    f.push(CallImport(None, GDI32, "SelectObject", vec![dc, own_font]));
+    for off in [PEN, BRUSH] {
+        let obj = load(&mut f, cv, off);
+        f.push(CallImport(None, GDI32, "DeleteObject", vec![obj]));
+    }
+    for (off, v) in saved {
+        f.push(Store(cv, off, v));
+    }
+    f.push(Call(None, "rt_dec".into(), vec![cv]));
+    f.push(Jump(end));
+    f.switch_to(end);
+    f.push(CallImport(None, USER32, "EndPaint", vec![hwnd, ps]));
+    f.push(Call(None, "rt_mem_free".into(), vec![ps]));
+    f.push(Ret(Some(zero)));
+    f.switch_to(def);
+    let r = user(&mut f, "DefWindowProcW", vec![hwnd, msg, wp, lp]);
+    f.push(Ret(Some(r)));
+    let mut f = f.finish();
+    f.abi = Abi::Win64;
+    f
+}
+
 /// The window procedure, called by Windows (Microsoft x64) as (hwnd, msg, wparam, lparam) -> LRESULT. Messages
 /// sent during CreateWindowExW arrive before GWLP_USERDATA is set: no window object then. Handlers can re-enter
 /// it (click(), close(), set_text, alert): nothing is kept in globals across those calls.
@@ -682,7 +961,7 @@ fn ui_wndproc() -> Func {
     f.switch_to(ours);
     let a = elem_at(&mut f, kids, i);
     let w = load(&mut f, a, 0);
-    let cb = load(&mut f, w, ON_CLICK);
+    let cb = load(&mut f, w, HANDLER);
     f.push(Branch(cb, has_cb, ret0));
     f.switch_to(has_cb);
     f.push(Call(None, "rt_inc".into(), vec![cb]));
@@ -696,7 +975,7 @@ fn ui_wndproc() -> Func {
     f.push(Jump(ret0));
 
     // The last message (the widgets are gone already): mark the window and its widgets closed first, so code run by
-    // the releases sees it, then release the on_click closures (breaking the cycles through them) and the font.
+    // the releases sees it, then release the handler closures (breaking the cycles through them) and the font.
     f.switch_to(ncdestroy);
     let (win, mark) = (user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]), f.block());
     f.push(Branch(win, mark, def));
@@ -713,8 +992,8 @@ fn ui_wndproc() -> Func {
     count_loop(&mut f, n, 1, |f, i| {
         let a = elem_at(f, kids, i);
         let w = load(f, a, 0);
-        let cb = load(f, w, ON_CLICK);
-        f.push(Store(w, ON_CLICK, zero));
+        let cb = load(f, w, HANDLER);
+        f.push(Store(w, HANDLER, zero));
         f.push(Call(None, "rt_dec".into(), vec![cb]));
     });
     f.push(Call(None, "rt_dec".into(), vec![kids]));
@@ -735,26 +1014,19 @@ pub fn add_ui_windows(m: &mut Module) {
     m.funcs.extend([rt_ui_window(), ui_window_drop(), ui_check_open(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
         rt_ui_alert(), ui_drop_quit(), ui_wstr(), ui_panic_box(), ui_layout(), ui_wndproc(),
         ui_widget(), ui_widget_drop(), rt_ui_textbox(), rt_ui_button(), rt_ui_on_click(), rt_ui_click(), rt_ui_text(),
-        rt_ui_set_text()]);
+        rt_ui_set_text(), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(), rt_ui_extent("rt_ui_width", 0),
+        rt_ui_extent("rt_ui_height", 32), ui_canvas_dc(), ui_set_color(), rt_ui_color(), rt_ui_line(), rt_ui_rect(),
+        rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc()]);
     add_text_helpers(m);
-    for &(name, n, ret) in crate::ui::RT.iter().filter(|(name, ..)| !DONE.contains(name)) {
-        let mut f = FnBuilder::new(name, n);
-        let (p, loc) = (f.vreg(), f.param(n - 1));
-        f.push(AddrData(p, "msg_ui_stub".into()));
-        f.push(Call(None, "rt_panic".into(), vec![p, loc]));
-        let z = k(&mut f, 0);
-        f.push(Ret(ret.then_some(z))); // rt_panic never returns
-        m.funcs.push(f.finish());
-    }
-    for (n, s) in [("msg_ui_stub", "ui not implemented yet"), ("msg_ui_closed", "the window is closed"),
+    for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"), ("msg_ui_create", "cannot create the window")] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
     }
     for (n, s) in [(CLASS_NAME, "RusterWindow"), ("ui_alert_title", "Ruster"), ("ui_panic_title", "Ruster panic"),
-        ("ui_edit_class", "EDIT"), ("ui_button_class", "BUTTON")] {
+        ("ui_edit_class", "EDIT"), ("ui_button_class", "BUTTON"), (CANVAS_CLASS, "RusterCanvas")] {
         m.rodata.push((n.into(), wide(s)));
     }
-    for (n, size) in [("ui_window_made", 8), ("ui_window", 8), ("ui_panicking", 8), ("ui_wndclass", WC_SIZE),
+    for (n, size) in [("ui_window_made", 8), ("ui_window", 8), ("ui_panicking", 8), ("ui_painting", 8), ("ui_wndclass", WC_SIZE),
         ("ui_rect", RECT_SIZE)] {
         m.data.push((n.into(), size as u64));
     }
@@ -775,6 +1047,8 @@ mod tests {
     #[repr(C)]
     struct RECT { left: i32, top: i32, right: i32, bottom: i32 }
     #[repr(C)]
+    struct PAINTSTRUCT { hdc: usize, f_erase: i32, rc_paint: RECT, f_restore: i32, f_inc_update: i32, rgb_reserved: [u8; 32] }
+    #[repr(C)]
     struct LOGFONTW { height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u8, underline: u8,
         strike_out: u8, char_set: u8, out_precision: u8, clip_precision: u8, quality: u8, pitch_and_family: u8, face_name: [u16; 32] }
     #[repr(C)]
@@ -790,7 +1064,7 @@ mod tests {
             offset_of!(W, cb_wnd_extra), offset_of!(W, h_instance), offset_of!(W, h_icon), offset_of!(W, h_cursor),
             offset_of!(W, hbr_background), offset_of!(W, lpsz_menu_name), offset_of!(W, lpsz_class_name), offset_of!(W, h_icon_sm)];
         assert_eq!((size_of::<W>(), offs), (80, [0, 4, 8, 16, 20, 24, 32, 40, 48, 56, 64, 72]));
-        // what the IR writes: cbSize as a 64-bit store also zeroes style
+        // what the IR writes: cbSize as a 64-bit store also writes style
         assert_eq!(WC_SIZE as usize, size_of::<W>());
         assert_eq!((offset_of!(W, style), size_of::<u32>()), (4, 4));
         let used = [WC_PROC, WC_INSTANCE, WC_CURSOR, WC_BACKGROUND, WC_CLASS_NAME].map(|o| o as usize);
@@ -808,6 +1082,15 @@ mod tests {
         assert_eq!((size_of::<RECT>(), rect), (16, [0, 4, 8, 12]));
         // the IR moves left|top<<32 and right|bottom<<32 as two 64-bit words
         assert_eq!((RECT_SIZE as usize, RECT_RIGHT as usize), (size_of::<RECT>(), offset_of!(RECT, right)));
+    }
+
+    #[test]
+    fn paintstruct_layout() {
+        type P = PAINTSTRUCT;
+        let offs = [offset_of!(P, hdc), offset_of!(P, f_erase), offset_of!(P, rc_paint), offset_of!(P, f_restore),
+            offset_of!(P, f_inc_update), offset_of!(P, rgb_reserved)];
+        assert_eq!((size_of::<P>(), offs), (72, [0, 8, 12, 28, 32, 36]));
+        assert_eq!(PAINTSTRUCT_SIZE as usize, size_of::<P>());
     }
 
     #[test]
@@ -854,6 +1137,40 @@ mod tests {
         let release = first(&|i| matches!(i, Call(_, n, _) if n == "rt_dec"));
         let font = first(&|i| matches!(i, CallImport(_, _, "DeleteObject", _)));
         assert!(closed < release && release < font, "{closed} {release} {font}");
+    }
+
+    /// Every `ui` runtime function the lowering calls exists (none is a stub any more).
+    #[test]
+    fn every_ui_function_is_implemented() {
+        let m = windows_module(true);
+        for (name, n, _) in crate::ui::RT {
+            let f = m.funcs.iter().find(|f| f.name == *name).unwrap_or_else(|| panic!("{name} missing"));
+            assert_eq!(f.params.len() as u32, *n, "{name}");
+        }
+        assert!(!m.rodata.iter().any(|(n, _)| n == "msg_ui_stub"));
+    }
+
+    /// The canvas procedure is entered by Windows too. Its WM_PAINT sets the drawing context before on_draw runs (on a
+    /// reference of its own, like a click handler), and puts the original pen back before deleting the ones it made.
+    #[test]
+    fn paint_sets_up_and_restores_the_context() {
+        let m = windows_module(true);
+        let cp = m.funcs.iter().find(|f| f.name == "ui_canvas_proc").unwrap();
+        assert_eq!((cp.abi, cp.params.len()), (crate::ir::Abi::Win64, 4));
+        let ins: Vec<&crate::ir::Inst> = cp.blocks.iter().flatten().collect();
+        let pos = |p: &dyn Fn(&crate::ir::Inst) -> bool| ins.iter().position(|i| p(i)).unwrap();
+        let import = |sym: &'static str| move |i: &crate::ir::Inst| matches!(i, CallImport(_, _, s, _) if *s == sym);
+        let begin = pos(&import("BeginPaint"));
+        let dc = pos(&|i| matches!(i, Store(_, DC, _)));
+        let at = pos(&|i| matches!(i, CallInd(..)));
+        let CallInd(None, _, args) = ins[at] else { panic!() };
+        assert!(matches!(ins[at - 2], Call(None, n, a) if n == "rt_inc" && a == &args[..1]), "{:?}", &ins[at - 2..at]);
+        assert!(matches!(ins[at + 1], Call(None, n, a) if n == "rt_dec" && a == &args[..1]), "{:?}", ins[at + 1]);
+        let after = |p: &dyn Fn(&crate::ir::Inst) -> bool| at + ins[at..].iter().position(|i| p(i)).unwrap();
+        let restore = after(&import("SelectObject"));
+        let delete = after(&import("DeleteObject"));
+        let end = after(&import("EndPaint"));
+        assert!(begin < dc && dc < at && restore < delete && delete < end, "{begin} {dc} {at} {restore} {delete} {end}");
     }
 
     /// Only GUI programs get the window runtime, and their panics also show a message box.

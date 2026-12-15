@@ -1,0 +1,9 @@
+use ui
+
+# GUI self-test, built with --leak-check: a drawing call outside on_draw panics (exit code 101, and the panic shows
+# in a message box to dismiss).
+# panic: draw outside on_draw
+fn main():
+    let win = ui.window("ui_draw_outside", 400, 300)
+    let cv = win.canvas()
+    cv.line(0, 0, 10, 10)

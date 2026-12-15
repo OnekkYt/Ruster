@@ -1016,6 +1016,29 @@ mod pe_tests {
         }
     }
 
+    /// The pack's canvas programs build as GUI images; ui_canvas.rus, which uses every canvas method, imports the
+    /// painting and drawing functions, each from the DLL that exports it (a wrong DLL only fails when Windows loads it).
+    #[test]
+    fn canvas_programs_import_drawing_functions() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for name in ["ui_canvas.rus", "ui_draw_outside.rus", "canvas_demo.rus"] {
+            let pe = parse(build_windows_with(&root.join("tools/winpack").join(name), &["--leak-check"]));
+            assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "{name}");
+            if name != "ui_canvas.rus" { continue }
+            let syms = |dll: &str| pe.imports.iter().find(|(d, _)| d == dll).map(|(_, s)| s.clone()).unwrap_or_default();
+            let wanted = [("user32.dll", &["BeginPaint", "EndPaint", "InvalidateRect", "FillRect", "GetClientRect", "PostMessageW"][..]),
+                ("gdi32.dll", &["CreatePen", "CreateSolidBrush", "SelectObject", "DeleteObject", "MoveToEx", "LineTo", "Rectangle",
+                    "SetBkMode", "SetTextColor", "TextOutW", "GetStockObject"][..]),
+                ("kernel32.dll", &["lstrlenW"][..])];
+            for (dll, want) in wanted {
+                let have = syms(dll);
+                for sym in want {
+                    assert!(have.iter().any(|(n, _)| n == sym), "{name} lacks {dll}!{sym}: {have:?}");
+                }
+            }
+        }
+    }
+
     fn import_names(p: &str) -> Vec<String> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs").join(p);
         let mut v: Vec<String> = parse(build_windows(&path)).imports.into_iter().flat_map(|(_, s)| s).map(|(n, _)| n).collect();

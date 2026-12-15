@@ -10,3 +10,15 @@ Ruster UI manual test (notes_window.exe)
 8. Close the window; no error box should appear.
 
 Report back: what happened at each step that was different from the above, a screenshot if the look is off (blurry text, old-style buttons, broken layout), and your Windows version.
+
+Ruster canvas manual test (canvas_demo.exe)
+
+1. Double-click canvas_demo.exe. A window "Ruster Canvas" opens: a white drawing area with a light grey grid (lines every 20 pixels) and a button "Change colour" below it.
+2. On the grid: a filled red square at the top left; to its right a black hollow rectangle with a black diagonal line from its top left to its bottom right corner.
+3. Below them two lines of black text: "Zażółć gęślą jaźń — colour 1 of 4" (Polish letters intact, no box behind the text, the grid shows between the letters) and "Canvas W x H" with the drawing area's size in pixels.
+4. Click "Change colour" four times: the square turns green, blue, orange, then red again, and the text says colour 2, 3, 4, 1 of 4.
+5. Resize the window (drag a corner, also maximize): the grid fills the whole drawing area, the button stays at the bottom, and the size in the text changes. No leftover pieces of old drawings.
+6. Move another window over it and away again, and minimize/restore it: the drawing comes back complete.
+7. Close the window; no error box should appear.
+
+Report back: what was different from the above, and a screenshot if anything looks wrong.

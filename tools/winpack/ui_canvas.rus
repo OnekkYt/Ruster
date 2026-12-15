@@ -1,0 +1,44 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check (on_draw captures the window and the canvas: closing the window must release
+# it). Painting needs a shown window, so it runs the message loop: on_draw draws every primitive, asks for 2 more
+# paints with redraw(), and closes the window from inside the 3rd. Result in ui_canvas.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_canvas.txt", msg):
+        ok: return
+        err e: return
+
+fn main():
+    let win = ui.window("ui_canvas", 400, 300)
+    let cv = win.canvas()
+    let b = win.button("Unused")
+    var paints = 0
+    var bad = ""
+    if cv.width() <= 0 or cv.height() <= 0:
+        bad = bad + "size before run " + cv.width().to_str() + "x" + cv.height().to_str() + "; "
+    cv.on_draw(fn():
+        paints += 1
+        let w = cv.width()
+        let h = cv.height()
+        if w <= 0 or h <= 0:
+            bad = bad + "size in on_draw " + w.to_str() + "x" + h.to_str() + "; "
+        cv.color(300, -5, 128)      # clamped to 255, 0, 128
+        cv.fill_rect(0, 0, w / 2, h / 2)
+        cv.color(0, 0, 255)
+        cv.rect(10, 10, 50, 30)
+        cv.line(0, 0, w, h)
+        cv.text(10, 50, "Zażółć gęślą jaźń 😀 paint " + paints.to_str())
+        if paints < 3:
+            cv.redraw()
+        elif paints == 3:
+            win.close()             # during a paint: the window closes once the paint is over
+    )
+    cv.redraw()                     # outside on_draw: allowed
+    win.run()
+    if paints < 3:
+        bad = bad + "only " + paints.to_str() + " paints; "
+    if bad == "":
+        report("ok")
+    else:
+        report(bad)
