@@ -4,7 +4,7 @@
 //! [40] GtkBox*, [48] first GtkTextView* (non-owning), [56] close_pending.
 //! Widget object (`ui_widget_drop`): [16] GtkWidget*, [24] closed, [32] handler closure (owned),
 //! [40] cairo_t* (canvas only, while draw runs).
-use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
+use crate::ir::{Abi, BinOp, FOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::{bin, call, cmp, count_loop, data, elem_at, k, load, lp, panic_if, str_new};
 use crate::x86::Cond;
 
@@ -12,6 +12,8 @@ const LIBC: &str = "libc.so.6";
 const GLIB: &str = "libglib-2.0.so.0";
 const GOBJECT: &str = "libgobject-2.0.so.0";
 const GTK: &str = "libgtk-3.so.0";
+const CAIRO: &str = "libcairo.so.2";
+const PANGOCAIRO: &str = "libpangocairo-1.0.so.0";
 
 // Window object fields
 const GTK_WIDGET: i32 = 16;
@@ -50,9 +52,46 @@ fn sysv_void(f: &mut FnBuilder, lib: &'static str, sym: &'static str, args: Vec<
     f.push(CallSysV(None, lib, sym, args, vec![]));
 }
 
+fn cairo_void(f: &mut FnBuilder, sym: &'static str, iargs: Vec<V>, fargs: Vec<V>) {
+    f.push(CallSysV(None, CAIRO, sym, iargs, fargs));
+}
+
 fn u32_mask(f: &mut FnBuilder, v: V) -> V {
     let mask = k(f, 0xffff_ffff);
     bin(f, BinOp::And, v, mask)
+}
+
+fn f64_k(f: &mut FnBuilder, val: f64) -> V { k(f, val.to_bits() as i64) }
+
+fn int_to_f(f: &mut FnBuilder, v: V) -> V {
+    let r = f.vreg();
+    f.push(IntToF(r, v));
+    r
+}
+
+fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
+    let r = f.vreg();
+    f.push(FBin(op, r, a, b));
+    r
+}
+
+fn clamp_byte(f: &mut FnBuilder, v: V) -> V {
+    let (r, zero, max, below, above, check_hi, done) =
+        (f.vreg(), k(f, 0), k(f, 255), f.block(), f.block(), f.block(), f.block());
+    f.push(Copy(r, v));
+    let lt = cmp(f, Cond::L, v, zero);
+    f.push(Branch(lt, below, check_hi));
+    f.switch_to(below);
+    f.push(Copy(r, zero));
+    f.push(Jump(done));
+    f.switch_to(check_hi);
+    let gt = cmp(f, Cond::G, r, max);
+    f.push(Branch(gt, above, done));
+    f.switch_to(above);
+    f.push(Copy(r, max));
+    f.push(Jump(done));
+    f.switch_to(done);
+    r
 }
 
 fn clamp_min1(f: &mut FnBuilder, v: V) -> V {
@@ -172,7 +211,8 @@ fn ui_on_destroy() -> Func {
     f.push(Branch(closed, done, live));
     f.switch_to(live);
     f.push(Store(win, CLOSED, one));
-    let kids = load(&mut f, win, CHILDREN);
+    let (sid, kids) = (load(&mut f, win, CLOSE_PENDING), load(&mut f, win, CHILDREN));
+    f.push(Store(win, CLOSE_PENDING, zero));
     f.push(Call(None, "rt_inc".into(), vec![kids]));
     let n = load(&mut f, kids, 16);
     count_loop(&mut f, n, 1, |f, i| {
@@ -188,6 +228,14 @@ fn ui_on_destroy() -> Func {
         f.push(Call(None, "rt_dec".into(), vec![cb]));
     });
     f.push(Call(None, "rt_dec".into(), vec![kids]));
+
+    let (cancel_idle, after_idle) = (f.block(), f.block());
+    f.push(Branch(sid, cancel_idle, after_idle));
+    f.switch_to(cancel_idle);
+    sysv_void(&mut f, GLIB, "g_source_remove", vec![sid]);
+    f.push(Call(None, "rt_dec".into(), vec![win]));
+    f.push(Jump(after_idle));
+    f.switch_to(after_idle);
 
     let in_main = data(&mut f, "ui_in_main");
     let running = load(&mut f, in_main, 0);
@@ -281,16 +329,52 @@ fn rt_ui_run() -> Func {
     f.finish()
 }
 
-/// rt_ui_close(win, loc): destroys the GtkWindow; no-op once already closed.
-fn rt_ui_close() -> Func {
-    let mut f = FnBuilder::new("rt_ui_close", 2);
+/// ui_close_idle_cb(win) (Abi::SysV): runs on the next idle tick after on_draw finishes to destroy the window.
+fn ui_close_idle_cb() -> Func {
+    let mut f = FnBuilder::new("ui_close_idle_cb", 1);
     let win = f.param(0);
-    let (open, done) = (f.block(), f.block());
+    let (open, after) = (f.block(), f.block());
+    let zero = k(&mut f, 0);
+    f.push(Store(win, CLOSE_PENDING, zero));
     let closed = load(&mut f, win, CLOSED);
-    f.push(Branch(closed, done, open));
+    f.push(Branch(closed, after, open));
     f.switch_to(open);
     let gw = load(&mut f, win, GTK_WIDGET);
     sysv_void(&mut f, GTK, "gtk_widget_destroy", vec![gw]);
+    f.push(Jump(after));
+    f.switch_to(after);
+    f.push(Call(None, "rt_dec".into(), vec![win]));
+    f.push(Ret(Some(zero)));
+    let mut f = f.finish();
+    f.abi = Abi::SysV;
+    f
+}
+
+/// rt_ui_close(win, loc): destroys the GtkWindow (deferred via idle callback if inside on_draw); no-op once closed.
+fn rt_ui_close() -> Func {
+    let mut f = FnBuilder::new("rt_ui_close", 2);
+    let win = f.param(0);
+    let (open, now, later, sched, done) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    let closed = load(&mut f, win, CLOSED);
+    f.push(Branch(closed, done, open));
+    f.switch_to(open);
+    let painting = data(&mut f, "ui_painting");
+    let painting = load(&mut f, painting, 0);
+    f.push(Branch(painting, later, now));
+    f.switch_to(now);
+    let gw = load(&mut f, win, GTK_WIDGET);
+    sysv_void(&mut f, GTK, "gtk_widget_destroy", vec![gw]);
+    f.push(Jump(done));
+    f.switch_to(later);
+    let pending = load(&mut f, win, CLOSE_PENDING);
+    f.push(Branch(pending, done, sched));
+    f.switch_to(sched);
+    f.push(Call(None, "rt_inc".into(), vec![win]));
+    let cb = f.vreg();
+    f.push(AddrFunc(cb, "ui_close_idle_cb".into()));
+    let sid = sysv(&mut f, GLIB, "g_idle_add", vec![cb, win]);
+    let sid = u32_mask(&mut f, sid);
+    f.push(Store(win, CLOSE_PENDING, sid));
     f.push(Jump(done));
     f.switch_to(done);
     f.push(Ret(None));
@@ -494,41 +578,210 @@ fn rt_ui_click() -> Func {
     f.finish()
 }
 
-fn stub(name: &str, nparams: u32, ret: bool) -> Func {
-    let mut f = FnBuilder::new(name, nparams);
-    let loc = f.param(nparams - 1);
-    let msg = data(&mut f, "msg_ui_stub");
-    f.push(Call(None, "rt_panic".into(), vec![msg, loc]));
-    let z = ret.then(|| k(&mut f, 0));
-    f.push(Ret(z));
+/// rt_ui_canvas(win, loc) -> GtkDrawingArea widget packed to expand/fill alongside text boxes.
+fn rt_ui_canvas() -> Func {
+    let mut f = FnBuilder::new("rt_ui_canvas", 2);
+    let (win, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![win, loc]));
+    let (zero, one) = (k(&mut f, 0), k(&mut f, 1));
+    let da = sysv(&mut f, GTK, "gtk_drawing_area_new", vec![]);
+    let cv = call(&mut f, "ui_attach_widget", vec![win, da, da, one]);
+    let (sig, cb) = (data(&mut f, "ui_sig_draw"), f.vreg());
+    f.push(AddrFunc(cb, "ui_canvas_draw_cb".into()));
+    sysv_void(&mut f, GOBJECT, "g_signal_connect_data", vec![da, sig, cb, cv, zero, zero]);
+    f.push(Ret(Some(cv)));
+    f.finish()
+}
+
+/// ui_canvas_draw_cb(da, cr, cv) -> FALSE (Abi::SysV): clears white, sets default black/1px pen,
+/// activates CAIRO_CR + ui_painting, runs on_draw with retained cv and closure, then restores state.
+fn ui_canvas_draw_cb() -> Func {
+    let mut f = FnBuilder::new("ui_canvas_draw_cb", 3);
+    let (cr, cv) = (f.param(1), f.param(2));
+    let (open, draw, done) = (f.block(), f.block(), f.block());
+    let (zero, one) = (k(&mut f, 0), k(&mut f, 1));
+    let closed = load(&mut f, cv, CLOSED);
+    f.push(Branch(closed, done, open));
+    f.switch_to(open);
+    let (f0, f1) = (f64_k(&mut f, 0.0), f64_k(&mut f, 1.0));
+    cairo_void(&mut f, "cairo_set_source_rgb", vec![cr], vec![f1, f1, f1]);
+    cairo_void(&mut f, "cairo_paint", vec![cr], vec![]);
+    cairo_void(&mut f, "cairo_set_source_rgb", vec![cr], vec![f0, f0, f0]);
+    cairo_void(&mut f, "cairo_set_line_width", vec![cr], vec![f1]);
+    let cb = load(&mut f, cv, HANDLER);
+    f.push(Branch(cb, draw, done));
+    f.switch_to(draw);
+    f.push(Call(None, "rt_inc".into(), vec![cv]));
+    let prev_cr = load(&mut f, cv, CAIRO_CR);
+    f.push(Store(cv, CAIRO_CR, cr));
+    let painting = data(&mut f, "ui_painting");
+    let pn = load(&mut f, painting, 0);
+    let pn = bin(&mut f, BinOp::Add, pn, one);
+    f.push(Store(painting, 0, pn));
+    f.push(Call(None, "rt_inc".into(), vec![cb]));
+    let code = load(&mut f, cb, 16);
+    f.push(CallInd(None, code, vec![cb]));
+    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    let pn = load(&mut f, painting, 0);
+    let pn = bin(&mut f, BinOp::Sub, pn, one);
+    f.push(Store(painting, 0, pn));
+    f.push(Store(cv, CAIRO_CR, prev_cr));
+    f.push(Call(None, "rt_dec".into(), vec![cv]));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Ret(Some(zero)));
+    let mut f = f.finish();
+    f.abi = Abi::SysV;
+    f
+}
+
+fn rt_ui_on_draw() -> Func {
+    let mut f = FnBuilder::new("rt_ui_on_draw", 3);
+    let (cv, cb, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "rt_ui_on_click".into(), vec![cv, cb, loc]));
+    f.push(Call(None, "rt_ui_redraw".into(), vec![cv, loc]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn rt_ui_redraw() -> Func {
+    let mut f = FnBuilder::new("rt_ui_redraw", 2);
+    let (cv, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![cv, loc]));
+    let da = load(&mut f, cv, GTK_WIDGET);
+    sysv_void(&mut f, GTK, "gtk_widget_queue_draw", vec![da]);
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn rt_ui_extent(name: &str, sym: &'static str) -> Func {
+    let mut f = FnBuilder::new(name, 2);
+    let (cv, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![cv, loc]));
+    let da = load(&mut f, cv, GTK_WIDGET);
+    let v = sysv(&mut f, GTK, sym, vec![da]);
+    let v = u32_mask(&mut f, v);
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
+fn ui_canvas_cr() -> Func {
+    let mut f = FnBuilder::new("ui_canvas_cr", 2);
+    let (cv, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![cv, loc]));
+    let (cr, zero) = (load(&mut f, cv, CAIRO_CR), k(&mut f, 0));
+    let outside = cmp(&mut f, Cond::E, cr, zero);
+    panic_if(&mut f, outside, "msg_ui_draw_outside", loc);
+    f.push(Ret(Some(cr)));
+    f.finish()
+}
+
+fn rt_ui_color() -> Func {
+    let mut f = FnBuilder::new("rt_ui_color", 5);
+    let (cv, r, g, b, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
+    let cr = call(&mut f, "ui_canvas_cr", vec![cv, loc]);
+    let f255 = f64_k(&mut f, 255.0);
+    let fargs: Vec<V> = [r, g, b].into_iter().map(|c| {
+        let c = clamp_byte(&mut f, c);
+        let cf = int_to_f(&mut f, c);
+        fbin(&mut f, FOp::Div, cf, f255)
+    }).collect();
+    cairo_void(&mut f, "cairo_set_source_rgb", vec![cr], fargs);
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn rt_ui_line() -> Func {
+    let mut f = FnBuilder::new("rt_ui_line", 6);
+    let (cv, x1, y1, x2, y2, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4), f.param(5));
+    let cr = call(&mut f, "ui_canvas_cr", vec![cv, loc]);
+    let half = f64_k(&mut f, 0.5);
+    let [x1f, y1f, x2f, y2f] = [x1, y1, x2, y2].map(|v| {
+        let vf = int_to_f(&mut f, v);
+        fbin(&mut f, FOp::Add, vf, half)
+    });
+    cairo_void(&mut f, "cairo_move_to", vec![cr], vec![x1f, y1f]);
+    cairo_void(&mut f, "cairo_line_to", vec![cr], vec![x2f, y2f]);
+    cairo_void(&mut f, "cairo_stroke", vec![cr], vec![]);
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn rt_ui_rect() -> Func {
+    let mut f = FnBuilder::new("rt_ui_rect", 6);
+    let (cv, x, y, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4), f.param(5));
+    let cr = call(&mut f, "ui_canvas_cr", vec![cv, loc]);
+    let (zero, draw, done) = (k(&mut f, 0), f.block(), f.block());
+    let (w_ok, h_ok) = (cmp(&mut f, Cond::G, w, zero), cmp(&mut f, Cond::G, h, zero));
+    let ok = bin(&mut f, BinOp::And, w_ok, h_ok);
+    f.push(Branch(ok, draw, done));
+    f.switch_to(draw);
+    let (half, one) = (f64_k(&mut f, 0.5), f64_k(&mut f, 1.0));
+    let [xi, yi, wi, hi] = [x, y, w, h].map(|v| int_to_f(&mut f, v));
+    let xf = fbin(&mut f, FOp::Add, xi, half);
+    let yf = fbin(&mut f, FOp::Add, yi, half);
+    let wf = fbin(&mut f, FOp::Sub, wi, one);
+    let hf = fbin(&mut f, FOp::Sub, hi, one);
+    cairo_void(&mut f, "cairo_rectangle", vec![cr], vec![xf, yf, wf, hf]);
+    cairo_void(&mut f, "cairo_stroke", vec![cr], vec![]);
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn rt_ui_fill_rect() -> Func {
+    let mut f = FnBuilder::new("rt_ui_fill_rect", 6);
+    let (cv, x, y, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4), f.param(5));
+    let cr = call(&mut f, "ui_canvas_cr", vec![cv, loc]);
+    let (zero, draw, done) = (k(&mut f, 0), f.block(), f.block());
+    let (w_ok, h_ok) = (cmp(&mut f, Cond::G, w, zero), cmp(&mut f, Cond::G, h, zero));
+    let ok = bin(&mut f, BinOp::And, w_ok, h_ok);
+    f.push(Branch(ok, draw, done));
+    f.switch_to(draw);
+    let [xf, yf, wf, hf] = [x, y, w, h].map(|v| int_to_f(&mut f, v));
+    cairo_void(&mut f, "cairo_rectangle", vec![cr], vec![xf, yf, wf, hf]);
+    cairo_void(&mut f, "cairo_fill", vec![cr], vec![]);
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn rt_ui_draw_text() -> Func {
+    let mut f = FnBuilder::new("rt_ui_draw_text", 5);
+    let (cv, x, y, s, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
+    let cr = call(&mut f, "ui_canvas_cr", vec![cv, loc]);
+    let da = load(&mut f, cv, GTK_WIDGET);
+    let ct = call(&mut f, "ui_utf8_cstr", vec![s]);
+    let layout = sysv(&mut f, GTK, "gtk_widget_create_pango_layout", vec![da, ct]);
+    sysv_void(&mut f, GLIB, "g_free", vec![ct]);
+    let (xf, yf) = (int_to_f(&mut f, x), int_to_f(&mut f, y));
+    cairo_void(&mut f, "cairo_move_to", vec![cr], vec![xf, yf]);
+    sysv_void(&mut f, PANGOCAIRO, "pango_cairo_show_layout", vec![cr, layout]);
+    sysv_void(&mut f, GOBJECT, "g_object_unref", vec![layout]);
+    f.push(Ret(None));
     f.finish()
 }
 
 pub fn add_ui_linux(m: &mut Module) {
     m.funcs.extend([
         ui_gtk_init(), ui_utf8_cstr(), ui_check_open(),
-        rt_ui_window(), ui_on_destroy(), ui_window_drop(), ui_widget_drop(),
+        rt_ui_window(), ui_on_destroy(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
         rt_ui_run(), rt_ui_close(), rt_ui_set_title(), rt_ui_alert(),
         ui_attach_widget(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
         rt_ui_button(), ui_on_click_cb(), rt_ui_on_click(), rt_ui_click(),
         crate::ui_windows::ui_cstr(), crate::ui_windows::ui_crlf_to_lf(),
-        stub("rt_ui_canvas", 2, true),
-        stub("rt_ui_on_draw", 3, false),
-        stub("rt_ui_redraw", 2, false),
-        stub("rt_ui_width", 2, true),
-        stub("rt_ui_height", 2, true),
-        stub("rt_ui_color", 5, false),
-        stub("rt_ui_line", 6, false),
-        stub("rt_ui_rect", 6, false),
-        stub("rt_ui_fill_rect", 6, false),
-        stub("rt_ui_draw_text", 5, false),
+        rt_ui_canvas(), ui_canvas_draw_cb(), rt_ui_on_draw(), rt_ui_redraw(),
+        rt_ui_extent("rt_ui_width", "gtk_widget_get_allocated_width"),
+        rt_ui_extent("rt_ui_height", "gtk_widget_get_allocated_height"),
+        ui_canvas_cr(), rt_ui_color(), rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(),
     ]);
     for (n, s) in [
         ("msg_ui_closed", "the window is closed"),
         ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"),
         ("msg_ui_create", "cannot create the window"),
-        ("msg_ui_stub", "canvas not implemented yet"),
     ] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
     }
@@ -537,6 +790,7 @@ pub fn add_ui_linux(m: &mut Module) {
         ("ui_fmt_s", b"%s\0"),
         ("ui_sig_destroy", b"destroy\0"),
         ("ui_sig_clicked", b"clicked\0"),
+        ("ui_sig_draw", b"draw\0"),
     ] {
         m.rodata.push((n.into(), s.to_vec()));
     }
@@ -576,9 +830,14 @@ mod tests {
     #[test]
     fn callbacks_use_sysv_abi() {
         let m = linux_ui_module();
-        for name in ["ui_on_destroy", "ui_on_click_cb"] {
+        for (name, np) in [
+            ("ui_on_destroy", 2),
+            ("ui_on_click_cb", 2),
+            ("ui_canvas_draw_cb", 3),
+            ("ui_close_idle_cb", 1),
+        ] {
             let f = m.funcs.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name} missing"));
-            assert_eq!((f.abi, f.params.len()), (Abi::SysV, 2), "{name}");
+            assert_eq!((f.abi, f.params.len()), (Abi::SysV, np), "{name}");
         }
     }
 
@@ -602,5 +861,32 @@ mod tests {
         let cb = args[0];
         assert!(matches!(ins[at - 2], Call(None, n, a) if n == "rt_inc" && a == &vec![cb]), "{:?}", &ins[at - 2..at]);
         assert!(matches!(ins[at + 1], Call(None, n, a) if n == "rt_dec" && a == &vec![cb]), "{:?}", ins[at + 1]);
+    }
+
+    #[test]
+    fn every_ui_function_is_implemented() {
+        let m = linux_ui_module();
+        for (name, n, _) in crate::ui::RT {
+            let f = m.funcs.iter().find(|f| f.name == *name).unwrap_or_else(|| panic!("{name} missing"));
+            assert_eq!(f.params.len() as u32, *n, "{name}");
+        }
+        assert!(!m.rodata.iter().any(|(n, _)| n == "msg_ui_stub"));
+    }
+
+    #[test]
+    fn draw_cb_sets_restores_cr_and_retains_refs() {
+        let m = linux_ui_module();
+        let f = m.funcs.iter().find(|f| f.name == "ui_canvas_draw_cb").expect("ui_canvas_draw_cb missing");
+        let cv = f.params[2];
+        let ins: Vec<&crate::ir::Inst> = f.blocks.iter().flatten().collect();
+        let at = ins.iter().position(|i| matches!(i, CallInd(..))).unwrap();
+        let CallInd(None, _, args) = ins[at] else { panic!() };
+        let cb = args[0];
+        assert!(matches!(ins[at - 2], Call(None, n, a) if n == "rt_inc" && a == &vec![cb]), "{:?}", &ins[at - 2..at]);
+        assert!(matches!(ins[at + 1], Call(None, n, a) if n == "rt_dec" && a == &vec![cb]), "{:?}", ins[at + 1]);
+        assert!(ins[..at].iter().any(|i| matches!(i, Store(_, CAIRO_CR, _))));
+        assert!(ins[at + 1..].iter().any(|i| matches!(i, Store(_, CAIRO_CR, _))));
+        assert!(ins[..at].iter().any(|i| matches!(i, Call(None, n, a) if n == "rt_inc" && a == &vec![cv])));
+        assert!(ins[at + 1..].iter().any(|i| matches!(i, Call(None, n, a) if n == "rt_dec" && a == &vec![cv])));
     }
 }

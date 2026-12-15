@@ -1690,6 +1690,28 @@ mod linux_ui_tests {
         assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     }
+
+    #[test]
+    fn linux_ui_canvas() {
+        let (out, txt) = run_winpack_self_test("ui_canvas");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_draw_outside() {
+        let (out, _) = run_winpack_self_test("ui_draw_outside");
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("draw outside on_draw"));
+    }
+
+    #[test]
+    fn linux_ui_panic_in_draw() {
+        let (out, _) = run_winpack_self_test("ui_panic_in_draw");
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+    }
 }
 
 
