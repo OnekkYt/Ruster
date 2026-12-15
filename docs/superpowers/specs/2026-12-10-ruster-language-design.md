@@ -193,7 +193,7 @@ per element type used. Map keys in v1: `int` and `str` only. Allocator sits on `
 
 - `io`: `print`, `read_line`
 - `fs`: `read(path) -> str!`, `write(path, text) -> !`, `exists(path) -> bool`
-- `ui`: `window(title, w, h)`, `.textbox()`, `.button(label)`, `.canvas(w, h)`, `.on_click(fn)`,
+- `ui`: `window(title, w, h)`, `.textbox()`, `.button(label)`, `.canvas()`, `.on_click(fn)`,
   `.text()`, `.set_text(s)`, `alert(msg)`, `.run()`; canvas: `line`, `rect`, `fill_rect`, `text`, `color`,
   redraw callback.
   - Widget handles own a reference to the native object (GTK: `g_object_ref_sink`, released with

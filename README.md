@@ -1,13 +1,14 @@
 # Ruster
 
-A compiler written in Rust (std only) that emits static Linux x86-64 ELF binaries directly, with no libc and no external tools.
+A compiler written in Rust (std only) that emits Linux x86-64 ELF and Windows x86-64 PE executables directly, with no libc and no external tools.
 
 ## Usage
 
     cargo build --release
     ./target/release/ruster build app.rus      # writes ./app
     ./target/release/ruster run app.rus        # build and run
-    # options: -o <out>, --leak-check (exit 102 and report if objects leak)
+    ./target/release/ruster build --target windows app.rus   # writes ./app.exe
+    # options: -o <out>, --leak-check (exit 102 and report if objects leak), --target linux|windows
 
 ## Supported now
 
@@ -47,6 +48,58 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
             if text.len() > 0:
                 notes = text.split("\n")
         return notes
+
+## Windows UI
+
+`use ui` gives a program one window with text boxes, buttons and drawing canvases. It works on the Windows target
+only: build with `--target windows`. On Linux, `use ui` is a compile error (`ui is not available on Linux yet
+(milestone 5)`).
+
+    use ui
+    use fs
+
+    fn main():
+        let win = ui.window("Notes", 600, 400)     # title, width, height
+        let box = win.textbox()                    # text boxes and canvases share the free height
+        let load = win.button("Load")
+        let save = win.button("Save")
+        load.on_click(fn():
+            match fs.read("notes.txt"):
+                ok s: box.set_text(s)
+                err e: ui.alert("No notes yet")
+        )
+        save.on_click(fn():
+            match fs.write("notes.txt", box.text()):
+                ok: ui.alert("Saved")
+                err e: ui.alert("Could not save")
+        )
+        win.run()                                  # returns when the window is closed
+
+| Type | Made by | Methods |
+|---|---|---|
+| `ui.Window` | `ui.window(title: str, w: int, h: int)` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `run()`, `close()`, `set_title(s: str)` |
+| `ui.TextBox` | `win.textbox()` | `text() -> str`, `set_text(s: str)` |
+| `ui.Button` | `win.button(label)` | `on_click(f: fn())`, `click()` (presses it from code) |
+| `ui.Canvas` | `win.canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r, g, b)`, `line(x1, y1, x2, y2)`, `rect(x, y, w, h)`, `fill_rect(x, y, w, h)`, `text(x, y, s: str)` |
+| — | `ui.alert(msg: str)` | a message box with OK |
+
+- Widgets stack top to bottom in the order they are made, full width; buttons keep their height, text boxes and
+  canvases share the rest. Tab moves between the text box and the buttons.
+- A program that uses `ui` is a GUI program: it has no console, so `print` output is not visible. A panic, running
+  out of memory and a `--leak-check` report also show a message box. A stack overflow only ends the program
+  (exit code 101), with no box.
+- One window per program: a second `ui.window` panics with `only one window is supported`.
+- After the window is closed, every widget method panics with `the window is closed`.
+- Handlers are plain `fn()` closures, so they cannot use `try`: handle errors with `match`, as above.
+- Text boxes use `\n` line endings: `set_text` shows `\n` (and `\r\n`) as line breaks, `text()` gives `\r\n` back
+  as `\n`. Strings can also hold `\r` (the `"\r"` escape); a lone `\r` stays as it is.
+- Canvas coordinates, sizes and `width()`/`height()` are in 96-DPI units, like the window size: on a display scaled
+  to 150%, `fill_rect(0, 0, 100, 100)` covers 150 x 150 pixels, so drawings keep their size next to the text. Lines
+  are 1 pixel wide.
+- Drawing methods work only inside `on_draw` (elsewhere they panic `draw outside on_draw`); `redraw()` asks for a new
+  `on_draw`. `close()` called inside `on_draw` takes effect when that paint ends.
+- Handlers that capture the window or its widgets form a cycle, which closing the window breaks. A window that is
+  made but never run or closed keeps that cycle, so `--leak-check` reports it as a leak; call `win.close()`.
 
 ## Limits
 
