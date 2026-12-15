@@ -1,0 +1,9 @@
+# target: windows
+# error: weak is not supported for ui types
+use ui
+
+struct Holder:
+    weak w: ui.Window
+
+fn main():
+    print(1)

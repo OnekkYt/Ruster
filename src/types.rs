@@ -86,6 +86,9 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
             }
             let mut t = c.resolve(t, s.line, s.col)?;
             if *weak {
+                if matches!(t, Type::Ui(_)) {
+                    return err(s.line, s.col, "weak is not supported for ui types");
+                }
                 if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Map(..) | Type::Fn(..)) {
                     return err(s.line, s.col, "weak needs a reference type");
                 }
