@@ -60,7 +60,7 @@ cargo build --release --target x86_64-unknown-linux-musl  # portable Linux compi
 4. **rc sentinels:** `i64::MIN` = freed (poison), `i64::MIN+1` = zombie (weak target gone), `-1` = immortal (rodata). Check freed/zombie before the immortal test.
 5. **Microsoft x64 calls (`CallImport`):** 16-byte aligned rsp at the call, 32-byte shadow space, args 5+ at `[rsp+32]…`. Mask every 32-bit return (BOOL/DWORD/UINT/int; ATOM = 16-bit) before using it; HANDLE/HWND/pointers/LRESULT are 64-bit. Win64-entered IR functions (window procedures, the exception handler) save rsi/rdi; codegen never writes rbx/r12–r15/xmm2+ — keep it that way or save them.
 6. **Re-entrancy:** no global scratch slot may be read after a call that can re-enter Ruster code (SendMessageW, SetWindowTextW, MessageBoxW, DispatchMessageW, CreateWindowExW, DestroyWindow, MoveWindow, InvalidateRect…). Use per-call buffers (`rt_mem_alloc`) or vregs.
-7. **Generated symbol names** use `#` separators (`enum_E#V`, `drop#S`, `u_f#clo`) so they can never collide with user names; codegen asserts uniqueness.
+7. **Generated symbol names** use `#` separators (`enum#E#V`, `drop#S`, `clo#f`, `u_f#clo`) so they can never collide with user names; codegen asserts uniqueness.
 8. **Panic and error texts are exact** and tested; the lists are in the plans' Global Constraints. Keep `file:line:col: error: msg` (exit 1) and `panic at file:line: msg` (exit 101); `--leak-check` leaks exit 102.
 9. **UTF-8 everywhere** in Ruster strings; UTF-16 only at `...W` calls (invalid UTF-8 becomes U+FFFD there, never an empty string). Text boxes use `\n` inside Ruster.
 10. **Linux console binaries have no libc** and use raw syscalls only through `os_linux.rs`; `Syscall` must never reach a Windows build (asserted).
