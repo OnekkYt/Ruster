@@ -45,7 +45,6 @@ const GWLP_USERDATA: i64 = -21;
 const WS_OVERLAPPEDWINDOW: i64 = 0x00cf_0000;
 const WS_CHILD: i64 = 0x4000_0000;
 const WS_VISIBLE: i64 = 0x1000_0000;
-const WS_BORDER: i64 = 0x0080_0000;
 const WS_VSCROLL: i64 = 0x0020_0000;
 const WS_TABSTOP: i64 = 0x0001_0000;
 const ES_MULTILINE: i64 = 0x4;
@@ -489,8 +488,8 @@ fn ui_layout() -> Func {
         let d = bin(f, BinOp::Sub, bh, each);
         let d = bin(f, BinOp::Mul, d, x);
         f.push(Bin(BinOp::Add, h, each, d)); // bh if fixed, else each
-        let ch = load(f, c, HWND);
-        f.push(CallImport(None, USER32, "MoveWindow", vec![ch, margin, y, width, h, one]));
+        let hw = load(f, c, HWND);
+        f.push(CallImport(None, USER32, "MoveWindow", vec![hw, margin, y, width, h, one]));
         f.push(Bin(BinOp::Add, y, y, h));
         f.push(Bin(BinOp::Add, y, y, margin));
     });
@@ -544,7 +543,7 @@ fn rt_ui_textbox() -> Func {
     let mut f = FnBuilder::new("rt_ui_textbox", 2);
     let (win, loc) = (f.param(0), f.param(1));
     let (class, zero) = (data(&mut f, "ui_edit_class"), k(&mut f, 0));
-    let style = k(&mut f, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
+    let style = k(&mut f, WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
     let ex = k(&mut f, WS_EX_CLIENTEDGE);
     let w = call(&mut f, "ui_widget", vec![win, class, zero, style, ex, zero, loc]);
     let (h, limit) = (load(&mut f, w, HWND), k(&mut f, EM_SETLIMITTEXT));

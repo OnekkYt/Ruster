@@ -134,8 +134,51 @@ echo End-of-input test: type Ctrl+Z then Enter; it should stop without printing 
 echo done
 pause
 B
-sed -i 's/$/\r/' "$pack/run-compiler-test.bat" "$pack/echo-test.bat"
-printf 'Ruster Windows test pack\r\n1. Unzip the whole zip into a folder.\r\n2. Double-click run-tests.bat; it prints PASS/FAIL per test and a summary.\r\n3. Results are also saved in results.txt next to it; paste that file back.\r\n4. Double-click run-compiler-test.bat to try ruster.exe (compiler for Windows); each step says what to expect.\r\n5. Double-click echo-test.bat and type what it asks (console input with Polish letters and an emoji).\r\n6. Press a key at the end to close each window.\r\nWindows Defender / antivirus may flag tiny unsigned test programs; if a test FAILs with "Access is denied" or the file disappears, that is the antivirus.\r\n' > "$pack/README.txt"
+# GUI tests (no console): self-tests judged by ui-tests.bat, plus the manual notes window.
+for n in ui_click ui_reentry ui_text ui_closed notes_window; do
+  "$rus" build --target windows --leak-check "tools/winpack/$n.rus" -o "$pack/$n.exe"
+done
+cat > "$pack/ui-tests.bat" <<'B'
+@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+set pass=0
+set fail=0
+if exist ui-results.txt del ui-results.txt
+call :t ui_click 0 1
+call :t ui_reentry 0 1
+call :t ui_text 0 1
+echo ui_closed shows an error box on purpose - click OK
+call :t ui_closed 101 0
+echo %pass% passed, %fail% failed
+>>ui-results.txt echo %pass% passed, %fail% failed
+pause
+exit /b
+:t
+if exist "%~1.txt" del "%~1.txt"
+start "" /wait "%~1.exe"
+set rc=%ERRORLEVEL%
+if not "%rc%"=="%~2" (call :bad %~1 "exit code %rc%, expected %~2" & exit /b)
+if "%~3"=="0" (call :ok %~1 & exit /b)
+set "line="
+if exist "%~1.txt" set /p line=<"%~1.txt"
+if not "%line%"=="ok" (call :bad %~1 "result file says: %line%" & exit /b)
+call :ok %~1
+exit /b
+:ok
+echo PASS %~1
+>>ui-results.txt echo PASS %~1
+set /a pass+=1 >nul
+exit /b
+:bad
+echo FAIL %~1: %~2
+>>ui-results.txt echo FAIL %~1: %~2
+set /a fail+=1 >nul
+exit /b
+B
+cp tools/winpack/ui-manual-test.txt "$pack/ui-manual-test.txt"
+sed -i 's/$/\r/' "$pack/ui-tests.bat" "$pack/ui-manual-test.txt" "$pack/run-compiler-test.bat" "$pack/echo-test.bat"
+printf 'Ruster Windows test pack\r\n1. Unzip the whole zip into a folder.\r\n2. Double-click run-tests.bat; it prints PASS/FAIL per test and a summary.\r\n3. Results are also saved in results.txt next to it; paste that file back.\r\n4. Double-click run-compiler-test.bat to try ruster.exe (compiler for Windows); each step says what to expect.\r\n5. Double-click echo-test.bat and type what it asks (console input with Polish letters and an emoji).\r\n6. Double-click ui-tests.bat (GUI self-tests; one shows an error box on purpose, click OK); results in ui-results.txt.\r\n7. Follow ui-manual-test.txt with notes_window.exe.\r\n8. Press a key at the end to close each window.\r\nWindows Defender / antivirus may flag tiny unsigned test programs; if a test FAILs with "Access is denied" or the file disappears, that is the antivirus.\r\n' > "$pack/README.txt"
 
 rm -f "$pack/ruster-windows-tests.zip"
 (cd "$pack" && zip -qr ruster-windows-tests.zip .)

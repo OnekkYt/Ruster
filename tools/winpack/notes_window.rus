@@ -1,0 +1,25 @@
+use ui
+use fs
+
+# Manual test: a notes window. Load/Save use notes.txt in the current directory.
+fn main():
+    let win = ui.window("Ruster Notes", 480, 360)
+    let box = win.textbox()
+    let load = win.button("Load")
+    let save = win.button("Save")
+    let clear = win.button("Clear")
+    load.on_click(fn():
+        match fs.read("notes.txt"):
+            ok s: box.set_text(s)
+            err e: ui.alert("No notes yet")
+    )
+    save.on_click(fn():
+        let t = box.text()
+        match fs.write("notes.txt", t):
+            ok: ui.alert("Saved " + t.len().to_str() + " characters")
+            err e: ui.alert("Could not save notes.txt")
+    )
+    clear.on_click(fn():
+        box.set_text("")
+    )
+    win.run()

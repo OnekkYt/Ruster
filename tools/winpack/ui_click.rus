@@ -1,7 +1,7 @@
 use ui
 use fs
 
-# GUI self-test, built with --leak-check. No console: the result goes to ui_click.txt next to the exe, `ok` or
+# GUI self-test, built with --leak-check. No console: the result goes to ui_click.txt in the current directory, `ok` or
 # what went wrong; exit code 0 (101 on a panic, 102 on a leak).
 fn report(msg: str):
     match fs.write("ui_click.txt", msg):

@@ -1,0 +1,12 @@
+Ruster UI manual test (notes_window.exe)
+
+1. Double-click notes_window.exe. A window "Ruster Notes" opens with a big text box and three buttons: Load, Save, Clear.
+2. Type a few lines, including Polish letters: zażółć gęślą jaźń. Press Enter between lines.
+3. Click Save. A box says "Saved N characters" (N is the size in bytes). Click OK.
+4. Close the window. notes.txt should now be next to notes_window.exe.
+5. Open notes_window.exe again. The text box is empty. Click Load: your lines come back, Polish letters intact.
+6. Click Clear: the box empties. Click Load again: the text returns. Delete notes.txt, click Load: a box says "No notes yet".
+7. Look at it: buttons have the modern Windows look, text is sharp (not blurry), and resizing the window keeps the layout (text box grows, buttons stay in a row/column and visible).
+8. Close the window; no error box should appear.
+
+Report back: what happened at each step that was different from the above, a screenshot if the look is off (blurry text, old-style buttons, broken layout), and your Windows version.
