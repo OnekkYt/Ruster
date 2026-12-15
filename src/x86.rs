@@ -224,5 +224,16 @@ mod tests {
         assert_eq!(enc(|a| a.mov_rr(Rsp, Rbp)), h(&[0x48,0x89,0xec]));
         assert_eq!(enc(|a| a.mov_rr(Rax, Rsp)), h(&[0x48,0x89,0xe0]));
         assert_eq!(enc(|a| a.load(Rsi, Rbp, -24)), h(&[0x48,0x8b,0xb5,0xe8,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.push(Rsp)), h(&[0x54]));
+        assert_eq!(enc(|a| a.pop(Rsi)), h(&[0x5e]));
+        assert_eq!(enc(|a| a.movq_xr(2, Rax)), h(&[0x66,0x48,0x0f,0x6e,0xd0]));
+        assert_eq!(enc(|a| a.movq_xr(3, Rax)), h(&[0x66,0x48,0x0f,0x6e,0xd8]));
+        assert_eq!(enc(|a| a.movq_xr(7, Rax)), h(&[0x66,0x48,0x0f,0x6e,0xf8]));
+        assert_eq!(enc(|a| { a.lea_rip(Rdi); }), h(&[0x48,0x8d,0x3d,0,0,0,0]));
+        assert_eq!(enc(|a| a.xor_rr(Rbp, Rbp)), h(&[0x48,0x31,0xed]));
+        assert_eq!(enc(|a| a.xor_rr(R8, R8)), h(&[0x4d,0x31,0xc0]));
+        assert_eq!(enc(|a| a.xor_rr(Rcx, Rcx)), h(&[0x48,0x31,0xc9]));
+        assert_eq!(enc(|a| a.mov_rr(R9, Rdx)), h(&[0x49,0x89,0xd1]));
+        assert_eq!(enc(|a| a.mov_rr(Rdx, Rsp)), h(&[0x48,0x89,0xe2]));
     }
 }

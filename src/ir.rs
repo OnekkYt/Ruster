@@ -55,6 +55,8 @@ pub enum Inst {
     AddrData(V, String),
     /// dst, dll, symbol, integer/pointer args: a Microsoft x64 call through the import address table (Windows only)
     CallImport(Option<V>, &'static str, &'static str, Vec<V>),
+    /// dst, lib, symbol, integer/pointer args, float args (f64 bits): a System V AMD64 call through the GOT (Linux UI only)
+    CallSysV(Option<V>, &'static str, &'static str, Vec<V>, Vec<V>),
     Jump(BlockId),
     /// nonzero -> first
     Branch(V, BlockId, BlockId),
@@ -63,10 +65,11 @@ pub enum Inst {
     Trap,
 }
 
-/// How a function is entered: `Internal` (args pushed, see codegen) or `Win64` (Microsoft x64:
-/// args in rcx, rdx, r8, r9, then stack; callee-saved registers preserved), for callbacks from Windows.
+/// How a function is entered: `Internal` (args pushed, see codegen), `Win64` (Microsoft x64:
+/// args in rcx, rdx, r8, r9, then stack; callee-saved registers preserved), or `SysV` (System V AMD64:
+/// args in rdi, rsi, rdx, rcx, r8, r9, then stack), for OS callbacks.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Abi { Internal, Win64 }
+pub enum Abi { Internal, Win64, SysV }
 
 pub struct Func {
     pub name: String,
