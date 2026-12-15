@@ -262,14 +262,18 @@ fn deep_copied(t: &Type) -> bool {
 }
 
 /// Copy of borrowed value `v` of type `t` for a new object's slot (owned): plain values as they are,
-/// str and closures shared, the rest through `copy#<t>`.
-fn copy_val(f: &mut FnBuilder, prog: &Program, out: &mut Out, t: &Type, v: V, vis: V, weaks: V) -> V {
+/// closures shared, strings via `rt_copy_str` (shared locally, cloned across threads), and deep-copied
+/// containers/aggregates via `copy#<t>` (which allocates an empty shell and pushes a fill item onto `ctx`).
+fn copy_val(f: &mut FnBuilder, prog: &Program, out: &mut Out, t: &Type, v: V, ctx: V) -> V {
+    if *t == Type::Str {
+        return call(f, "rt_copy_str", vec![v, ctx]);
+    }
     if !deep_copied(t) {
         if t.is_ref() { f.push(Call(None, "rt_inc".into(), vec![v])); }
         return v;
     }
     let name = copy_fn(prog, out, t);
-    call(f, &name, vec![v, vis, weaks])
+    call(f, &name, vec![v, ctx])
 }
 
 /// New object of `size` bytes with `x`'s drop fn (not its weak count), recorded in `vis` as x's copy.
@@ -282,16 +286,20 @@ fn copy_alloc(f: &mut FnBuilder, x: V, vis: V, size: i64) -> V {
     n
 }
 
-/// Name of `copy#<t>(x, visited, weaks) -> copy` (generated on first use), which deep-copies borrowed
-/// `x` for `rt_copy`: immortal objects come back as they are, an object already in `visited` as its
-/// (inc'd) copy, so shared and cyclic graphs keep their shape.
-/// shortcut: recursive, so a deep chain overflows the 8 MB stack at about 35k-50k nested objects
-/// (a 35k-long enum chain overflows here; the M2 review saw ~50k list nodes); worklist needed before M6 spawn/channels.
+fn push_fill(f: &mut FnBuilder, ctx: V, orig: V, copy: V, fill_name: &str) {
+    let fill = f.vreg();
+    f.push(AddrFunc(fill, fill_name.into()));
+    f.push(Call(None, "rt_copy_push".into(), vec![ctx, orig, copy, fill]));
+}
+
+/// Name of `copy#<t>(x, ctx) -> copy` (generated on first use), which allocates a shell for `x` and
+/// pushes `copy_fill#<t>` onto the worklist in `ctx` so arbitrary-depth graphs copy with O(1) stack.
 fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     let name = format!("copy#{t:?}");
     if !out.copies.insert(name.clone()) { return name; }
-    let mut f = FnBuilder::new(&name, 3);
-    let (x, vis, weaks) = (f.param(0), f.param(1), f.param(2));
+    let fill_name = format!("copy_fill#{t:?}");
+    let mut f = FnBuilder::new(&name, 2);
+    let (x, ctx) = (f.param(0), f.param(1));
     let (imm, mortal, seen, fresh) = (f.block(), f.block(), f.block(), f.block());
     let (rc, zero) = (load(&mut f, x, 0), k(&mut f, 0));
     let c = f.vreg();
@@ -300,6 +308,7 @@ fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     f.switch_to(imm);
     f.push(Ret(Some(x)));
     f.switch_to(mortal);
+    let vis = load(&mut f, ctx, 0);
     let slot = call(&mut f, "rt_map_slot", vec![vis, x]);
     f.push(Branch(slot, seen, fresh));
     f.switch_to(seen);
@@ -307,37 +316,59 @@ fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     f.push(Call(None, "rt_inc".into(), vec![n]));
     f.push(Ret(Some(n)));
     f.switch_to(fresh);
+
+    let mut ff = FnBuilder::new(&fill_name, 3);
+    let (fx, fn_, fctx) = (ff.param(0), ff.param(1), ff.param(2));
     let resolve = |t| crate::types::resolve(prog, t).expect("checker resolved field types");
+    let mut need_fill = true;
     match t {
         Type::List(et) => {
             let (len, refs) = (load(&mut f, x, 16), k(&mut f, et.is_ref() as i64));
             let n = call(&mut f, "rt_list_new", vec![len, refs]);
             f.push(Call(None, "rt_map_insert".into(), vec![vis, x, n]));
-            count_loop(&mut f, len, 1, |f, i| {
-                let a = elem_at(f, x, i);
-                let e = load(f, a, 0);
-                let c = copy_val(f, prog, out, et, e, vis, weaks);
-                f.push(Call(None, "rt_list_push".into(), vec![n, c]));
-            });
+            let (push, done) = (f.block(), f.block());
+            f.push(Branch(len, push, done));
+            f.switch_to(push);
+            push_fill(&mut f, ctx, x, n, &fill_name);
+            f.push(Jump(done));
+            f.switch_to(done);
             f.push(Ret(Some(n)));
+
+            let flen = load(&mut ff, fx, 16);
+            count_loop(&mut ff, flen, 1, |ff, i| {
+                let a = elem_at(ff, fx, i);
+                let e = load(ff, a, 0);
+                let c = copy_val(ff, prog, out, et, e, fctx);
+                ff.push(Call(None, "rt_list_push".into(), vec![fn_, c]));
+            });
+            ff.push(Ret(None));
         }
         Type::Map(kt, vt) => {
             let flags = load(&mut f, x, 16);
             let n = call(&mut f, "rt_map_new", vec![flags]);
             f.push(Call(None, "rt_map_insert".into(), vec![vis, x, n]));
-            let keys = call(&mut f, "rt_map_keys", vec![x]); // in insertion order
-            let len = load(&mut f, keys, 16);
-            count_loop(&mut f, len, 1, |f, i| {
-                let a = elem_at(f, keys, i);
-                let key = load(f, a, 0);
-                let slot = call(f, "rt_map_slot", vec![x, key]);
-                let v = load(f, slot, 0);
-                let c = copy_val(f, prog, out, vt, v, vis, weaks);
-                if kt.is_ref() { f.push(Call(None, "rt_inc".into(), vec![key])); } // str keys are shared
-                f.push(Call(None, "rt_map_insert".into(), vec![n, key, c]));
-            });
-            f.push(Call(None, "rt_dec".into(), vec![keys]));
+            let len = load(&mut f, x, 24);
+            let (push, done) = (f.block(), f.block());
+            f.push(Branch(len, push, done));
+            f.switch_to(push);
+            push_fill(&mut f, ctx, x, n, &fill_name);
+            f.push(Jump(done));
+            f.switch_to(done);
             f.push(Ret(Some(n)));
+
+            let keys = call(&mut ff, "rt_map_keys", vec![fx]); // in insertion order
+            let klen = load(&mut ff, keys, 16);
+            count_loop(&mut ff, klen, 1, |ff, i| {
+                let a = elem_at(ff, keys, i);
+                let key = load(ff, a, 0);
+                let slot = call(ff, "rt_map_slot", vec![fx, key]);
+                let v = load(ff, slot, 0);
+                let kc = copy_val(ff, prog, out, kt, key, fctx);
+                let vc = copy_val(ff, prog, out, vt, v, fctx);
+                ff.push(Call(None, "rt_map_insert".into(), vec![fn_, kc, vc]));
+            });
+            ff.push(Call(None, "rt_dec".into(), vec![keys]));
+            ff.push(Ret(None));
         }
         Type::Struct(_) | Type::Error => {
             let fields: Vec<(Type, bool)> = match t {
@@ -345,19 +376,29 @@ fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
                 _ => vec![(Type::Str, false)], // the message
             };
             let n = copy_alloc(&mut f, x, vis, 16 + 8 * fields.len() as i64);
-            for (i, (ft, weak)) in fields.iter().enumerate() {
-                let off = 16 + 8 * i as i32;
-                let v = load(&mut f, x, off);
-                if *weak {
-                    let o = k(&mut f, off as i64);
-                    f.push(Call(None, "rt_weak_set".into(), vec![n, o, v])); // the original target for now
-                    for w in [n, o, v] { f.push(Call(None, "rt_list_push".into(), vec![weaks, w])); }
-                } else {
-                    let c = copy_val(&mut f, prog, out, ft, v, vis, weaks);
-                    f.push(Store(n, off, c));
-                }
+            need_fill = !fields.is_empty();
+            if need_fill {
+                push_fill(&mut f, ctx, x, n, &fill_name);
             }
             f.push(Ret(Some(n)));
+
+            if need_fill {
+                for (i, (ft, weak)) in fields.iter().enumerate() {
+                    let off = 16 + 8 * i as i32;
+                    let v = load(&mut ff, fx, off);
+                    if *weak {
+                        let o = k(&mut ff, off as i64);
+                        let weaks = load(&mut ff, fctx, 16);
+                        for w in [fn_, o, v] {
+                            ff.push(Call(None, "rt_list_push".into(), vec![weaks, w]));
+                        }
+                    } else {
+                        let c = copy_val(&mut ff, prog, out, ft, v, fctx);
+                        ff.push(Store(fn_, off, c));
+                    }
+                }
+                ff.push(Ret(None));
+            }
         }
         _ => {
             // Tagged objects: per variant, the payload field types.
@@ -369,6 +410,7 @@ fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
                 t => unreachable!("not deep-copied: {t:?}"),
             };
             let tag = load(&mut f, x, 16);
+            need_fill = variants.iter().any(|fts| !fts.is_empty());
             for (vi, fts) in variants.iter().enumerate() {
                 let (hit, next, kv) = (f.block(), f.block(), k(&mut f, vi as i64));
                 let c = f.vreg();
@@ -377,18 +419,39 @@ fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
                 f.switch_to(hit);
                 let n = copy_alloc(&mut f, x, vis, payload_off(fts.len()) as i64);
                 f.push(Store(n, 16, tag));
-                for (i, ft) in fts.iter().enumerate() {
-                    let v = load(&mut f, x, payload_off(i));
-                    let c = copy_val(&mut f, prog, out, ft, v, vis, weaks);
-                    f.push(Store(n, payload_off(i), c));
+                if !fts.is_empty() {
+                    push_fill(&mut f, ctx, x, n, &fill_name);
                 }
                 f.push(Ret(Some(n)));
                 f.switch_to(next);
             }
             f.push(Trap); // every tag is a variant: any other tag is a corrupt object
+
+            if need_fill {
+                let ftag = load(&mut ff, fx, 16);
+                for (vi, fts) in variants.iter().enumerate() {
+                    if fts.is_empty() { continue; }
+                    let (hit, next, kv) = (ff.block(), ff.block(), k(&mut ff, vi as i64));
+                    let c = ff.vreg();
+                    ff.push(Cmp(Cond::E, c, ftag, kv));
+                    ff.push(Branch(c, hit, next));
+                    ff.switch_to(hit);
+                    for (i, ft) in fts.iter().enumerate() {
+                        let v = load(&mut ff, fx, payload_off(i));
+                        let c = copy_val(&mut ff, prog, out, ft, v, fctx);
+                        ff.push(Store(fn_, payload_off(i), c));
+                    }
+                    ff.push(Ret(None));
+                    ff.switch_to(next);
+                }
+                ff.push(Trap);
+            }
         }
     }
     out.funcs.push(f.finish());
+    if need_fill {
+        out.funcs.push(ff.finish());
+    }
     name
 }
 

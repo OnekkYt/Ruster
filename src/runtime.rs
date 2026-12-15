@@ -549,35 +549,137 @@ pub(crate) fn elem_at(f: &mut FnBuilder, l: V, i: V) -> V {
     bin(f, BinOp::Add, buf, off)
 }
 
-/// rt_copy(x, copy_fn) -> deep copy of x (borrowed). `copy_fn(x, visited, weaks)` is the generated
-/// `copy#<type>` (see lower.rs): `visited` maps original addresses to their copies (raw, not owned), and
-/// `weaks` collects (copy, offset, original target) of each copied weak field, all pointing at the
-/// original target. Once everything is copied, a target that was copied too is swapped for its copy.
-fn rt_copy() -> Func {
-    let mut f = FnBuilder::new("rt_copy", 2);
+/// Worklist context for deep copying (32 bytes, `rt_mem_alloc`):
+/// `[0] vis` (`rt_map_new(0)`: orig addr -> copy addr), `[8] work` (plain list of triples `(orig, copy, fill_fn)`),
+/// `[16] weaks` (plain list of triples `(copy_obj, field_off, orig_target)`), `[24] cross_thread` (0 = local `copy`, 1 = thread transfer).
+fn rt_copy_begin() -> Func {
+    let mut f = FnBuilder::new("rt_copy_begin", 1);
+    let cross = f.param(0);
     let zero = k(&mut f, 0);
-    let vis = call(&mut f, "rt_map_new", vec![zero]); // int keys, plain values
+    let vis = call(&mut f, "rt_map_new", vec![zero]);
+    let work = call(&mut f, "rt_list_new", vec![zero, zero]);
     let weaks = call(&mut f, "rt_list_new", vec![zero, zero]);
-    let r = f.vreg();
-    f.push(CallInd(Some(r), f.param(1), vec![f.param(0), vis, weaks]));
-    let n = load(&mut f, weaks, 16);
-    count_loop(&mut f, n, 3, |f, i| {
+    let sz = k(&mut f, 32);
+    let ctx = call(&mut f, "rt_mem_alloc", vec![sz]);
+    f.push(Store(ctx, 0, vis));
+    f.push(Store(ctx, 8, work));
+    f.push(Store(ctx, 16, weaks));
+    f.push(Store(ctx, 24, cross));
+    f.push(Ret(Some(ctx)));
+    f.finish()
+}
+
+/// rt_copy_push(ctx, orig, copy, fill_fn): push one copy shell whose children still need filling.
+fn rt_copy_push() -> Func {
+    let mut f = FnBuilder::new("rt_copy_push", 4);
+    let (ctx, orig, copy, fill) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    let work = load(&mut f, ctx, 8);
+    for v in [orig, copy, fill] {
+        f.push(Call(None, "rt_list_push".into(), vec![work, v]));
+    }
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_copy_finish(ctx): drain the copy worklist iteratively, resolve recorded weak fields, and free `ctx`.
+/// For targets inside `vis`, weak fields re-point to the target's copy; for targets outside `vis`, local
+/// `copy` (`cross_thread == 0`) keeps the original target while cross-thread copy leaves the field `0` (`none`).
+fn rt_copy_finish() -> Func {
+    let mut f = FnBuilder::new("rt_copy_finish", 1);
+    let ctx = f.param(0);
+    let (vis, work, weaks, cross) = (load(&mut f, ctx, 0), load(&mut f, ctx, 8), load(&mut f, ctx, 16), load(&mut f, ctx, 24));
+    let (w_head, w_body, w_done) = (f.block(), f.block(), f.block());
+    let three = k(&mut f, 3);
+    f.push(Jump(w_head));
+    f.switch_to(w_head);
+    let wlen = load(&mut f, work, 16);
+    f.push(Branch(wlen, w_body, w_done));
+    f.switch_to(w_body);
+    let n = bin(&mut f, BinOp::Sub, wlen, three);
+    f.push(Store(work, 16, n));
+    let a = elem_at(&mut f, work, n);
+    let (orig, copy, fill) = (load(&mut f, a, 0), load(&mut f, a, 8), load(&mut f, a, 16));
+    f.push(CallInd(None, fill, vec![orig, copy, ctx]));
+    f.push(Jump(w_head));
+    f.switch_to(w_done);
+
+    let nw = load(&mut f, weaks, 16);
+    count_loop(&mut f, nw, 3, |f, i| {
         let a = elem_at(f, weaks, i);
         let (o, off, t) = (load(f, a, 0), load(f, a, 8), load(f, a, 16));
-        let (hit, miss) = (f.block(), f.block());
+        let (live, check_vis, hit, miss, local, next) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+        f.push(Branch(t, live, next));
+        f.switch_to(live);
         let slot = call(f, "rt_map_slot", vec![vis, t]);
+        f.push(Jump(check_vis));
+        f.switch_to(check_vis);
         f.push(Branch(slot, hit, miss));
         f.switch_to(hit);
         let c = load(f, slot, 0);
         f.push(Call(None, "rt_weak_set".into(), vec![o, off, c]));
-        f.push(Jump(miss));
+        f.push(Jump(next));
         f.switch_to(miss);
+        f.push(Branch(cross, next, local));
+        f.switch_to(local);
+        f.push(Call(None, "rt_weak_set".into(), vec![o, off, t]));
+        f.push(Jump(next));
+        f.switch_to(next);
     });
-    f.push(Call(None, "rt_dec".into(), vec![vis]));
-    f.push(Call(None, "rt_dec".into(), vec![weaks]));
+    for obj in [vis, work, weaks] {
+        f.push(Call(None, "rt_dec".into(), vec![obj]));
+    }
+    f.push(Call(None, "rt_mem_free".into(), vec![ctx]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_copy_str(s, ctx) -> owned str for a copied slot: shares `s` for local `copy` (or immortal rodata);
+/// clones mortal heap strings (deduplicated via `vis`) when `cross_thread != 0`.
+fn rt_copy_str() -> Func {
+    let mut f = FnBuilder::new("rt_copy_str", 2);
+    let (s, ctx) = (f.param(0), f.param(1));
+    let (share, clone, mortal, seen, fresh) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    let cross = load(&mut f, ctx, 24);
+    f.push(Branch(cross, clone, share));
+    f.switch_to(share);
+    f.push(Call(None, "rt_inc".into(), vec![s]));
+    f.push(Ret(Some(s)));
+    f.switch_to(clone);
+    let (rc, zero) = (load(&mut f, s, 0), k(&mut f, 0));
+    let imm = cmp(&mut f, Cond::L, rc, zero);
+    f.push(Branch(imm, share, mortal));
+    f.switch_to(mortal);
+    let vis = load(&mut f, ctx, 0);
+    let slot = call(&mut f, "rt_map_slot", vec![vis, s]);
+    f.push(Branch(slot, seen, fresh));
+    f.switch_to(seen);
+    let c = load(&mut f, slot, 0);
+    f.push(Call(None, "rt_inc".into(), vec![c]));
+    f.push(Ret(Some(c)));
+    f.switch_to(fresh);
+    let len = load(&mut f, s, 16);
+    let n = str_new(&mut f, len);
+    let (dst, src) = (bytes(&mut f, n), bytes(&mut f, s));
+    f.push(Call(None, "rt_memcpy".into(), vec![dst, src, len]));
+    f.push(Call(None, "rt_map_insert".into(), vec![vis, s, n]));
+    f.push(Ret(Some(n)));
+    f.finish()
+}
+
+fn copy_entry(name: &str, cross: i64) -> Func {
+    let mut f = FnBuilder::new(name, 2);
+    let flag = k(&mut f, cross);
+    let ctx = call(&mut f, "rt_copy_begin", vec![flag]);
+    let r = f.vreg();
+    f.push(CallInd(Some(r), f.param(1), vec![f.param(0), ctx]));
+    f.push(Call(None, "rt_copy_finish".into(), vec![ctx]));
     f.push(Ret(Some(r)));
     f.finish()
 }
+
+/// rt_copy(x, stub_fn) -> local deep copy of `x` (borrowed); `rt_send_copy` -> isolated cross-thread deep copy.
+fn rt_copy() -> Func { copy_entry("rt_copy", 0) }
+fn rt_send_copy() -> Func { copy_entry("rt_send_copy", 1) }
 
 // ---- strings: header, [16] len, [24..] bytes ----
 
@@ -1531,7 +1633,8 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
     m.funcs.extend([
         start, rt_oom(win_gui), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(win_gui),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
-        rt_weak_set(), rt_weak_dec(), rt_weak_get(), rt_copy(),
+        rt_weak_set(), rt_weak_dec(), rt_weak_get(),
+        rt_copy_begin(), rt_copy_push(), rt_copy_finish(), rt_copy_str(), rt_copy(), rt_send_copy(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(), rt_drop_payload(), drop_slot16("rt_error_drop"), drop_slot16("rt_box_drop_ref"),

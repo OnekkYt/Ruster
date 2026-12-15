@@ -668,6 +668,119 @@ mod ir_tests {
         let (code, _, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
     }
+
+    #[test]
+    fn send_copy_clones_strings_and_clears_external_weaks() {
+        let dir = std::env::temp_dir().join(format!("ruster_send_copy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sc.rus");
+        std::fs::write(&src, concat!(
+            "struct Box:\n",
+            "    s: str\n",
+            "    lit: str\n",
+            "    m: map[str, str]\n",
+            "    child: Box?\n",
+            "    weak inner: Box\n",
+            "    weak ext: Box\n\n",
+            "fn make_ext() -> Box:\n",
+            "    return Box(s: \"x\" + \"y\", lit: \"ext\", m: {\"a\": \"b\"}, child: none, inner: none, ext: none)\n\n",
+            "fn make_graph(ext: Box) -> Box:\n",
+            "    let ms = \"he\" + \"llo\"\n",
+            "    let mk = \"k\" + \"1\"\n",
+            "    let mv = \"v\" + \"1\"\n",
+            "    let a = Box(s: ms, lit: \"lit\", m: {mk: mv}, child: none, inner: none, ext: none)\n",
+            "    let c = Box(s: ms, lit: \"lit\", m: {\"p\": \"q\"}, child: none, inner: a, ext: ext)\n",
+            "    a.child = c\n",
+            "    return a\n\n",
+            "fn main():\n",
+            "    let e = make_ext()\n",
+            "    let g = make_graph(e)\n",
+            "    let g2 = copy(g)\n",
+        )).unwrap();
+        let (prog, files) = ruster::modules::load(&src).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        ruster::types::check(&prog).unwrap();
+        let mut m = ruster::lower::lower(&prog, &files, true, codegen::Target::Linux);
+        m.funcs.retain(|f| f.name != "u_main");
+
+        let mut f = FnBuilder::new("u_main", 0);
+        let (zero, c32, stub, ext, orig, copy) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());
+        f.push(Const(zero, 0));
+        f.push(Const(c32, 32));
+        f.push(AddrFunc(stub, "copy#Struct(0)".into()));
+        f.push(Call(Some(ext), "u_make_ext".into(), vec![]));
+        f.push(Call(None, "rt_inc".into(), vec![ext]));
+        f.push(Call(Some(orig), "u_make_graph".into(), vec![ext]));
+        let (w0, wc_before) = (f.vreg(), f.vreg());
+        f.push(Load(w0, ext, 8));
+        f.push(Bin(ruster::ir::BinOp::Shr, wc_before, w0, c32));
+        f.push(Call(Some(copy), "rt_send_copy".into(), vec![orig, stub]));
+        let (w1, wc_after) = (f.vreg(), f.vreg());
+        f.push(Load(w1, ext, 8));
+        f.push(Bin(ruster::ir::BinOp::Shr, wc_after, w1, c32));
+
+        let (s1, s2, l1, l2) = (f.vreg(), f.vreg(), f.vreg(), f.vreg());
+        f.push(Load(s1, orig, 16));
+        f.push(Load(s2, copy, 16));
+        f.push(Load(l1, orig, 24));
+        f.push(Load(l2, copy, 24));
+
+        let (opt, kid2, s3, inner, ext_f) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());
+        f.push(Load(opt, copy, 40));
+        f.push(Load(kid2, opt, 24));
+        f.push(Load(s3, kid2, 16));
+        f.push(Load(inner, kid2, 48));
+        f.push(Load(ext_f, kid2, 56));
+
+        let (m1, m2, keys1, keys2, buf1, buf2, k1, k2, slot1, slot2, v1, v2) = (
+            f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(),
+            f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(),
+        );
+        f.push(Load(m1, orig, 32));
+        f.push(Load(m2, copy, 32));
+        f.push(Call(Some(keys1), "rt_map_keys".into(), vec![m1]));
+        f.push(Call(Some(keys2), "rt_map_keys".into(), vec![m2]));
+        f.push(Load(buf1, keys1, 32));
+        f.push(Load(buf2, keys2, 32));
+        f.push(Load(k1, buf1, 0));
+        f.push(Load(k2, buf2, 0));
+        f.push(Call(Some(slot1), "rt_map_slot".into(), vec![m1, k1]));
+        f.push(Call(Some(slot2), "rt_map_slot".into(), vec![m2, k2]));
+        f.push(Load(v1, slot1, 0));
+        f.push(Load(v2, slot2, 0));
+
+        let cmp_print = |f: &mut FnBuilder, cond, a, b| {
+            let r = f.vreg();
+            f.push(Cmp(cond, r, a, b));
+            f.push(Call(None, "rt_print_int".into(), vec![r]));
+        };
+        let (eq_s, eq_k, eq_v) = (f.vreg(), f.vreg(), f.vreg());
+        cmp_print(&mut f, Cond::E, wc_before, wc_after);
+        cmp_print(&mut f, Cond::Ne, s1, s2);
+        f.push(Call(Some(eq_s), "rt_str_eq".into(), vec![s1, s2]));
+        f.push(Call(None, "rt_print_int".into(), vec![eq_s]));
+        cmp_print(&mut f, Cond::E, l1, l2);
+        cmp_print(&mut f, Cond::E, s2, s3);
+        cmp_print(&mut f, Cond::E, inner, copy);
+        cmp_print(&mut f, Cond::E, ext_f, zero);
+        cmp_print(&mut f, Cond::Ne, k1, k2);
+        f.push(Call(Some(eq_k), "rt_str_eq".into(), vec![k1, k2]));
+        f.push(Call(None, "rt_print_int".into(), vec![eq_k]));
+        cmp_print(&mut f, Cond::Ne, v1, v2);
+        f.push(Call(Some(eq_v), "rt_str_eq".into(), vec![v1, v2]));
+        f.push(Call(None, "rt_print_int".into(), vec![eq_v]));
+
+        for v in [keys1, keys2, copy, orig, ext] {
+            f.push(Call(None, "rt_dec".into(), vec![v]));
+        }
+        f.push(Ret(None));
+        m.funcs.push(f.finish());
+
+        let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(String::from_utf8_lossy(&out), "1\n".repeat(11));
+    }
 }
 
 /// Windows output: no Windows here, so each `.exe` is checked by a strict PE walk in Rust and by `objdump`.
