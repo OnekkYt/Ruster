@@ -62,8 +62,30 @@ pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> { compile_ima
 
 /// `gui`: on Windows, a GUI image (subsystem 2 and the manifest); on Linux, a dynamic ELF for programs that use `ui`.
 pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<u8> {
-    let Code { code, func_off, data, imports, sysv_imports } = generate(m);
+    let Code { code, func_off, data, imports, mut sysv_imports } = generate(m);
     let mut a = Asm { code };
+    let main_off = *func_off.get(entry).unwrap_or_else(|| panic!("unknown entry function `{entry}`"));
+    let entry_off = if target == Target::Linux && gui {
+        let ef = m.funcs.iter().find(|f| f.name == entry).unwrap();
+        assert_eq!(ef.abi, Abi::SysV, "dynamic Linux entry `{entry}` must use Abi::SysV (compiler bug)");
+        let start = a.code.len();
+        a.xor_rr(Rbp, Rbp);
+        a.mov_rr(R9, Rdx);
+        a.pop(Rsi);
+        a.mov_rr(Rdx, Rsp);
+        a.and_ri32(Rsp, -16);
+        a.push(Rax);
+        a.push(Rsp);
+        a.xor_rr(R8, R8);
+        a.xor_rr(Rcx, Rcx);
+        let main_at = a.lea_rip(Rdi);
+        a.patch_rel32(main_at, main_off);
+        sysv_imports.push((a.call_rip_mem(), "libc.so.6", "__libc_start_main"));
+        a.ud2();
+        start
+    } else {
+        main_off
+    };
     let code_len = a.code.len();
 
     // rodata items 16-aligned, data items 8-aligned; sym -> offset within its section
@@ -88,12 +110,24 @@ pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<
             None => dlls.push((dll, vec![s])),
         }
     }
+    // Dynamic Linux libraries and symbols in first-use order
+    let mut libs: Vec<&str> = vec![];
+    let mut syms: Vec<&str> = vec![];
+    for &(_, lib, s) in &sysv_imports {
+        if !libs.contains(&lib) { libs.push(lib); }
+        if !syms.contains(&s) { syms.push(s); }
+    }
     // Both images load at a fixed address, so absolute and rip-relative targets come from the same VAs.
-    let (code_va, ro_va, data_va, pl) = match target {
+    let (code_va, ro_va, data_va, dl, pl) = match target {
         Target::Linux => {
             assert!(imports.is_empty(), "CallImport on the Linux target (compiler bug)");
             assert!(gui || sysv_imports.is_empty(), "CallSysV on a static Linux image (compiler bug)");
-            (elf::CODE_VADDR, elf::rodata_vaddr(code_len), elf::data_vaddr(code_len, rodata.len()), None)
+            if gui {
+                let dl = elf::dynamic_layout(code_len, rodata.len(), &libs, &syms);
+                (elf::CODE_VADDR, dl.rodata_vaddr, dl.data_vaddr, Some(dl), None)
+            } else {
+                (elf::CODE_VADDR, elf::rodata_vaddr(code_len), elf::data_vaddr(code_len, rodata.len()), None, None)
+            }
         }
         Target::Windows => {
             assert!(sysv_imports.is_empty(), "CallSysV on the Windows target (compiler bug)");
@@ -101,7 +135,7 @@ pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<
             assert!(!syscall, "Syscall on the Windows target (compiler bug)");
             let l = pe::layout(code_len, rodata.len(), &dlls);
             let va = |rva: u32| pe::IMAGE_BASE + rva as u64;
-            (va(pe::TEXT_RVA), va(l.rodata_rva), va(l.data_rva), Some(l))
+            (va(pe::TEXT_RVA), va(l.rodata_rva), va(l.data_rva), None, Some(l))
         }
     };
     // The object header packs a function address into 32 bits (runtime.rs `drop_addr`), so all code must sit below 4 GiB.
@@ -116,17 +150,22 @@ pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<
         let va = if is_data { data_va } else { ro_va } + off;
         a.patch_rel32(*at, (va - code_va) as usize);
     }
-    let e = *func_off.get(entry).unwrap_or_else(|| panic!("unknown entry function `{entry}`"));
     let Some(l) = pl else {
-        if gui { unimplemented!("dynamic ELF (task 2)"); }
-        return elf::write_static(&a.code, &rodata, data_size, e);
+        let Some(dl) = dl else {
+            return elf::write_static(&a.code, &rodata, data_size, entry_off);
+        };
+        for &(at, _, s) in &sysv_imports {
+            let j = syms.iter().position(|x| *x == s).unwrap();
+            a.patch_rel32(at, (dl.got[j] - elf::CODE_VADDR) as usize);
+        }
+        return elf::write_dynamic(&a.code, &rodata, data_size, entry_off, &libs, &syms);
     };
     for &(at, dll, s) in &imports {
         let i = dlls.iter().position(|(d, _)| *d == dll).unwrap();
         let j = dlls[i].1.iter().position(|x| *x == s).unwrap();
         a.patch_rel32(at, (l.iat[i][j] - pe::TEXT_RVA) as usize);
     }
-    pe::write(&a.code, &rodata, data_size, e, &dlls, gui)
+    pe::write(&a.code, &rodata, data_size, entry_off, &dlls, gui)
 }
 
 const WIN64_ARGS: [Reg; 4] = [Rcx, Rdx, R8, R9];
