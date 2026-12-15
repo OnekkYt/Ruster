@@ -1,0 +1,25 @@
+use ui
+
+fn show(c: ui.Canvas, b: ui.Button, t: ui.TextBox):
+    c.on_draw(fn():
+        c.color(1, 2, 3)
+        c.line(0, 0, c.width(), c.height())
+        c.rect(1, 2, 3, 4)
+        c.fill_rect(1, 2, 3, 4)
+        c.text(5, 6, "x")
+    )
+    c.redraw()
+    b.click()
+    t.set_text(t.text())
+
+fn main():
+    let win = ui.window("Notes", 600, 400)
+    let box = win.textbox()
+    let save = win.button("Save")
+    save.on_click(fn():
+        ui.alert("Saved " + box.text().len().to_str() + " bytes")
+    )
+    show(win.canvas(), save, box)
+    win.set_title("t")
+    win.close()
+    win.run()

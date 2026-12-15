@@ -14,4 +14,6 @@ pub mod parser;
 pub mod pe;
 pub mod runtime;
 pub mod types;
+pub mod ui;
+pub mod ui_windows;
 pub mod x86;

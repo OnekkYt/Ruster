@@ -497,6 +497,20 @@ impl<'a> Cx<'a> {
         vs
     }
 
+    /// Call `rt_ui_*(args..., loc)`: args are borrowed, except a closure, which moves into the runtime.
+    fn ui_call(&mut self, rt: &str, parts: &[&Expr], e: &Expr) -> Option<V> {
+        let mut vs = self.vals(parts);
+        let loc = self.loc(e.line);
+        let dst = (ty(e) != Type::Void).then(|| self.f.vreg());
+        let mut call_args = vs.clone();
+        call_args.push(loc);
+        self.push(Call(dst, rt.into(), call_args));
+        for (v, p) in vs.drain(..).zip(parts) {
+            if vty(p).is_ref() && !matches!(vty(p), Type::Fn(..)) { self.dec(v); }
+        }
+        dst
+    }
+
     /// Call a runtime helper with borrowed args: the owned temps are released right after.
     fn call_rt(&mut self, name: &str, args: Vec<V>) -> V {
         let r = self.call(name, args.clone());
@@ -1197,6 +1211,17 @@ impl<'a> Cx<'a> {
                 let r = self.call("rt_copy", vec![x, code]);
                 self.dec(x);
                 r
+            }
+            ExprKind::Call { name, args } if crate::ui::signature(name).is_some() => {
+                let rt = format!("rt_{}", name.replace('.', "_"));
+                return self.ui_call(&rt, &args.iter().collect::<Vec<_>>(), e);
+            }
+            ExprKind::Method { recv, name, args } if matches!(ty(recv), Type::Ui(_)) => {
+                let Type::Ui(k) = ty(recv) else { unreachable!() };
+                let rt = crate::ui::method(k, name).expect("checker resolved ui method").2;
+                let mut parts = vec![&**recv];
+                parts.extend(args);
+                return self.ui_call(rt, &parts, e);
             }
             ExprKind::Call { name, args } if crate::fs::signature(name).is_some() => {
                 let vs = self.vals(&args.iter().collect::<Vec<_>>());

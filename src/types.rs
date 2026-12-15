@@ -19,12 +19,17 @@ pub enum Type {
     Error,
     /// A function value (closure object): params and return type (`Void` for none).
     Fn(Vec<Type>, Box<Type>),
+    /// A `ui` widget object (runtime-made, reference counted).
+    Ui(UiKind),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UiKind { Window, TextBox, Button, Canvas }
 
 impl Type {
     /// Heap (reference-counted) types.
     pub fn is_ref(&self) -> bool {
-        matches!(self, Type::Str | Type::List(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error | Type::Fn(..))
+        matches!(self, Type::Str | Type::List(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error | Type::Fn(..) | Type::Ui(_))
     }
 }
 
@@ -193,6 +198,7 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
             "error" => Ok(Type::Error),
+            _ if crate::ui::type_of(n).is_some() => Ok(crate::ui::type_of(n).unwrap()),
             _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct)
                 .or_else(|| prog.enums.iter().position(|e| &e.name == n).map(Type::Enum))
                 .ok_or_else(|| format!("unknown type '{}'", n)),
@@ -260,6 +266,7 @@ impl<'a> C<'a> {
             Type::Result(t) if **t == Type::Void => "!".into(),
             Type::Result(t) => format!("{}!", self.show(t)),
             Type::Error => "error".into(),
+            Type::Ui(k) => crate::ui::type_name(*k).into(),
             Type::Fn(ps, r) => {
                 let ps: Vec<String> = ps.iter().map(|p| self.show(p)).collect();
                 match &**r {
@@ -638,7 +645,7 @@ impl<'a> C<'a> {
                         Type::Void => return err(args[0].line, args[0].col, "cannot use a void value"),
                         t => t,
                     }
-                } else if let Some((ps, ret)) = crate::fs::signature(name) {
+                } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name)) {
                     self.args(&ps, args, l, c)?;
                     ret
                 } else if let Some((t, ..)) = self.lookup(name) {
@@ -730,6 +737,11 @@ impl<'a> C<'a> {
                         return err(l, c, format!("get on {} would nest an optional; use contains and [ ]", self.show(&tr)));
                     }
                     (Type::Map(k, v), "get") => { self.args(&[(**k).clone()], args, l, c)?; Type::Option(v.clone()) }
+                    (Type::Ui(k), _) if crate::ui::method(*k, m).is_some() => {
+                        let (ps, ret, _) = crate::ui::method(*k, m).unwrap();
+                        self.args(&ps, args, l, c)?;
+                        ret
+                    }
                     (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => return err(l, c, format!("no method '{}' on {}", name, self.show(&tr))),
                 }

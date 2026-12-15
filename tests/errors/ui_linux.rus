@@ -1,0 +1,5 @@
+# error: ui is not available on Linux yet (milestone 5)
+use ui
+
+fn main():
+    ui.alert("hi")

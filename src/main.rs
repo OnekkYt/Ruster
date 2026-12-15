@@ -3,8 +3,8 @@ use ruster::{codegen, error::CompileError, lower, modules, types};
 use std::process::exit;
 
 /// The checked program and its file names, or an error and the file it is in.
-fn front(file: &str) -> Result<(ruster::ast::Program, Vec<String>), (String, CompileError)> {
-    let (prog, files) = modules::load(std::path::Path::new(file))?;
+fn front(file: &str, target: Target) -> Result<(ruster::ast::Program, Vec<String>), (String, CompileError)> {
+    let (prog, files) = modules::load(std::path::Path::new(file), target)?;
     types::check(&prog).map_err(|(i, e)| (files[i].clone(), e))?;
     Ok((prog, files))
 }
@@ -62,7 +62,7 @@ fn real_main() {
         eprintln!("cannot run a {} program here; use build", if target == Target::Windows { "Windows" } else { "Linux" });
         exit(1);
     }
-    let (prog, files) = front(&file).unwrap_or_else(|(f, e)| {
+    let (prog, files) = front(&file, target).unwrap_or_else(|(f, e)| {
         match e.line {
             0 => eprintln!("{}: {}", f, e.msg), // not about a position, e.g. an unreadable file
             _ => eprintln!("{}:{}:{}: error: {}", f, e.line, e.col, e.msg),

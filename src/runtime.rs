@@ -1510,7 +1510,10 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target) {
     crate::fs::add_fs_runtime(m);
     match target {
         Target::Linux => crate::os_linux::add_os_linux(m),
-        Target::Windows => crate::os_windows::add_os_windows(m),
+        Target::Windows => {
+            crate::os_windows::add_os_windows(m);
+            crate::ui_windows::add_ui_windows(m);
+        }
     }
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
     m.rodata.push(("opt_none".into(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));

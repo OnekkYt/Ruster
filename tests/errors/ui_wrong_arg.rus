@@ -1,0 +1,8 @@
+# target: windows
+# error: expected str, found int
+use ui
+
+fn main():
+    let win = ui.window("a", 100, 100)
+    let box = win.textbox()
+    box.set_text(5)

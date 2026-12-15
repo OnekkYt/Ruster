@@ -1,0 +1,7 @@
+# target: windows
+# error: no method 'foo' on ui.Window
+use ui
+
+fn main():
+    let win = ui.window("a", 100, 100)
+    win.foo()

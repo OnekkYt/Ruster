@@ -2,17 +2,18 @@
 //! Module `m`'s items are renamed `m.<item>`; the parser already qualifies `m.x` written by an importer.
 use crate::ast::*;
 use crate::error::CompileError;
+use crate::codegen::Target;
 use crate::lexer::{self, Token};
 use crate::parser;
 use std::collections::HashSet;
 use std::path::Path;
 
 /// Std modules: no file; the checker provides their functions.
-pub const STD: &[&str] = &["fs", "io"];
+pub const STD: &[&str] = &["fs", "io", "ui"];
 
 /// Parse `entry` and each used file once (cycles allowed) and merge them. Returns the program and the
 /// file names (index = `file` of a declaration; 0 = the entry), or a compile error and its file.
-pub fn load(entry: &Path) -> Result<(Program, Vec<String>), (String, CompileError)> {
+pub fn load(entry: &Path, target: Target) -> Result<(Program, Vec<String>), (String, CompileError)> {
     let dir = entry.parent().unwrap_or(Path::new(""));
     // Per file: module name ("" for the entry), path, tokens, uses.
     let (mut names, mut paths) = (vec![String::new()], vec![entry.to_string_lossy().into_owned()]);
@@ -25,6 +26,10 @@ pub fn load(entry: &Path) -> Result<(Program, Vec<String>), (String, CompileErro
         let toks = lexer::lex(src.strip_prefix('\u{feff}').unwrap_or(&src)).map_err(fail)?; // BOM from Windows editors
         let uses = parser::uses(&toks).map_err(fail)?;
         for (u, line, col) in &uses {
+            if u == "ui" && target == Target::Linux {
+                let msg = "ui is not available on Linux yet (milestone 5)".to_string();
+                return Err(fail(CompileError { line: *line, col: *col, msg }));
+            }
             if STD.contains(&u.as_str()) || names.contains(u) {
                 continue;
             }

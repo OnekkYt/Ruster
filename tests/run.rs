@@ -56,7 +56,8 @@ fn unique_out(src: &Path) -> PathBuf {
 /// Compile `path`; returns (exit code, stderr).
 fn compile(path: &Path) -> (i32, String) {
     let out = unique_out(path);
-    let r = ruster(&["build", path.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    let target = header(path, "target").unwrap_or_else(|| if cfg!(windows) { "windows" } else { "linux" }.into());
+    let r = ruster(&["build", "--target", &target, path.to_str().unwrap(), "-o", out.to_str().unwrap()]);
     let _ = std::fs::remove_file(&out);
     (r.status.code().unwrap_or(-1), String::from_utf8_lossy(&r.stderr).into_owned())
 }
@@ -863,6 +864,14 @@ mod pe_tests {
             assert!(x.contains("file format pei-x86-64"), "{}: {x}", p.display());
             assert!(import_calls_aligned(&d) > 0, "{}", p.display());
         }
+    }
+
+    /// The `ui` example builds for Windows (stub runtime for now); console-only programs keep their imports.
+    #[test]
+    fn ui_example_builds_for_windows() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/notes.rus");
+        let pe = parse(build_windows(&p));
+        assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"));
     }
 
     fn import_names(p: &str) -> Vec<String> {
