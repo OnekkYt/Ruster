@@ -589,6 +589,37 @@ mod ir_tests {
         assert_eq!(String::from_utf8_lossy(&out), want);
     }
 
+    /// `ui_widen(dst, src, n)` (target-independent IR; the leak box's text), run on Linux: ASCII to UTF-16LE, returns
+    /// the end, so pieces append.
+    #[test]
+    fn widen_ascii() {
+        let mut m = module(vec![]);
+        m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
+        m.rodata.push(("a".into(), b"leak: ".to_vec()));
+        m.rodata.push(("b".into(), b"12 objects".to_vec()));
+        let mut f = FnBuilder::new("u_main", 0);
+        let (buf, a, b, na, nb, end, len, out, two) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());
+        f.push(AddrData(buf, "numbuf".into())); // 40 zeroed bytes, room for 20 units
+        f.push(AddrData(a, "a".into()));
+        f.push(AddrData(b, "b".into()));
+        f.push(Const(na, 6));
+        f.push(Const(nb, 10));
+        f.push(Call(Some(end), "ui_widen".into(), vec![buf, a, na]));
+        f.push(Call(Some(end), "ui_widen".into(), vec![end, b, nb]));
+        f.push(Bin(ruster::ir::BinOp::Sub, len, end, buf));
+        f.push(Const(two, 2));
+        f.push(Bin(ruster::ir::BinOp::Add, len, len, two)); // and the zero unit after it
+        f.push(Const(out, 1));
+        f.push(Call(None, "os_write".into(), vec![out, buf, len]));
+        f.push(Ret(None));
+        m.funcs.push(f.finish());
+        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false);
+        ruster::ui_windows::add_portable_helpers(&mut m);
+        let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(out, "leak: 12 objects\0".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+    }
+
     #[test]
     fn leak_check_reports_unfreed_object() {
         let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &[]), "_start", codegen::Target::Linux));

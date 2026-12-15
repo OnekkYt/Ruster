@@ -230,11 +230,14 @@ pub(crate) fn alloc_or_oom(f: &mut FnBuilder, len: V) -> V {
     r
 }
 
-/// `panic: out of memory` on stderr, exit 101 (no source location, like stack overflow).
-fn rt_oom() -> Func {
+/// `panic: out of memory` on stderr, exit 101 (no source location, like stack overflow). `gui`: also in a message box.
+fn rt_oom(gui: bool) -> Func {
     let mut f = FnBuilder::new("rt_oom", 0);
     let (fd, p) = (k(&mut f, 2), data(&mut f, "msg_oom"));
     f.push(Call(None, "rt_write".into(), vec![fd, p]));
+    if gui {
+        f.push(Call(None, "ui_oom_box".into(), vec![]));
+    }
     exit_group(&mut f, 101);
     f.push(Ret(None));
     f.finish()
@@ -1495,6 +1498,9 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
         s.push(Call(None, "rt_write".into(), vec![fd, pre]));
         s.push(Call(None, "rt_write_int".into(), vec![fd, n, zero]));
         s.push(Call(None, "rt_write".into(), vec![fd, post]));
+        if gui {
+            s.push(Call(None, "ui_leak_box".into(), vec![n])); // GUI programs have no console
+        }
         exit_group(&mut s, 102);
         s.push(Ret(None));
         s.switch_to(ok);
@@ -1507,6 +1513,8 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
             s.switch_to(gdi_leak);
             let (fd, msg) = (k(&mut s, 2), data(&mut s, "leak_gdi"));
             s.push(Call(None, "rt_write".into(), vec![fd, msg]));
+            let gdi = k(&mut s, -1);
+            s.push(Call(None, "ui_leak_box".into(), vec![gdi]));
             exit_group(&mut s, 102);
             s.push(Ret(None));
             s.switch_to(ok);
@@ -1515,7 +1523,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
     exit_group(&mut s, 0);
     s.push(Ret(None)); // unreachable: exit_group never returns
     m.funcs.extend([
-        s.finish(), rt_oom(), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(gui),
+        s.finish(), rt_oom(gui), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(gui),
         rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
         rt_weak_set(), rt_weak_dec(), rt_weak_get(), rt_copy(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),

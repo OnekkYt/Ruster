@@ -442,10 +442,10 @@ fn ui_crlf_to_lf() -> Func {
     f.finish()
 }
 
-/// The target-independent helpers: the text box's line endings and the canvas's unit scaling (also run by the
-/// Linux unit tests).
+/// The target-independent helpers: the text box's line endings, the canvas's unit scaling and the leak box's
+/// widening (also run by the Linux unit tests).
 pub fn add_portable_helpers(m: &mut Module) {
-    m.funcs.extend([ui_cstr(), ui_crlf_to_lf(), ui_scale()]);
+    m.funcs.extend([ui_cstr(), ui_crlf_to_lf(), ui_scale(), ui_widen()]);
 }
 
 /// ui_panic_box(name, line, msg): rt_panic's `panic at <name>:<line>: <msg>` in an error message box (title
@@ -483,6 +483,89 @@ fn ui_panic_box() -> Func {
     let (zero, title, icon) = (k(&mut f, 0), data(&mut f, "ui_panic_title"), k(&mut f, 0x2010)); // MB_OK | MB_ICONERROR | MB_TASKMODAL
     f.push(CallImport(None, USER32, "MessageBoxW", vec![zero, text, title, icon]));
     f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_final_box(text, title, flags): a message box shown just before the process exits (out of memory, a leak
+/// report). Allocates nothing; from now on the window procedures run no Ruster code (as after a panic), and a pending
+/// WM_QUIT (from a window closed before run() ended) is removed first so the box stays up.
+fn ui_final_box() -> Func {
+    let mut f = FnBuilder::new("ui_final_box", 3);
+    let (text, title, flags) = (f.param(0), f.param(1), f.param(2));
+    let (panicking, one, zero) = (data(&mut f, "ui_panicking"), k(&mut f, 1), k(&mut f, 0));
+    f.push(Store(panicking, 0, one));
+    let (buf, quit) = (data(&mut f, "ui_final_msg"), k(&mut f, WM_QUIT)); // written, never read
+    f.push(CallImport(None, USER32, "PeekMessageW", vec![buf, zero, quit, quit, one])); // PM_REMOVE
+    f.push(CallImport(None, USER32, "MessageBoxW", vec![zero, text, title, flags]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_oom_box(): `Ruster: out of memory` in an error box.
+fn ui_oom_box() -> Func {
+    let mut f = FnBuilder::new("ui_oom_box", 0);
+    let (text, title, flags) = (data(&mut f, "ui_oom_text"), data(&mut f, "ui_panic_title"), k(&mut f, 0x2010)); // MB_ICONERROR | MB_TASKMODAL
+    f.push(Call(None, "ui_final_box".into(), vec![text, title, flags]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_leak_box(n): --leak-check's report in a warning box (title `Ruster leak check`): `leak: <n> objects`, or
+/// `leak: gdi objects` for n = -1. The text is widened from ASCII into a static buffer.
+fn ui_leak_box() -> Func {
+    let mut f = FnBuilder::new("ui_leak_box", 1);
+    let n = f.param(0);
+    let (text, zero, eight) = (f.vreg(), k(&mut f, 0), k(&mut f, 8));
+    let (gdi, count, show) = (f.block(), f.block(), f.block());
+    let below = cmp(&mut f, Cond::L, n, zero);
+    f.push(Branch(below, gdi, count));
+    f.switch_to(gdi);
+    let g = data(&mut f, "ui_leak_gdi_text");
+    f.push(Copy(text, g));
+    f.push(Jump(show));
+    f.switch_to(count);
+    let pos = call(&mut f, "rt_fmt_int", vec![n]);
+    let (nb, c32) = (data(&mut f, "numbuf"), k(&mut f, 32));
+    let end = bin(&mut f, BinOp::Add, nb, c32); // rt_fmt_int's digits end at numbuf + 32
+    let digits = bin(&mut f, BinOp::Sub, end, pos);
+    let (pre, post) = (data(&mut f, "leak_pre"), data(&mut f, "leak_post"));
+    let mut pieces = vec![];
+    for p in [pre, post] {
+        pieces.push((bin(&mut f, BinOp::Add, p, eight), load(&mut f, p, 0))); // length-prefixed
+    }
+    pieces.insert(1, (pos, digits));
+    let one = k(&mut f, 1);
+    pieces[2].1 = bin(&mut f, BinOp::Sub, pieces[2].1, one); // not the newline
+    let (buf, o) = (data(&mut f, "ui_leak_text"), f.vreg());
+    f.push(Copy(text, buf));
+    f.push(Copy(o, buf));
+    for (src, len) in pieces {
+        f.push(Call(Some(o), "ui_widen".into(), vec![o, src, len]));
+    }
+    f.push(Store8(o, 0, zero)); // the NUL
+    f.push(Store8(o, 1, zero));
+    f.push(Jump(show));
+    f.switch_to(show);
+    let (title, flags) = (data(&mut f, "ui_leak_title"), k(&mut f, 0x2030)); // MB_ICONWARNING | MB_TASKMODAL
+    f.push(Call(None, "ui_final_box".into(), vec![text, title, flags]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_widen(dst, src, n) -> dst + 2n: the n ASCII bytes at src as UTF-16 units at dst. Target-independent IR.
+fn ui_widen() -> Func {
+    let mut f = FnBuilder::new("ui_widen", 3);
+    let (dst, src, n) = (f.param(0), f.param(1), f.param(2));
+    let (o, zero, two) = (f.vreg(), k(&mut f, 0), k(&mut f, 2));
+    f.push(Copy(o, dst));
+    count_loop(&mut f, n, 1, |f, i| {
+        let (at, b) = (bin(f, BinOp::Add, src, i), f.vreg());
+        f.push(Load8(b, at, 0));
+        f.push(Store8(o, 0, b));
+        f.push(Store8(o, 1, zero));
+        f.push(Bin(BinOp::Add, o, o, two));
+    });
+    f.push(Ret(Some(o)));
     f.finish()
 }
 
@@ -1164,7 +1247,7 @@ fn ui_wndproc() -> Func {
 
 pub fn add_ui_windows(m: &mut Module, leak_check: bool) {
     m.funcs.extend([rt_ui_window(), ui_window_drop(), ui_check_open(), ui_focus_text(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
-        rt_ui_alert(), ui_drop_quit(), ui_wstr(), ui_panic_box(), ui_layout(), ui_wndproc(),
+        rt_ui_alert(), ui_drop_quit(), ui_wstr(), ui_panic_box(), ui_final_box(), ui_oom_box(), ui_leak_box(), ui_layout(), ui_wndproc(),
         ui_widget(), ui_widget_drop(), rt_ui_textbox(), rt_ui_button(), rt_ui_on_click(), rt_ui_click(), rt_ui_text(),
         rt_ui_set_text(), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(), rt_ui_extent("rt_ui_width", 0),
         rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(), rt_ui_line(), rt_ui_rect(),
@@ -1175,11 +1258,12 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool) {
         m.rodata.push((n.into(), lp(s.as_bytes())));
     }
     for (n, s) in [(CLASS_NAME, "RusterWindow"), ("ui_alert_title", "Ruster"), ("ui_panic_title", "Ruster panic"),
-        ("ui_edit_class", "EDIT"), ("ui_button_class", "BUTTON"), (CANVAS_CLASS, "RusterCanvas")] {
+        ("ui_edit_class", "EDIT"), ("ui_button_class", "BUTTON"), (CANVAS_CLASS, "RusterCanvas"),
+        ("ui_oom_text", "Ruster: out of memory"), ("ui_leak_title", "Ruster leak check"), ("ui_leak_gdi_text", "leak: gdi objects")] {
         m.rodata.push((n.into(), wide(s)));
     }
     for (n, size) in [("ui_window_made", 8), ("ui_window", 8), ("ui_panicking", 8), ("ui_painting", 8), ("ui_wndclass", WC_SIZE),
-        ("ui_rect", RECT_SIZE)] {
+        ("ui_rect", RECT_SIZE), ("ui_final_msg", MSG_SIZE), ("ui_leak_text", 128)] {
         m.data.push((n.into(), size as u64));
     }
     if leak_check {
@@ -1425,6 +1509,31 @@ mod tests {
         assert_eq!(import_args("ui_wndproc", "GetNextDlgTabItem").len(), 1);
         let c = consts("ui_wndproc");
         assert!(c.values().any(|&v| v == WM_ACTIVATE) && c.values().any(|&v| v == WM_NEXTDLGCTL));
+    }
+
+    /// GUI programs have no console: out of memory and a --leak-check report also show a message box, through
+    /// ui_final_box, which allocates nothing (out of memory) and stops Ruster code running from the window procedures
+    /// while the box is up.
+    #[test]
+    fn oom_and_leaks_show_a_box_in_gui_programs() {
+        for gui in [false, true] {
+            let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
+            crate::runtime::add_runtime(&mut m, true, Target::Windows, gui);
+            assert_eq!(calls(&m, "rt_oom", "ui_oom_box"), gui);
+            let start = m.funcs.iter().find(|f| f.name == "_start").unwrap();
+            let boxes = start.blocks.iter().flatten().filter(|i| matches!(i, Call(_, n, _) if n == "ui_leak_box")).count();
+            assert_eq!(boxes, if gui { 2 } else { 0 }, "object and GDI leaks");
+            if !gui { continue }
+            for name in ["ui_oom_box", "ui_leak_box", "ui_final_box"] {
+                assert!(!calls(&m, name, "rt_mem_alloc") && !calls(&m, name, "ui_drop_quit"), "{name} allocates");
+            }
+            assert!(calls(&m, "ui_oom_box", "ui_final_box") && calls(&m, "ui_leak_box", "ui_final_box"));
+            let f = m.funcs.iter().find(|f| f.name == "ui_final_box").unwrap();
+            let ins: Vec<&crate::ir::Inst> = f.blocks.iter().flatten().collect();
+            let flag = ins.iter().position(|i| matches!(i, Store(..))).unwrap();
+            let shown = ins.iter().position(|i| matches!(i, CallImport(_, _, "MessageBoxW", _))).unwrap();
+            assert!(flag < shown);
+        }
     }
 
     /// Only GUI programs get the window runtime, and their panics also show a message box.
