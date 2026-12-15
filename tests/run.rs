@@ -1492,3 +1492,204 @@ mod dyn_elf_tests {
     }
 }
 
+mod linux_ui_tests {
+    use ruster::codegen::{self, Target};
+    use ruster::ir::{Abi, FnBuilder, Inst::*, Module, V};
+    use ruster::x86::Cond;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+    use std::sync::Mutex;
+
+    static XVFB_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!("ruster_gtk_{}_{}_{}", tag, std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn build_linux_ui(src: &Path, leak_check: bool) -> Vec<u8> {
+        let (prog, files) = ruster::modules::load(src, Target::Windows).unwrap_or_else(|(f, e)| panic!("{f}:{}:{}: {}", e.line, e.col, e.msg));
+        ruster::types::check(&prog).unwrap_or_else(|(i, e)| panic!("{}:{}:{}: {}", files[i], e.line, e.col, e.msg));
+        let m = ruster::lower::lower(&prog, &files, leak_check, Target::Linux);
+        codegen::compile_image(&m, "_start", Target::Linux, true)
+    }
+
+    fn run_xvfb(bin: &[u8], dir: &Path) -> Output {
+        let app = dir.join("app");
+        let err_path = dir.join("__stderr.txt");
+        std::fs::write(&app, bin).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _guard = XVFB_LOCK.lock().unwrap();
+        let mut out = Command::new("xvfb-run")
+            .args(["-a", "sh", "-c", "./app 2>__stderr.txt"])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        if let Ok(err) = std::fs::read(&err_path) {
+            out.stderr = err;
+            let _ = std::fs::remove_file(&err_path);
+        }
+        out
+    }
+
+    fn run_winpack_self_test(name: &str) -> (Output, String) {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack").join(format!("{name}.rus"));
+        let bin = build_linux_ui(&src, true);
+        let dir = temp_dir(name);
+        let out = run_xvfb(&bin, &dir);
+        let txt = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out, txt)
+    }
+
+    #[test]
+    fn linux_ui_click() {
+        let (out, txt) = run_winpack_self_test("ui_click");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_reentry() {
+        let (out, txt) = run_winpack_self_test("ui_reentry");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_text() {
+        let (out, txt) = run_winpack_self_test("ui_text");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_closed() {
+        let (out, _) = run_winpack_self_test("ui_closed");
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("the window is closed"));
+    }
+
+    #[test]
+    fn linux_ui_panic_in_click() {
+        let (out, _) = run_winpack_self_test("ui_panic_in_click");
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+    }
+
+    #[test]
+    fn linux_ui_second_window_panics() {
+        let dir = temp_dir("second_win");
+        let src = dir.join("two.rus");
+        std::fs::write(&src, "use ui\n\nfn main():\n    let w1 = ui.window(\"a\", 200, 100)\n    let w2 = ui.window(\"b\", 200, 100)\n").unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("only one window is supported"));
+    }
+
+    #[test]
+    fn linux_ui_set_title_and_unclosed_drop() {
+        let dir = temp_dir("unclosed_drop");
+        let src = dir.join("unclosed.rus");
+        std::fs::write(&src, "use ui\n\nfn main():\n    let win = ui.window(\"a\", 300, 200)\n    win.set_title(\"b\")\n    let tb = win.textbox()\n    let btn = win.button(\"OK\")\n    tb.set_text(\"hi\")\n").unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn k(f: &mut FnBuilder, v: i64) -> V { let r = f.vreg(); f.push(Const(r, v)); r }
+
+    fn immortal_str(bytes: &[u8]) -> Vec<u8> {
+        let mut b = [(-1i64).to_le_bytes(), [0; 8]].concat();
+        b.extend(ruster::runtime::lp(bytes));
+        b
+    }
+
+    #[test]
+    fn linux_ui_alert_live() {
+        let mut dismiss = FnBuilder::new("dismiss_alert", 1);
+        let skip = dismiss.param(0);
+        let lst = dismiss.vreg();
+        dismiss.push(CallSysV(Some(lst), "libgtk-3.so.0", "gtk_window_list_toplevels", vec![], vec![]));
+        let (cur, zero, resp_ok) = (dismiss.vreg(), k(&mut dismiss, 0), k(&mut dismiss, -5));
+        dismiss.push(Copy(cur, lst));
+        let (head, body, hit, next_b, done) = (dismiss.block(), dismiss.block(), dismiss.block(), dismiss.block(), dismiss.block());
+        dismiss.push(Jump(head));
+        dismiss.switch_to(head);
+        let has = dismiss.vreg();
+        dismiss.push(Cmp(Cond::Ne, has, cur, zero));
+        dismiss.push(Branch(has, body, done));
+        dismiss.switch_to(body);
+        let (w, nxt) = (dismiss.vreg(), dismiss.vreg());
+        dismiss.push(Load(w, cur, 0));
+        dismiss.push(Load(nxt, cur, 8));
+        let same = dismiss.vreg();
+        dismiss.push(Cmp(Cond::E, same, w, skip));
+        dismiss.push(Branch(same, next_b, hit));
+        dismiss.switch_to(hit);
+        dismiss.push(CallSysV(None, "libgtk-3.so.0", "gtk_dialog_response", vec![w, resp_ok], vec![]));
+        dismiss.push(Jump(done));
+        dismiss.switch_to(next_b);
+        dismiss.push(Copy(cur, nxt));
+        dismiss.push(Jump(head));
+        dismiss.switch_to(done);
+        dismiss.push(CallSysV(None, "libglib-2.0.so.0", "g_list_free", vec![lst], vec![]));
+        dismiss.push(Ret(Some(zero)));
+        let mut dismiss = dismiss.finish();
+        dismiss.abi = Abi::SysV;
+
+        let mut u = FnBuilder::new("u_main", 0);
+        let (cb, zero, loc, s1, s2, title) = (u.vreg(), k(&mut u, 0), k(&mut u, 1), u.vreg(), u.vreg(), u.vreg());
+        let (w200, h150) = (k(&mut u, 200), k(&mut u, 150));
+        u.push(AddrFunc(cb, "dismiss_alert".into()));
+        u.push(AddrData(s1, "alert_s1".into()));
+        u.push(AddrData(s2, "alert_s2".into()));
+        u.push(AddrData(title, "alert_title".into()));
+        u.push(CallSysV(None, "libglib-2.0.so.0", "g_idle_add", vec![cb, zero], vec![]));
+        u.push(Call(None, "rt_ui_alert".into(), vec![s1, loc]));
+        let win = u.vreg();
+        u.push(Call(Some(win), "rt_ui_window".into(), vec![title, w200, h150, loc]));
+        let gw = u.vreg();
+        u.push(Load(gw, win, 16));
+        u.push(CallSysV(None, "libglib-2.0.so.0", "g_idle_add", vec![cb, gw], vec![]));
+        u.push(Call(None, "rt_ui_alert".into(), vec![s2, loc]));
+        u.push(Call(None, "rt_ui_close".into(), vec![win, loc]));
+        u.push(Call(None, "rt_dec".into(), vec![win]));
+        u.push(Ret(None));
+
+        let mut m = Module {
+            funcs: vec![dismiss, u.finish()],
+            rodata: vec![
+                ("file_names".into(), ruster::runtime::lp(b"alert_test.rus")),
+                ("alert_s1".into(), immortal_str(b"Hello 100% %s %n")),
+                ("alert_s2".into(), immortal_str(b"With parent")),
+                ("alert_title".into(), immortal_str(b"Parent")),
+            ],
+            rodata_funcs: vec![],
+            data: vec![],
+        };
+        ruster::runtime::add_runtime(&mut m, true, Target::Linux, true);
+        ruster::ir::retain_reachable(&mut m, "_start");
+        let bin = codegen::compile_image(&m, "_start", Target::Linux, true);
+        let dir = temp_dir("alert_live");
+        let out = run_xvfb(&bin, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+

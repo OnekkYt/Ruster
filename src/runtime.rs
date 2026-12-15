@@ -1541,7 +1541,10 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
     crate::map::add_map_runtime(m);
     crate::fs::add_fs_runtime(m);
     match target {
-        Target::Linux => crate::os_linux::add_os_linux(m, gui),
+        Target::Linux => {
+            crate::os_linux::add_os_linux(m, gui);
+            if gui { crate::ui_linux::add_ui_linux(m); }
+        }
         Target::Windows => {
             crate::os_windows::add_os_windows(m);
             if gui { crate::ui_windows::add_ui_windows(m, leak_check) }

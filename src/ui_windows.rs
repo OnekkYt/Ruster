@@ -378,7 +378,7 @@ fn ui_wstr() -> Func {
 /// ui_cstr(s, crlf) -> new NUL-terminated copy of str s (rt_mem_alloc block, caller frees). When crlf is 1 each `\n`
 /// not preceded by `\r` becomes `\r\n`, the text box's line ending; an existing `\r\n` and a lone `\r` stay.
 /// Target-independent IR.
-fn ui_cstr() -> Func {
+pub(crate) fn ui_cstr() -> Func {
     let mut f = FnBuilder::new("ui_cstr", 2);
     let (s, crlf) = (f.param(0), f.param(1));
     let (len, c24, zero, one, lf, cr) = (load(&mut f, s, 16), k(&mut f, 24), k(&mut f, 0), k(&mut f, 1), k(&mut f, 10), k(&mut f, 13));
@@ -419,7 +419,7 @@ fn ui_cstr() -> Func {
 
 /// ui_crlf_to_lf(s): each `\r\n` in str s (owned by the caller, not shared) becomes `\n`, in place; a lone `\r`
 /// stays. Target-independent IR.
-fn ui_crlf_to_lf() -> Func {
+pub(crate) fn ui_crlf_to_lf() -> Func {
     let mut f = FnBuilder::new("ui_crlf_to_lf", 1);
     let s = f.param(0);
     let (len, c24, zero, one, lf, cr) = (load(&mut f, s, 16), k(&mut f, 24), k(&mut f, 0), k(&mut f, 1), k(&mut f, 10), k(&mut f, 13));
