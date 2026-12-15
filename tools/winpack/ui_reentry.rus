@@ -1,0 +1,38 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check (the handlers capture the window and the widgets: closing the window must
+# release them). Result in ui_reentry.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_reentry.txt", msg):
+        ok: return
+        err e: return
+
+fn main():
+    let win = ui.window("ui_reentry", 400, 300)
+    let box = win.textbox()
+    let a = win.button("A")
+    let b = win.button("B")
+    var log = ""
+    var seen = ""
+    b.on_click(fn():
+        log = log + "B"
+        b.on_click(fn():            # replaces the handler that is running
+            log = log + "!"
+        )
+        win.close()                 # from inside a handler, itself inside A's
+        log = log + "b"
+    )
+    a.on_click(fn():
+        log = log + "A"
+        box.set_text("from A")
+        seen = box.text()
+        b.click()                   # re-enters the window procedure
+        log = log + "a"
+    )
+    a.click()
+    win.run()                       # returns at once: a handler closed the window
+    if log == "ABba" and seen == "from A":
+        report("ok")
+    else:
+        report("expected log ABba and seen `from A`, got log " + log + " and seen `" + seen + "`")

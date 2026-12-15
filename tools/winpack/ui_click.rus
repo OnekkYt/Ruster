@@ -1,0 +1,28 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check. No console: the result goes to ui_click.txt next to the exe, `ok` or
+# what went wrong; exit code 0 (101 on a panic, 102 on a leak).
+fn report(msg: str):
+    match fs.write("ui_click.txt", msg):
+        ok: return
+        err e: return
+
+fn main():
+    let win = ui.window("ui_click", 400, 300)
+    let box = win.textbox()
+    let b = win.button("Press")
+    var clicks = 0
+    b.on_click(fn():
+        clicks += 1
+        box.set_text("clicked " + clicks.to_str())
+    )
+    b.click()                       # the handler runs before click() returns
+    b.click()
+    let got = box.text()
+    win.close()
+    win.run()                       # returns at once: the window is closed
+    if got == "clicked 2" and clicks == 2:
+        report("ok")
+    else:
+        report("expected text `clicked 2` after 2 clicks, got `" + got + "` after " + clicks.to_str())

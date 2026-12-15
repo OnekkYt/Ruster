@@ -1,0 +1,39 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check: text box text round trips through set_text/text(), `\r\n` comes back as
+# `\n`. Result in ui_text.txt: `ok` or the cases that failed.
+fn report(msg: str):
+    match fs.write("ui_text.txt", msg):
+        ok: return
+        err e: return
+
+fn check(box: ui.TextBox, input: str, want: str) -> str:
+    box.set_text(input)
+    let got = box.text()
+    if got == want:
+        return ""
+    if input.len() > 100:
+        return "set " + input.len().to_str() + " bytes, got " + got.len().to_str() + " different bytes back; "
+    return "set `" + input + "`, wanted `" + want + "`, got `" + got + "`; "
+
+fn main():
+    let win = ui.window("ui_text", 400, 300)
+    let box = win.textbox()
+    var big = ""
+    var i = 0
+    while big.len() < 100000:
+        big = big + "Zażółć gęślą jaźń 😀 line " + i.to_str() + "\n"
+        i += 1
+    var bad = check(box, big, big)
+    for t in ["", "\n", "a\nb", "\n\n", "trailing\n", "Żółw 🐢"]:
+        bad = bad + check(box, t, t)
+    bad = bad + check(box, "a\r\nb", "a\nb")
+    bad = bad + check(box, "\r\n", "\n")
+    bad = bad + check(box, "x\r\ny\nz", "x\ny\nz")
+    win.close()
+    win.run()
+    if bad == "":
+        report("ok")
+    else:
+        report(bad)

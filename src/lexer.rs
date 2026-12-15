@@ -141,6 +141,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                             i += 1;
                             s.push(match c.get(i) {
                                 Some('n') => '\n',
+                                Some('r') => '\r',
                                 Some('t') => '\t',
                                 Some('\\') => '\\',
                                 Some('"') => '"',
@@ -306,6 +307,7 @@ mod tests {
     fn strings_and_comments() {
         use Tok::*;
         assert_eq!(toks("\"a\\nb\""), vec![Str("a\nb".into()), Newline, Eof]);
+        assert_eq!(toks("\"a\\r\\n\""), vec![Str("a\r\n".into()), Newline, Eof]);
         assert_eq!(toks("# c\n\nx\n"), vec![Ident("x".into()), Newline, Eof]);
         assert!(lex("\"a\\q\"").is_err());
         assert_eq!(lex("\"abc").unwrap_err().msg, "unterminated string");

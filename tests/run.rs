@@ -518,6 +518,47 @@ mod ir_tests {
         assert_eq!(String::from_utf8_lossy(&out), want);
     }
 
+    /// The text box line-ending helpers (target-independent IR), run on Linux. `ui_cstr(s, 1)` is set_text's
+    /// NUL-terminated copy with each lone `\n` made `\r\n` (an existing `\r\n` and a lone `\r` stay);
+    /// `ui_crlf_to_lf(s)` turns text()'s `\r\n` into `\n` in place (a lone `\r` stays). Nothing leaks.
+    #[test]
+    fn text_box_line_endings() {
+        let cases = [("", "", ""), ("\n", "\r\n", "\n"), ("\r\n", "\r\n", "\n"), ("a\nb\r\nc\rd", "a\r\nb\r\nc\rd", "a\nb\nc\rd"),
+            ("x\n", "x\r\n", "x\n"), ("x\r", "x\r", "x\r"), ("\n\n\r\r\n", "\r\n\r\n\r\r\n", "\n\n\r\n"), ("zażółć 😀\n", "zażółć 😀\r\n", "zażółć 😀\n")];
+        let mut m = module(vec![]);
+        m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
+        m.rodata.push(("empty".into(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));
+        let mut f = FnBuilder::new("u_main", 0);
+        let (empty, one, out) = (f.vreg(), f.vreg(), f.vreg());
+        f.push(AddrData(empty, "empty".into()));
+        f.push(Const(one, 1));
+        f.push(Const(out, 1));
+        let mut want = vec![];
+        for (i, (input, crlf, lf)) in cases.iter().enumerate() {
+            let mut lit = [(-1i64).to_le_bytes(), [0; 8], (input.len() as i64).to_le_bytes()].concat();
+            lit.extend(input.as_bytes());
+            m.rodata.push((format!("s{i}"), lit));
+            let (lit, c, n, s) = (f.vreg(), f.vreg(), f.vreg(), f.vreg());
+            f.push(AddrData(lit, format!("s{i}")));
+            f.push(Call(Some(c), "ui_cstr".into(), vec![lit, one]));
+            f.push(Const(n, crlf.len() as i64 + 1)); // the NUL too
+            f.push(Call(None, "os_write".into(), vec![out, c, n]));
+            f.push(Call(None, "rt_mem_free".into(), vec![c]));
+            f.push(Call(Some(s), "rt_str_concat".into(), vec![lit, empty])); // a heap copy: converted in place
+            f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
+            f.push(Call(None, "rt_print_str".into(), vec![s]));
+            f.push(Call(None, "rt_dec".into(), vec![s]));
+            want.extend(crlf.bytes().chain([0]).chain(lf.bytes()).chain([b'\n']));
+        }
+        f.push(Ret(None));
+        m.funcs.push(f.finish());
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
+        ruster::ui_windows::add_text_helpers(&mut m);
+        let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&want));
+    }
+
     #[test]
     fn leak_check_reports_unfreed_object() {
         let (code, _, err) = run_elf(codegen::compile(&heap_program(true, &[]), "_start", codegen::Target::Linux));
@@ -905,9 +946,12 @@ mod pe_tests {
         n
     }
 
-    fn build_windows(p: &std::path::Path) -> Vec<u8> {
+    fn build_windows(p: &std::path::Path) -> Vec<u8> { build_windows_with(p, &[]) }
+
+    fn build_windows_with(p: &std::path::Path, flags: &[&str]) -> Vec<u8> {
         let out = super::unique_out(p).with_extension("exe");
-        let r = super::ruster(&["build", "--target", "windows", p.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+        let args = [&["build", "--target", "windows", p.to_str().unwrap(), "-o", out.to_str().unwrap()], flags].concat();
+        let r = super::ruster(&args);
         assert_eq!(r.status.code(), Some(0), "{}: {}", p.display(), String::from_utf8_lossy(&r.stderr));
         let bin = std::fs::read(&out).unwrap();
         let _ = std::fs::remove_file(&out);
@@ -931,7 +975,7 @@ mod pe_tests {
         }
     }
 
-    /// `ui` programs (the plan's example, every widget method, copy() of ui objects) build as GUI images with
+    /// `ui` programs (the plan's example, every widget method, copy() of ui objects, the Windows pack's ui self-tests) build as GUI images with
     /// the manifest, window code from user32 and every import call aligned.
     #[test]
     fn ui_programs_build_as_gui_images() {
@@ -942,16 +986,27 @@ mod pe_tests {
         let pe = parse(build_windows(&dir.join("ui_only.rus")));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "ui_only.rus");
-        for name in ["example.rus", "notes.rus", "copy.rus"] {
-            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui").join(name);
-            let pe = parse(build_windows(&p));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let self_tests = ["ui_click.rus", "ui_reentry.rus", "ui_closed.rus", "ui_text.rus"].map(|n| root.join("tools/winpack").join(n));
+        for p in ["example.rus", "notes.rus", "copy.rus"].map(|n| root.join("tests/ui").join(n)).into_iter().chain(self_tests) {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            let pe = parse(build_windows_with(&p, &["--leak-check"])); // as the Windows test pack builds them
             assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "{name}");
             let user32 = &pe.imports.iter().find(|(d, _)| d == "user32.dll").unwrap_or_else(|| panic!("{name}: no user32")).1;
-            let window = ["RegisterClassExW", "CreateWindowExW", "AdjustWindowRectEx", "SetWindowLongPtrW", "GetWindowLongPtrW",
-                "DefWindowProcW", "PostQuitMessage", "DestroyWindow", "MessageBoxW", "PeekMessageW"];
-            let run = ["ShowWindow", "GetMessageW", "TranslateMessage", "DispatchMessageW"];
-            for sym in window.into_iter().chain(run.into_iter().filter(|_| name != "copy.rus")) { // copy.rus never calls run()
+            let window = ["RegisterClassExW", "CreateWindowExW", "AdjustWindowRectExForDpi", "SetWindowLongPtrW", "GetWindowLongPtrW",
+                "DefWindowProcW", "PostQuitMessage", "DestroyWindow", "MessageBoxW", "PeekMessageW", "GetDpiForWindow",
+                "SystemParametersInfoForDpi", "MoveWindow", "GetClientRect"];
+            // copy.rus never calls run() and makes no widgets; text() and set_text where they are used
+            let run = ["ShowWindow", "GetMessageW", "TranslateMessage", "DispatchMessageW", "SendMessageW"].into_iter().filter(|_| name != "copy.rus");
+            let text = ["GetWindowTextLengthW", "GetWindowTextW"].into_iter().filter(|_| name != "copy.rus");
+            let set_text = ["SetWindowTextW"].into_iter().filter(|_| !["copy.rus", "example.rus", "ui_closed.rus"].contains(&name));
+            let click = ["GetParent", "GetDlgCtrlID"].into_iter().filter(|_| ["notes.rus", "ui_click.rus", "ui_reentry.rus"].contains(&name));
+            for sym in window.into_iter().chain(run).chain(text).chain(set_text).chain(click) {
                 assert!(user32.iter().any(|(n, _)| n == sym), "{name} lacks {sym}: {user32:?}");
+            }
+            let gdi32 = &pe.imports.iter().find(|(d, _)| d == "gdi32.dll").unwrap_or_else(|| panic!("{name}: no gdi32")).1;
+            for sym in ["CreateFontIndirectW", "DeleteObject"] { // the widgets' font
+                assert!(gdi32.iter().any(|(n, _)| n == sym), "{name} lacks {sym}: {gdi32:?}");
             }
             let path = tmp_exe(name, &pe.bin);
             let (x, d) = (objdump("-x", &path), objdump("-d", &path));

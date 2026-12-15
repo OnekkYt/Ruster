@@ -7,6 +7,9 @@ use crate::types::Type;
 use crate::x86::Cond;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Whether the program has `use ui` (a compile error on Linux): it gets the window runtime and is a GUI image.
+pub fn uses_ui(prog: &Program) -> bool { prog.uses.iter().flatten().any(|u| u == "ui") }
+
 /// `files`: source file names, indexed by a declaration's `file`; panics report them.
 pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target) -> Module {
     let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
@@ -86,8 +89,7 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
         b.extend(lp(t.as_bytes()));
         m.rodata.push((format!("strlit_{i}"), b));
     }
-    let gui = prog.uses.iter().flatten().any(|u| u == "ui"); // `use ui` is a compile error on Linux
-    crate::runtime::add_runtime(&mut m, leak_check, target, gui);
+    crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog));
     // Windows imports only what the program can reach. shortcut: Linux keeps every runtime function so its
     // output stays byte-identical to M2; prune it too when Linux output may change.
     if target == Target::Windows {

@@ -1,0 +1,11 @@
+use ui
+
+# GUI self-test, built with --leak-check: a widget used after the window was closed panics (exit code 101, and the
+# panic shows in a message box to dismiss).
+# panic: the window is closed
+fn main():
+    let win = ui.window("ui_closed", 400, 300)
+    let box = win.textbox()
+    win.close()
+    win.run()
+    let t = box.text()

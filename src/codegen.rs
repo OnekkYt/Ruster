@@ -53,7 +53,11 @@ pub fn generate(m: &Module) -> Code {
     Code { code: a.code, func_off, data: fx.data, imports: fx.imports }
 }
 
-pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> {
+/// A console program (see `compile_image`).
+pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> { compile_image(m, entry, target, false) }
+
+/// `gui`: on Windows, a GUI image (subsystem 2 and the manifest), for programs that use `ui`.
+pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<u8> {
     let Code { code, func_off, data, imports } = generate(m);
     let mut a = Asm { code };
     let code_len = a.code.len();
@@ -113,8 +117,6 @@ pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> {
         let j = dlls[i].1.iter().position(|x| *x == s).unwrap();
         a.patch_rel32(at, (l.iat[i][j] - pe::TEXT_RVA) as usize);
     }
-    // GUI exactly when the program uses ui: only then does the ui runtime add its rodata (never pruned)
-    let gui = m.rodata.iter().any(|(n, _)| n == crate::ui_windows::CLASS_NAME);
     pe::write(&a.code, &rodata, data_size, e, &dlls, gui)
 }
 

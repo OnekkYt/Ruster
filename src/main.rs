@@ -69,7 +69,7 @@ fn real_main() {
         }
         exit(1)
     });
-    let bin = codegen::compile(&lower::lower(&prog, &files, leak, target), "_start", target);
+    let bin = codegen::compile_image(&lower::lower(&prog, &files, leak, target), "_start", target, lower::uses_ui(&prog));
     let exe = if target == Target::Windows { ".exe" } else { "" };
     let keep = out.is_some();
     let out = match out {
