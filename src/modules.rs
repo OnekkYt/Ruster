@@ -104,7 +104,7 @@ impl Q<'_> {
     fn ty(&self, t: &mut TypeExpr) {
         match t {
             TypeExpr::Name(n) => if self.types.contains(n) { self.qualify(n) },
-            TypeExpr::List(e) | TypeExpr::Option(e) | TypeExpr::Result(e) => self.ty(e),
+            TypeExpr::List(e) | TypeExpr::Option(e) | TypeExpr::Result(e) | TypeExpr::Channel(e) => self.ty(e),
             TypeExpr::Map(k, v) => { self.ty(k); self.ty(v); }
             TypeExpr::Fn(ps, r) => {
                 for p in ps { self.ty(p); }

@@ -1,0 +1,6 @@
+# error: weak is not supported for channel types
+struct Holder:
+    weak c: channel[int]
+
+fn main():
+    print(1)

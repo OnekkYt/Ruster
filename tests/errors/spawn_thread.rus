@@ -1,0 +1,9 @@
+# error: thread handles cannot be sent across threads
+fn main():
+    let t = spawn(fn():
+        print(1)
+    )
+    let t2 = spawn(fn():
+        t.join()
+    )
+    t2.join()

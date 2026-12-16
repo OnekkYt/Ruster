@@ -1,0 +1,6 @@
+# error: spawn needs a fn(): ... closure or top-level function
+fn main():
+    let f = fn():
+        print(1)
+    let t = spawn(f)
+    t.join()

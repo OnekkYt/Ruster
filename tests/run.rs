@@ -2424,4 +2424,53 @@ mod linux_ui_tests {
     }
 }
 
+#[test]
+fn thread_channel_smoke() {
+    let dir = std::env::temp_dir().join(format!("ruster_m6_smoke_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("smoke.rus");
+    std::fs::write(
+        &src,
+        r#"fn bg():
+    print("top")
 
+fn main():
+    let ch: channel[int] = channel()
+    let sch: channel[str] = channel()
+    match ch.try_recv():
+        some _: print("unexpected")
+        none: print("empty")
+    let data = [10, 20, 30]
+    let t = spawn(fn():
+        var sum = 0
+        for x in data:
+            sum += x
+        ch.send(sum)
+        ch.send(sum + 1)
+        ch.close()
+        let msg = "hi " + "thread"
+        sch.send(msg)
+        sch.close()
+    )
+    data.push(999)
+    while true:
+        match ch.recv():
+            some n: print(n)
+            none: break
+    while true:
+        match sch.recv():
+            some s: print(s)
+            none: break
+    t.join()
+    t.join()
+    let t2 = spawn(bg)
+    t2.join()
+"#,
+    )
+    .unwrap();
+    let (code, out, err) = run_program(&src);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(err, "");
+    assert_eq!(out, "empty\n60\n61\nhi thread\ntop\n");
+}

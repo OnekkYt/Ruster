@@ -21,6 +21,10 @@ pub enum Type {
     Fn(Vec<Type>, Box<Type>),
     /// A `ui` widget object (runtime-made, reference counted).
     Ui(UiKind),
+    /// A typed thread-safe queue `channel[T]`.
+    Channel(Box<Type>),
+    /// A handle returned by `spawn(...)`.
+    Thread,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,7 +33,7 @@ pub enum UiKind { Window, TextBox, Button, Canvas }
 impl Type {
     /// Heap (reference-counted) types.
     pub fn is_ref(&self) -> bool {
-        matches!(self, Type::Str | Type::List(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error | Type::Fn(..) | Type::Ui(_))
+        matches!(self, Type::Str | Type::List(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_) | Type::Option(_) | Type::Result(_) | Type::Error | Type::Fn(..) | Type::Ui(_) | Type::Channel(_) | Type::Thread)
     }
 }
 
@@ -89,6 +93,12 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
                 if matches!(t, Type::Ui(_)) {
                     return err(s.line, s.col, "weak is not supported for ui types");
                 }
+                if matches!(t, Type::Channel(_)) {
+                    return err(s.line, s.col, "weak is not supported for channel types");
+                }
+                if matches!(t, Type::Thread) {
+                    return err(s.line, s.col, "weak is not supported for thread handles");
+                }
                 if !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Map(..) | Type::Fn(..)) {
                     return err(s.line, s.col, "weak needs a reference type");
                 }
@@ -126,6 +136,20 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
         }
         c.enums.push(vs);
     }
+    for (s, fs) in prog.structs.iter().zip(&c.structs) {
+        c.file = s.file;
+        for (_, ft) in fs {
+            c.check_channels_in(ft, s.line, s.col)?;
+        }
+    }
+    for (e, vs) in prog.enums.iter().zip(&c.enums) {
+        c.file = e.file;
+        for (_, fs) in vs {
+            for (_, ft) in fs {
+                c.check_channels_in(ft, e.line, e.col)?;
+            }
+        }
+    }
     // A struct holding itself through struct fields alone (not a list or enum) can never be built.
     // Enum edges are not followed: a recursive enum can end in another variant.
     let ns = prog.structs.len();
@@ -145,7 +169,7 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
     for f in &prog.fns {
         c.file = f.file;
         let short = &f.name[prefix_of(&f.name).len()..];
-        if short == "print" || short == "error" || short == "copy" {
+        if matches!(short, "print" | "error" | "copy" | "channel" | "spawn") {
             return err(f.line, f.col, format!("'{}' is a built-in function", short));
         }
         if c.fns.contains_key(f.name.as_str()) {
@@ -154,8 +178,8 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
         if let Some(n) = dup_param(&f.params) {
             return err(f.line, f.col, format!("duplicate parameter '{}'", n));
         }
-        let ps = f.params.iter().map(|(_, t)| c.resolve(t, f.line, f.col)).collect::<R<Vec<_>>>()?;
-        let ret = match &f.ret { Some(t) => c.resolve(t, f.line, f.col)?, None => Type::Void };
+        let ps = f.params.iter().map(|(_, t)| c.resolve_checked(t, f.line, f.col)).collect::<R<Vec<_>>>()?;
+        let ret = match &f.ret { Some(t) => c.resolve_checked(t, f.line, f.col)?, None => Type::Void };
         c.fns.insert(&f.name, (ps, ret));
     }
     c.file = 0;
@@ -180,6 +204,10 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             k @ (Type::Int | Type::Str) => Ok(Type::Map(Box::new(k), Box::new(resolve(prog, v)?))),
             _ => Err("map key must be int or str".into()),
         },
+        TypeExpr::Channel(e) => match resolve(prog, e)? {
+            Type::Option(_) | Type::Result(_) => Err("channel element cannot be an optional or result; wrap it in a struct or enum".into()),
+            t => Ok(Type::Channel(Box::new(t))),
+        },
         TypeExpr::Option(e) => match resolve(prog, e)? {
             Type::Option(_) => Err("nested optional".into()),
             Type::Result(_) => Err("nested result".into()),
@@ -201,6 +229,7 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
             "error" => Ok(Type::Error),
+            "thread" => Ok(Type::Thread),
             _ if let Some(t) = crate::ui::type_of(n) => Ok(t),
             _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct)
                 .or_else(|| prog.enums.iter().position(|e| &e.name == n).map(Type::Enum))
@@ -254,6 +283,68 @@ impl<'a> C<'a> {
         resolve(self.prog, t).or_else(|m| err(line, col, m))
     }
 
+    fn resolve_checked(&self, t: &TypeExpr, line: u32, col: u32) -> R<Type> {
+        let ty = self.resolve(t, line, col)?;
+        self.check_channels_in(&ty, line, col)?;
+        Ok(ty)
+    }
+
+    fn check_sendable(&self, t: &Type, seen_s: &mut [bool], seen_e: &mut [bool], line: u32, col: u32) -> R<()> {
+        match t {
+            Type::Ui(_) => err(line, col, "ui types cannot be sent across threads"),
+            Type::Fn(..) => err(line, col, "function values cannot be sent across threads"),
+            Type::Thread => err(line, col, "thread handles cannot be sent across threads"),
+            Type::List(e) | Type::Option(e) | Type::Result(e) | Type::Channel(e) => {
+                self.check_sendable(e, seen_s, seen_e, line, col)
+            }
+            Type::Map(k, v) => {
+                self.check_sendable(k, seen_s, seen_e, line, col)?;
+                self.check_sendable(v, seen_s, seen_e, line, col)
+            }
+            Type::Struct(si) => {
+                if !seen_s[*si] {
+                    seen_s[*si] = true;
+                    for (_, ft) in &self.structs[*si] {
+                        self.check_sendable(ft, seen_s, seen_e, line, col)?;
+                    }
+                }
+                Ok(())
+            }
+            Type::Enum(ei) => {
+                if !seen_e[*ei] {
+                    seen_e[*ei] = true;
+                    for (_, fs) in &self.enums[*ei] {
+                        for (_, ft) in fs {
+                            self.check_sendable(ft, seen_s, seen_e, line, col)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Type::Int | Type::Float | Type::Bool | Type::Str | Type::Void | Type::Error => Ok(()),
+        }
+    }
+
+    fn check_channels_in(&self, t: &Type, line: u32, col: u32) -> R<()> {
+        match t {
+            Type::Channel(e) => {
+                let (mut seen_s, mut seen_e) = (vec![false; self.structs.len()], vec![false; self.enums.len()]);
+                self.check_sendable(e, &mut seen_s, &mut seen_e, line, col)?;
+                self.check_channels_in(e, line, col)
+            }
+            Type::List(e) | Type::Option(e) | Type::Result(e) => self.check_channels_in(e, line, col),
+            Type::Map(k, v) => {
+                self.check_channels_in(k, line, col)?;
+                self.check_channels_in(v, line, col)
+            }
+            Type::Fn(ps, r) => {
+                for p in ps { self.check_channels_in(p, line, col)?; }
+                self.check_channels_in(r, line, col)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn show(&self, t: &Type) -> String {
         match t {
             Type::Int => "int".into(),
@@ -263,6 +354,8 @@ impl<'a> C<'a> {
             Type::Void => "void".into(),
             Type::List(e) => format!("list[{}]", self.show(e)),
             Type::Map(k, v) => format!("map[{}, {}]", self.show(k), self.show(v)),
+            Type::Channel(e) => format!("channel[{}]", self.show(e)),
+            Type::Thread => "thread".into(),
             Type::Struct(i) => self.prog.structs[*i].name.clone(),
             Type::Enum(i) => self.prog.enums[*i].name.clone(),
             Type::Option(t) => format!("{}?", self.show(t)),
@@ -347,7 +440,7 @@ impl<'a> C<'a> {
             StmtKind::Let { mutable, name, ty, value } => {
                 let vt = match ty {
                     Some(t) => {
-                        let d = self.resolve(t, s.line, s.col)?;
+                        let d = self.resolve_checked(t, s.line, s.col)?;
                         self.coerce(&d, value)?;
                         d
                     }
@@ -648,6 +741,50 @@ impl<'a> C<'a> {
                         Type::Void => return err(args[0].line, args[0].col, "cannot use a void value"),
                         t => t,
                     }
+                } else if name == "channel" {
+                    if !args.is_empty() {
+                        return err(l, c, arg_count(0, args.len()));
+                    }
+                    match expect.map(payload).map(payload) {
+                        Some(t @ Type::Channel(_)) => {
+                            self.check_channels_in(t, l, c)?;
+                            t.clone()
+                        }
+                        _ => return err(l, c, "cannot infer the type of channel"),
+                    }
+                } else if name == "spawn" {
+                    if args.len() != 1 {
+                        return err(l, c, arg_count(1, args.len()));
+                    }
+                    match &args[0].kind {
+                        ExprKind::Closure { params, ret, body } => {
+                            if !params.is_empty() || ret.is_some() {
+                                return err(args[0].line, args[0].col, "spawn expects fn() with no parameters and no return value");
+                            }
+                            self.expr(&args[0], None)?;
+                            let (mut seen_s, mut seen_e) = (vec![false; self.structs.len()], vec![false; self.enums.len()]);
+                            for n in crate::lower::scan_free(params, body) {
+                                if let Some((cap_ty, mutable, _)) = self.lookup(&n) {
+                                    if *mutable {
+                                        return err(args[0].line, args[0].col, format!("spawn closure cannot capture var '{}'", n));
+                                    }
+                                    self.check_sendable(cap_ty, &mut seen_s, &mut seen_e, args[0].line, args[0].col)?;
+                                }
+                            }
+                            Type::Thread
+                        }
+                        ExprKind::Name(fn_name) if self.lookup(fn_name).is_none() => {
+                            let Some((ps, ret)) = self.fns.get(fn_name.as_str()) else {
+                                return err(args[0].line, args[0].col, format!("unknown name '{}'", fn_name));
+                            };
+                            if !ps.is_empty() || *ret != Type::Void {
+                                return err(args[0].line, args[0].col, "spawn expects fn() with no parameters and no return value");
+                            }
+                            self.done(&args[0], Type::Fn(vec![], Box::new(Type::Void)))?;
+                            Type::Thread
+                        }
+                        _ => return err(args[0].line, args[0].col, "spawn needs a fn(): ... closure or top-level function"),
+                    }
                 } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name)) {
                     self.args(&ps, args, l, c)?;
                     ret
@@ -745,6 +882,10 @@ impl<'a> C<'a> {
                         self.args(&ps, args, l, c)?;
                         ret
                     }
+                    (Type::Channel(t), "send") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
+                    (Type::Channel(t), "recv" | "try_recv") => { self.args(&[], args, l, c)?; Type::Option(t.clone()) }
+                    (Type::Channel(_), "close") => { self.args(&[], args, l, c)?; Type::Void }
+                    (Type::Thread, "join") => { self.args(&[], args, l, c)?; Type::Void }
                     (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => return err(l, c, format!("no method '{}' on {}", name, self.show(&tr))),
                 }
@@ -762,8 +903,8 @@ impl<'a> C<'a> {
                 if let Some(n) = dup_param(params) {
                     return err(l, c, format!("duplicate parameter '{}'", n));
                 }
-                let ps = params.iter().map(|(_, t)| self.resolve(t, l, c)).collect::<R<Vec<_>>>()?;
-                let rt = match ret { Some(t) => self.resolve(t, l, c)?, None => Type::Void };
+                let ps = params.iter().map(|(_, t)| self.resolve_checked(t, l, c)).collect::<R<Vec<_>>>()?;
+                let rt = match ret { Some(t) => self.resolve_checked(t, l, c)?, None => Type::Void };
                 let mut scope = HashMap::new();
                 for ((n, _), t) in params.iter().zip(&ps) {
                     self.not_enum(n, l, c)?;

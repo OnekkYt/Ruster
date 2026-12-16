@@ -1,0 +1,6 @@
+# error: spawn expects fn() with no parameters and no return value
+fn main():
+    let t = spawn(fn(x: int):
+        print(x)
+    )
+    t.join()

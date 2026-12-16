@@ -1,0 +1,5 @@
+# error: ui types cannot be sent across threads
+use ui
+
+fn main():
+    let ch: channel[ui.Window] = channel()

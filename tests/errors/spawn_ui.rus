@@ -1,0 +1,9 @@
+# error: ui types cannot be sent across threads
+use ui
+
+fn main():
+    let w = ui.window("t", 100, 100)
+    let t = spawn(fn():
+        w.set_title("x")
+    )
+    t.join()

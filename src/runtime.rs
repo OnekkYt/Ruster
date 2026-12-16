@@ -1962,6 +1962,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
     ]);
     if threaded {
         m.funcs.extend([rt_tls_acquire(), rt_thread_inc_active(), rt_thread_finish(), rt_threads_wait_all()]);
+        crate::thread::add_thread_runtime(m);
     }
     crate::map::add_map_runtime(m);
     crate::fs::add_fs_runtime(m, threaded);

@@ -1,0 +1,8 @@
+# error: function values cannot be sent across threads
+fn main():
+    let f = fn():
+        print(1)
+    let t = spawn(fn():
+        f()
+    )
+    t.join()

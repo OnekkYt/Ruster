@@ -10,6 +10,75 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Whether the program has `use ui`: it gets the window runtime and is a GUI/dynamic image.
 pub fn uses_ui(prog: &Program) -> bool { prog.uses.iter().flatten().any(|u| u == "ui") }
 
+/// Whether the program uses threads or channels (`spawn`, `channel`, `thread`): enables TLS, locks, and thread/channel runtime.
+pub fn uses_threads(prog: &Program) -> bool {
+    prog.structs.iter().any(|s| s.fields.iter().any(|(_, t, _)| te_threads(t)))
+        || prog.enums.iter().any(|e| e.variants.iter().any(|(_, fs)| fs.iter().any(|(_, t)| te_threads(t))))
+        || prog.fns.iter().any(|f| {
+            f.params.iter().any(|(_, t)| te_threads(t))
+                || f.ret.as_ref().is_some_and(te_threads)
+                || f.body.iter().any(stmt_threads)
+        })
+}
+
+fn te_threads(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::Channel(_) => true,
+        TypeExpr::Name(n) => n == "thread",
+        TypeExpr::List(e) | TypeExpr::Option(e) | TypeExpr::Result(e) => te_threads(e),
+        TypeExpr::Map(k, v) => te_threads(k) || te_threads(v),
+        TypeExpr::Fn(ps, r) => ps.iter().any(te_threads) || r.as_ref().is_some_and(|r| te_threads(r)),
+        TypeExpr::Void => false,
+    }
+}
+
+fn stmt_threads(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Let { ty, value, .. } => ty.as_ref().is_some_and(te_threads) || expr_threads(value),
+        StmtKind::Assign { target, value, .. } => expr_threads(target) || expr_threads(value),
+        StmtKind::If { branches, els } => {
+            branches.iter().any(|(c, b)| expr_threads(c) || b.iter().any(stmt_threads))
+                || els.as_ref().is_some_and(|b| b.iter().any(stmt_threads))
+        }
+        StmtKind::While { cond, body } => expr_threads(cond) || body.iter().any(stmt_threads),
+        StmtKind::ForIn { iter, body, .. } => expr_threads(iter) || body.iter().any(stmt_threads),
+        StmtKind::ForRange { start, end, body, .. } => {
+            expr_threads(start) || expr_threads(end) || body.iter().any(stmt_threads)
+        }
+        StmtKind::Match { subject, arms } => {
+            expr_threads(subject) || arms.iter().any(|a| a.body.iter().any(stmt_threads))
+        }
+        StmtKind::IfLet { value, then, els, .. } => {
+            expr_threads(value)
+                || then.iter().any(stmt_threads)
+                || els.as_ref().is_some_and(|b| b.iter().any(stmt_threads))
+        }
+        StmtKind::Return(e) => e.as_ref().is_some_and(expr_threads),
+        StmtKind::Expr(e) => expr_threads(e),
+        StmtKind::Break | StmtKind::Continue => false,
+    }
+}
+
+fn expr_threads(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { name, args } => name == "spawn" || name == "channel" || args.iter().any(expr_threads),
+        ExprKind::Closure { params, ret, body } => {
+            params.iter().any(|(_, t)| te_threads(t))
+                || ret.as_ref().is_some_and(te_threads)
+                || body.iter().any(stmt_threads)
+        }
+        ExprKind::List(xs) => xs.iter().any(expr_threads),
+        ExprKind::MapLit(kvs) => kvs.iter().any(|(k, v)| expr_threads(k) || expr_threads(v)),
+        ExprKind::StructLit { fields, .. } | ExprKind::EnumLit { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_threads(v))
+        }
+        ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Try(x) => expr_threads(x),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => expr_threads(a) || expr_threads(b),
+        ExprKind::Method { recv, args, .. } => expr_threads(recv) || args.iter().any(expr_threads),
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Name(_) => false,
+    }
+}
+
 /// `files`: source file names, indexed by a declaration's `file`; panics report them.
 pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target) -> Module {
     let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
@@ -89,10 +158,11 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
         b.extend(lp(t.as_bytes()));
         m.rodata.push((format!("strlit_{i}"), b));
     }
-    crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), false);
+    let threaded = uses_threads(prog);
+    crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
     // Windows and Linux UI import only what the program can reach. shortcut: Linux console keeps every runtime function so its
     // output stays byte-identical to M2; prune it too when Linux output may change.
-    if target == Target::Windows || uses_ui(prog) {
+    if target == Target::Windows || uses_ui(prog) || threaded {
         crate::ir::retain_reachable(&mut m, "_start");
     }
     m
@@ -132,6 +202,10 @@ fn scan(params: &[(String, TypeExpr)], body: &[Stmt]) -> Scan {
     let mut sc = Scan::default();
     sc.block(body, &params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
     sc
+}
+
+pub(crate) fn scan_free(params: &[(String, TypeExpr)], body: &[Stmt]) -> BTreeSet<String> {
+    scan(params, body).free
 }
 
 impl Scan {
@@ -256,9 +330,9 @@ fn enum_has_refs(prog: &Program, ei: usize) -> bool {
     (0..prog.enums[ei].variants.len()).any(|vi| !variant_ref_fields(prog, ei, vi).is_empty())
 }
 
-/// Whether `copy(x)` duplicates values of type `t`: refs, but not the immutable str or shared closures.
+/// Whether `copy(x)` duplicates values of type `t`: refs, but not immutable str, closures, UI widgets, channels, or threads.
 fn deep_copied(t: &Type) -> bool {
-    t.is_ref() && !matches!(t, Type::Str | Type::Fn(..) | Type::Ui(_))
+    t.is_ref() && !matches!(t, Type::Str | Type::Fn(..) | Type::Ui(_) | Type::Channel(_) | Type::Thread)
 }
 
 /// Copy of borrowed value `v` of type `t` for a new object's slot (owned): plain values as they are,
@@ -483,6 +557,8 @@ struct Cx<'a> {
 struct Scope {
     /// name -> vreg holding the variable
     names: HashMap<String, V>,
+    /// name -> type of the variable (used to isolate `spawn` captures)
+    types: HashMap<String, Type>,
     /// vregs holding owned refs, released when the scope is left (shadowed ones included)
     owned: Vec<V>,
 }
@@ -505,9 +581,9 @@ impl<'a> Cx<'a> {
         let mut cx = Cx { prog, f, cur: 0, scopes: vec![Scope::default()], loops: vec![], out, ok_void, captured, boxes: HashSet::new(), file };
         for (i, (n, t)) in params.iter().enumerate() {
             // Args are moved in: the callee owns its ref params.
-            let is_ref = crate::types::resolve(prog, t).expect("checker resolved param types").is_ref();
+            let pt = crate::types::resolve(prog, t).expect("checker resolved param types");
             let p = cx.f.param(extra + i as u32);
-            cx.declare(n, p, is_ref);
+            cx.declare(n, p, pt);
         }
         cx
     }
@@ -638,6 +714,12 @@ impl<'a> Cx<'a> {
         self.scopes.iter().rev().find_map(|s| s.names.get(n)).copied()
     }
 
+    fn local_with_ty(&self, n: &str) -> Option<(V, Type)> {
+        self.scopes.iter().rev().find_map(|s| {
+            s.names.get(n).copied().map(|v| (v, s.types.get(n).cloned().expect("scope tracks local types")))
+        })
+    }
+
     fn lookup(&self, n: &str) -> V { self.local(n).expect("checker resolved name") }
 
     /// The variable in `slot`'s value: owned (inc'd) if it is a ref.
@@ -652,7 +734,8 @@ impl<'a> Cx<'a> {
 
     /// Bind `n` to `v`; a ref value's ownership moves to the variable. A variable that closures use
     /// gets a new box, which the scope owns.
-    fn declare(&mut self, n: &str, v: V, is_ref: bool) {
+    fn declare(&mut self, n: &str, v: V, t: Type) {
+        let is_ref = t.is_ref();
         let slot = self.f.vreg();
         let owned = if self.captured.contains(n) {
             let (size, drop) = (self.konst(24), self.f.vreg());
@@ -668,6 +751,7 @@ impl<'a> Cx<'a> {
         };
         let scope = self.scopes.last_mut().unwrap();
         scope.names.insert(n.into(), slot);
+        scope.types.insert(n.into(), t);
         if owned { scope.owned.push(slot); }
     }
 
@@ -675,7 +759,7 @@ impl<'a> Cx<'a> {
         match &s.kind {
             StmtKind::Let { name, value, .. } => {
                 let v = self.val(value);
-                self.declare(name, v, vty(value).is_ref());
+                self.declare(name, v, vty(value));
             }
             StmtKind::Assign { target, op, value } => {
                 let t = ty(target);
@@ -800,7 +884,7 @@ impl<'a> Cx<'a> {
                 self.push(Branch(c, bod, done));
                 self.goto(bod);
                 self.scopes.push(Scope::default());
-                self.declare(var, i, false); // a fresh binding per iteration (a fresh box if captured)
+                self.declare(var, i, Type::Int); // a fresh binding per iteration (a fresh box if captured)
                 self.loops.push((step, done, self.scopes.len() - 1));
                 self.block(body);
                 self.loops.pop();
@@ -823,7 +907,7 @@ impl<'a> Cx<'a> {
                     t => unreachable!("checker allows for-in only over lists and maps, found {t:?}"),
                 };
                 let elem_ref = et.is_ref();
-                self.scopes.push(Scope { names: HashMap::new(), owned: vec![l] });
+                self.scopes.push(Scope { owned: vec![l], ..Scope::default() });
                 let i = self.konst(0);
                 let (head, bod, step, done) = (self.f.block(), self.f.block(), self.f.block(), self.f.block());
                 self.push(Jump(head));
@@ -836,7 +920,7 @@ impl<'a> Cx<'a> {
                 let x = self.call("rt_list_get", vec![l, i, line]);
                 if elem_ref { self.inc(x); }
                 self.scopes.push(Scope::default());
-                self.declare(var, x, elem_ref); // a fresh binding per iteration (a fresh box if captured)
+                self.declare(var, x, et); // a fresh binding per iteration (a fresh box if captured)
                 self.loops.push((step, done, self.scopes.len() - 1)); // break/continue also release x
                 self.block(body);
                 self.loops.pop();
@@ -882,7 +966,7 @@ impl<'a> Cx<'a> {
     fn match_stmt(&mut self, subject: &Expr, arms: &[(&Pattern, &[Stmt])]) {
         let st = ty(subject);
         let s = self.val(subject); // evaluated once; the hidden scope owns it until the match ends
-        self.scopes.push(Scope { names: HashMap::new(), owned: vec![s] });
+        self.scopes.push(Scope { owned: vec![s], ..Scope::default() });
         let tag = self.f.vreg();
         self.push(Load(tag, s, 16));
         let end = self.f.block();
@@ -893,20 +977,20 @@ impl<'a> Cx<'a> {
                 self.dead_block();
             } else {
                 let (name, names) = crate::types::pattern_parts(pat);
-                // Variant index and whether each payload field is a ref.
-                let (vi, refs): (usize, Vec<bool>) = match &st {
+                // Variant index and payload field types.
+                let (vi, tys): (usize, Vec<Type>) = match &st {
                     Type::Enum(ei) => {
                         let vs = &self.prog.enums[*ei].variants;
                         let vi = vs.iter().position(|(v, _)| v == name).expect("checker resolved variant");
-                        let refs = vs[vi].1.iter()
-                            .map(|(_, t)| crate::types::resolve(self.prog, t).expect("checker resolved field types").is_ref())
+                        let tys = vs[vi].1.iter()
+                            .map(|(_, t)| crate::types::resolve(self.prog, t).expect("checker resolved field types"))
                             .collect();
-                        (vi, refs)
+                        (vi, tys)
                     }
-                    Type::Option(t) if name == "some" => (1, vec![t.is_ref()]),
+                    Type::Option(t) if name == "some" => (1, vec![(**t).clone()]),
                     Type::Option(_) => (0, vec![]),
-                    Type::Result(t) if name == "ok" => (0, if **t == Type::Void { vec![] } else { vec![t.is_ref()] }),
-                    Type::Result(_) => (1, vec![true]),
+                    Type::Result(t) if name == "ok" => (0, if **t == Type::Void { vec![] } else { vec![(**t).clone()] }),
+                    Type::Result(_) => (1, vec![Type::Error]),
                     t => unreachable!("checker allows matching only enums, optionals and results, found {t:?}"),
                 };
                 let k = self.konst(vi as i64);
@@ -914,8 +998,8 @@ impl<'a> Cx<'a> {
                 let (hit, next) = (self.f.block(), self.f.block());
                 self.push(Branch(c, hit, next));
                 self.goto(hit);
-                let binds: Vec<(String, i32, bool)> = // name, payload offset, is ref
-                    names.iter().enumerate().map(|(i, n)| (n.clone(), payload_off(i), refs[i])).collect();
+                let binds: Vec<(String, i32, Type)> = // name, payload offset, type
+                    names.iter().enumerate().map(|(i, n)| (n.clone(), payload_off(i), tys[i].clone())).collect();
                 self.arm_body(s, &binds, body);
                 self.push(Jump(end));
                 self.goto(next);
@@ -928,13 +1012,13 @@ impl<'a> Cx<'a> {
     }
 
     /// Bind the payload slots (owned: refs are inc'd) in a fresh scope and run the arm body.
-    fn arm_body(&mut self, s: V, binds: &[(String, i32, bool)], body: &[Stmt]) {
+    fn arm_body(&mut self, s: V, binds: &[(String, i32, Type)], body: &[Stmt]) {
         self.scopes.push(Scope::default());
-        for (n, off, r) in binds {
+        for (n, off, t) in binds {
             let x = self.f.vreg();
             self.push(Load(x, s, *off));
-            if *r { self.inc(x); }
-            self.declare(n, x, *r);
+            if t.is_ref() { self.inc(x); }
+            self.declare(n, x, t.clone());
         }
         self.block(body);
         self.release_scopes(self.scopes.len() - 1);
@@ -1040,16 +1124,17 @@ impl<'a> Cx<'a> {
     /// New closure object for `fn(params) -> ret: body`, holding the boxes of the variables it uses.
     fn closure(&mut self, params: &[(String, TypeExpr)], ret: &Option<TypeExpr>, body: &[Stmt]) -> V {
         // Free names that are not locals here are top-level fns: not captured.
-        let caps: Vec<(String, V)> = scan(params, body).free.into_iter().filter_map(|n| self.local(&n).map(|v| (n, v))).collect();
+        let caps: Vec<(String, V, Type)> = scan(params, body).free.into_iter().filter_map(|n| self.local_with_ty(&n).map(|(v, t)| (n, v, t))).collect();
         let name = format!("closure#{}", self.out.closures);
         self.out.closures += 1;
         let mut cx = Cx::new(self.prog, &mut *self.out, &name, self.file, 1, params, ret, body);
         let me = cx.f.param(0); // the closure object, borrowed by the call
-        for (i, (n, _)) in caps.iter().enumerate() {
+        for (i, (n, _, t)) in caps.iter().enumerate() {
             let b = cx.f.vreg(); // borrowed: the closure object keeps the box alive
             cx.push(Load(b, me, cap_off(i)));
             cx.boxes.insert(b);
             cx.scopes[0].names.insert(n.clone(), b);
+            cx.scopes[0].types.insert(n.clone(), t.clone());
         }
         let func = cx.func(body);
         self.out.funcs.push(func);
@@ -1065,13 +1150,77 @@ impl<'a> Cx<'a> {
         let code = self.f.vreg();
         self.push(AddrFunc(code, name));
         self.push(Store(o, 16, code));
-        for (i, (_, b)) in caps.iter().enumerate() {
+        for (i, (_, b, _)) in caps.iter().enumerate() {
             assert!(self.boxes.contains(b), "a captured variable lives in a box");
             self.inc(*b);
             self.push(Store(o, cap_off(i), *b));
         }
         // shortcut: a closure that captures a box holding itself (a recursive local closure) is a cycle and
         // leaks; fine for v1 (cycles leak, like other non-weak cycles), needs cycle collection to fix.
+        o
+    }
+
+    /// Closure object for `spawn(fn(): ...)`: captures outer `let` bindings into fresh isolated boxes using one shared
+    /// cross-thread `rt_copy_begin(1)` context so intra-spawn sharing and weak cycles stay connected across threads.
+    fn spawn_closure(&mut self, params: &[(String, TypeExpr)], ret: &Option<TypeExpr>, body: &[Stmt]) -> V {
+        let caps: Vec<(String, V, Type)> = scan(params, body).free.into_iter().filter_map(|n| self.local_with_ty(&n).map(|(v, t)| (n, v, t))).collect();
+        let name = format!("closure#{}", self.out.closures);
+        self.out.closures += 1;
+        let mut cx = Cx::new(self.prog, &mut *self.out, &name, self.file, 1, params, ret, body);
+        let me = cx.f.param(0);
+        for (i, (n, _, t)) in caps.iter().enumerate() {
+            let b = cx.f.vreg();
+            cx.push(Load(b, me, cap_off(i)));
+            cx.boxes.insert(b);
+            cx.scopes[0].names.insert(n.clone(), b);
+            cx.scopes[0].types.insert(n.clone(), t.clone());
+        }
+        let func = cx.func(body);
+        self.out.funcs.push(func);
+        let (size, drop) = (self.konst(cap_off(caps.len()) as i64), self.f.vreg());
+        if caps.is_empty() {
+            self.push(Const(drop, 0));
+        } else {
+            let offs: Vec<(i32, &str)> = (0..caps.len()).map(|i| (cap_off(i), "rt_dec")).collect();
+            self.out.funcs.push(dec_fields(&format!("drop#{name}"), &offs));
+            self.push(AddrFunc(drop, format!("drop#{name}")));
+        }
+        let o = self.call("rt_alloc", vec![size, drop]);
+        let code = self.f.vreg();
+        self.push(AddrFunc(code, name));
+        self.push(Store(o, 16, code));
+        let needs_ctx = caps.iter().any(|(_, _, t)| *t == Type::Str || deep_copied(t));
+        let ctx = needs_ctx.then(|| {
+            let one = self.konst(1);
+            self.call("rt_copy_begin", vec![one])
+        });
+        for (i, (_, slot, cap_ty)) in caps.iter().enumerate() {
+            let raw = if self.boxes.contains(slot) {
+                let r = self.f.vreg();
+                self.push(Load(r, *slot, 16));
+                r
+            } else {
+                *slot
+            };
+            let copied = if let Some(ctx) = ctx {
+                copy_val(&mut self.f, self.prog, self.out, cap_ty, raw, ctx)
+            } else {
+                if cap_ty.is_ref() { self.inc(raw); }
+                raw
+            };
+            let (bsz, bdrop) = (self.konst(24), self.f.vreg());
+            if cap_ty.is_ref() {
+                self.push(AddrFunc(bdrop, "rt_box_drop_ref".into()));
+            } else {
+                self.push(Const(bdrop, 0));
+            }
+            let b = self.call("rt_alloc", vec![bsz, bdrop]);
+            self.push(Store(b, 16, copied));
+            self.push(Store(o, cap_off(i), b));
+        }
+        if let Some(ctx) = ctx {
+            self.push(Call(None, "rt_copy_finish".into(), vec![ctx]));
+        }
         o
     }
 
@@ -1278,6 +1427,24 @@ impl<'a> Cx<'a> {
                 self.dec(x);
                 r
             }
+            ExprKind::Call { name, .. } if name == "channel" => {
+                let Type::Channel(et) = ty(e) else { unreachable!() };
+                let is_ref = self.konst(et.is_ref() as i64);
+                self.call("rt_chan_new", vec![is_ref])
+            }
+            ExprKind::Call { name, args } if name == "spawn" => {
+                let clo = match &args[0].kind {
+                    ExprKind::Closure { params, ret, body } => self.spawn_closure(params, ret, body),
+                    ExprKind::Name(fn_name) => {
+                        let c = self.f.vreg();
+                        self.push(AddrData(c, format!("clo#{fn_name}")));
+                        c
+                    }
+                    _ => unreachable!("checker allows only closure or top-level fn in spawn"),
+                };
+                let loc = self.loc(e.line);
+                self.call("rt_spawn", vec![clo, loc])
+            }
             ExprKind::Call { name, args } if crate::ui::signature(name).is_some() => {
                 let rt = format!("rt_{}", name.replace('.', "_"));
                 return self.ui_call(&rt, &args.iter().collect::<Vec<_>>(), e);
@@ -1434,6 +1601,51 @@ impl<'a> Cx<'a> {
                     if vty(p).is_ref() { self.dec(v); } // args are borrowed by the helpers
                 }
                 return Some(r);
+            }
+            ExprKind::Method { recv, name, args } if matches!(ty(recv), Type::Channel(_)) => {
+                let Type::Channel(et) = ty(recv) else { unreachable!() };
+                let mut parts = vec![&**recv];
+                parts.extend(args);
+                let vs = self.vals(&parts);
+                let ch = vs[0];
+                let r = match name.as_str() {
+                    "send" => {
+                        let val = vs[1];
+                        let sent = if *et == Type::Str {
+                            let s = self.call("rt_clone_str", vec![val]);
+                            self.dec(val);
+                            s
+                        } else if deep_copied(&et) {
+                            let (cname, code) = (copy_fn(self.prog, self.out, &et), self.f.vreg());
+                            self.push(AddrFunc(code, cname));
+                            let c = self.call("rt_send_copy", vec![val, code]);
+                            self.dec(val);
+                            c
+                        } else {
+                            val
+                        };
+                        let loc = self.loc(e.line);
+                        self.push(Call(None, "rt_chan_send".into(), vec![ch, sent, loc]));
+                        None
+                    }
+                    "recv" => Some(self.call("rt_chan_recv", vec![ch])),
+                    "try_recv" => Some(self.call("rt_chan_try_recv", vec![ch])),
+                    "close" => {
+                        self.push(Call(None, "rt_chan_close".into(), vec![ch]));
+                        None
+                    }
+                    _ => unreachable!("checker rejects other channel methods"),
+                };
+                self.dec(ch);
+                return r;
+            }
+            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Thread => {
+                let t = self.val(recv);
+                if name == "join" {
+                    self.push(Call(None, "rt_thread_join".into(), vec![t]));
+                }
+                self.dec(t);
+                return None;
             }
             ExprKind::Method { recv, name, args } => {
                 let mut parts = vec![&**recv];
