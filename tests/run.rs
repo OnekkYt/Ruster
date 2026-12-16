@@ -398,7 +398,7 @@ mod ir_tests {
         f.push(Ret(None));
         let mut m = module(vec![f.finish()]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
-        ruster::runtime::add_runtime(&mut m, leak_check, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, leak_check, codegen::Target::Linux, false, false);
         m
     }
 
@@ -442,7 +442,7 @@ mod ir_tests {
         }
         f.push(Ret(None));
         m.funcs.push(f.finish());
-        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false, false);
         m.funcs.push(ruster::os_windows::rt_utf8_to_utf16());
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
@@ -511,7 +511,7 @@ mod ir_tests {
         want += "2\nhe1\n3\nllo1\n0\n1\n";
         f.push(Ret(None));
         m.funcs.push(f.finish());
-        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false, false);
         ruster::os_windows::add_console_input(&mut m);
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
@@ -552,7 +552,7 @@ mod ir_tests {
         }
         f.push(Ret(None));
         m.funcs.push(f.finish());
-        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false, false);
         ruster::ui_windows::add_portable_helpers(&mut m);
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
@@ -582,7 +582,7 @@ mod ir_tests {
         }
         f.push(Ret(None));
         m.funcs.push(f.finish());
-        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false, false);
         ruster::ui_windows::add_portable_helpers(&mut m);
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
@@ -613,7 +613,7 @@ mod ir_tests {
         f.push(Call(None, "os_write".into(), vec![out, buf, len]));
         f.push(Ret(None));
         m.funcs.push(f.finish());
-        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, false, codegen::Target::Linux, false, false);
         ruster::ui_windows::add_portable_helpers(&mut m);
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
@@ -664,7 +664,7 @@ mod ir_tests {
         f.push(Ret(None));
         let mut m = module(vec![f.finish(), d.finish()]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
-        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false, false);
         let (code, _, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
     }
@@ -870,7 +870,7 @@ mod ir_tests {
         f.push(Call(Some(unused), "os_free".into(), vec![buf, pg]));
         f.push(Ret(None));
         m.funcs.push(f.finish());
-        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false, false);
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
         assert_eq!(String::from_utf8_lossy(&out), "1\n".repeat(want_vals.len()));
@@ -960,10 +960,242 @@ mod ir_tests {
 
         let mut m = module(vec![child, f.finish()]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
-        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false);
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, false, false);
         let (code, out, err) = run_elf(codegen::compile(&m, "_start", codegen::Target::Linux));
         assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
         assert_eq!(String::from_utf8_lossy(&out), "1\n".repeat(4));
+    }
+
+    fn threaded_linux_program(gui: bool, workers: i64) -> Vec<u8> {
+        // shared block offsets: [0] mutex, [8] barrier_cv, [16] counter, [24] ready_count,
+        // [32] go_flag, [40] atomic_drop_count, [48] atomic_obj, [56] worker_ok_count,
+        // [64] done_count, [72] done_cv.
+        let mut ad = FnBuilder::new("atomic_drop", 1);
+        let (p, sh, c40, addr40, one, old) = (ad.param(0), ad.vreg(), ad.vreg(), ad.vreg(), ad.vreg(), ad.vreg());
+        ad.push(Load(sh, p, 24));
+        ad.push(Const(c40, 40));
+        ad.push(Bin(BinOp::Add, addr40, sh, c40));
+        ad.push(Const(one, 1));
+        ad.push(AtomicAdd64(old, addr40, one));
+        ad.push(Ret(None));
+
+        let mut w = FnBuilder::new("worker", 1);
+        let sh = w.param(0);
+        let kv = |f: &mut FnBuilder, n: i64| { let v = f.vreg(); f.push(Const(v, n)); v };
+        let (zero, one, c4, c8, c56, c72, nw) = (
+            kv(&mut w, 0), kv(&mut w, 1), kv(&mut w, 4), kv(&mut w, 8), kv(&mut w, 56), kv(&mut w, 72), kv(&mut w, workers),
+        );
+        // Check TLS_IS_MAIN == 0 on worker
+        let (tls, ism, is_w, aok, unused) = (w.vreg(), w.vreg(), w.vreg(), w.vreg(), w.vreg());
+        w.push(Call(Some(tls), "os_tls_get".into(), vec![]));
+        w.push(Load(ism, tls, 8));
+        w.push(Cmp(Cond::E, is_w, ism, zero));
+        w.push(Bin(BinOp::Add, aok, sh, c56));
+        w.push(AtomicAdd64(unused, aok, is_w));
+
+        // Condvar barrier
+        let (bcv, dcv) = (w.vreg(), w.vreg());
+        w.push(Bin(BinOp::Add, bcv, sh, c8));
+        w.push(Bin(BinOp::Add, dcv, sh, c72));
+        w.push(Call(None, "os_mutex_lock".into(), vec![sh]));
+        let (rc, rc1, all) = (w.vreg(), w.vreg(), w.vreg());
+        w.push(Load(rc, sh, 24));
+        w.push(Bin(BinOp::Add, rc1, rc, one));
+        w.push(Store(sh, 24, rc1));
+        w.push(Cmp(Cond::E, all, rc1, nw));
+        let (sig_main, whelp, wwait, wdone) = (w.block(), w.block(), w.block(), w.block());
+        w.push(Branch(all, sig_main, whelp));
+        w.switch_to(sig_main);
+        w.push(Call(None, "os_cond_signal".into(), vec![dcv]));
+        w.push(Jump(whelp));
+        w.switch_to(whelp);
+        let go = w.vreg();
+        w.push(Load(go, sh, 32));
+        w.push(Branch(go, wdone, wwait));
+        w.switch_to(wwait);
+        w.push(Call(None, "os_cond_wait".into(), vec![bcv, sh]));
+        w.push(Jump(whelp));
+        w.switch_to(wdone);
+        w.push(Call(None, "os_mutex_unlock".into(), vec![sh]));
+
+        // 200 mutex-protected counter increments
+        let (i, lim200) = (w.vreg(), kv(&mut w, 200));
+        w.push(Copy(i, zero));
+        let (lh1, lb1, ld1) = (w.block(), w.block(), w.block());
+        w.push(Jump(lh1));
+        w.switch_to(lh1);
+        let more1 = w.vreg();
+        w.push(Cmp(Cond::L, more1, i, lim200));
+        w.push(Branch(more1, lb1, ld1));
+        w.switch_to(lb1);
+        w.push(Call(None, "os_mutex_lock".into(), vec![sh]));
+        let (cnt, cnt1) = (w.vreg(), w.vreg());
+        w.push(Load(cnt, sh, 16));
+        w.push(Bin(BinOp::Add, cnt1, cnt, one));
+        w.push(Store(sh, 16, cnt1));
+        w.push(Call(None, "os_mutex_unlock".into(), vec![sh]));
+        w.push(Bin(BinOp::Add, i, i, one));
+        w.push(Jump(lh1));
+        w.switch_to(ld1);
+
+        // 50 concurrent list/str/int_to_str/float_to_str alloc+free cycles
+        let (j, lim50, bits) = (w.vreg(), kv(&mut w, 50), kv(&mut w, (1.5f64).to_bits() as i64));
+        w.push(Copy(j, zero));
+        let (lh2, lb2, ld2) = (w.block(), w.block(), w.block());
+        w.push(Jump(lh2));
+        w.switch_to(lh2);
+        let more2 = w.vreg();
+        w.push(Cmp(Cond::L, more2, j, lim50));
+        w.push(Branch(more2, lb2, ld2));
+        w.switch_to(lb2);
+        let (lst, s1, s2, s3) = (w.vreg(), w.vreg(), w.vreg(), w.vreg());
+        w.push(Call(Some(lst), "rt_list_new".into(), vec![c4, one]));
+        w.push(Call(Some(s1), "rt_int_to_str".into(), vec![j]));
+        w.push(Call(Some(s2), "rt_float_to_str".into(), vec![bits]));
+        w.push(Call(Some(s3), "rt_str_concat".into(), vec![s1, s2]));
+        w.push(Call(None, "rt_list_push".into(), vec![lst, s3]));
+        w.push(Call(None, "rt_dec".into(), vec![s1]));
+        w.push(Call(None, "rt_dec".into(), vec![s2]));
+        w.push(Call(None, "rt_dec".into(), vec![lst]));
+        w.push(Bin(BinOp::Add, j, j, one));
+        w.push(Jump(lh2));
+        w.switch_to(ld2);
+
+        // 100 ATOMIC_OBJ rt_inc/rt_dec cycles + release worker's shared reference
+        let (aobj, k_a, lim100) = (w.vreg(), w.vreg(), kv(&mut w, 100));
+        w.push(Load(aobj, sh, 48));
+        w.push(Copy(k_a, zero));
+        let (lh3, lb3, ld3) = (w.block(), w.block(), w.block());
+        w.push(Jump(lh3));
+        w.switch_to(lh3);
+        let more3 = w.vreg();
+        w.push(Cmp(Cond::L, more3, k_a, lim100));
+        w.push(Branch(more3, lb3, ld3));
+        w.switch_to(lb3);
+        w.push(Call(None, "rt_inc".into(), vec![aobj]));
+        w.push(Call(None, "rt_dec".into(), vec![aobj]));
+        w.push(Bin(BinOp::Add, k_a, k_a, one));
+        w.push(Jump(lh3));
+        w.switch_to(ld3);
+        w.push(Call(None, "rt_dec".into(), vec![aobj]));
+
+        // Concurrent stdout print + done signal
+        w.push(Call(None, "rt_print_int".into(), vec![one]));
+        w.push(Call(None, "os_mutex_lock".into(), vec![sh]));
+        let (dc, dc1) = (w.vreg(), w.vreg());
+        w.push(Load(dc, sh, 64));
+        w.push(Bin(BinOp::Add, dc1, dc, one));
+        w.push(Store(sh, 64, dc1));
+        w.push(Call(None, "os_cond_signal".into(), vec![dcv]));
+        w.push(Call(None, "os_mutex_unlock".into(), vec![sh]));
+        w.push(Ret(None));
+
+        let mut f = FnBuilder::new("u_main", 0);
+        let (pg, c32, m2, one_m, c8m, c72m, nwm) = (
+            kv(&mut f, 4096), kv(&mut f, 32), kv(&mut f, -2), kv(&mut f, 1), kv(&mut f, 8), kv(&mut f, 72), kv(&mut f, workers),
+        );
+        let shared = f.vreg();
+        f.push(Call(Some(shared), "os_alloc".into(), vec![pg]));
+        let (ao, dfn) = (f.vreg(), f.vreg());
+        f.push(Call(Some(ao), "rt_mem_alloc".into(), vec![c32]));
+        f.push(AddrFunc(dfn, "atomic_drop".into()));
+        f.push(Store(ao, 0, m2));
+        f.push(Store(ao, 8, dfn));
+        f.push(Store(ao, 16, one_m));
+        f.push(Store(ao, 24, shared));
+        f.push(Store(shared, 48, ao));
+        for _ in 0..workers {
+            f.push(Call(None, "rt_inc".into(), vec![ao]));
+        }
+        let wfn = f.vreg();
+        f.push(AddrFunc(wfn, "worker".into()));
+        let mut handles = vec![];
+        for _ in 0..workers {
+            let h = f.vreg();
+            f.push(Call(Some(h), "os_thread_spawn".into(), vec![wfn, shared]));
+            handles.push(h);
+        }
+        let (bcv_m, dcv_m) = (f.vreg(), f.vreg());
+        f.push(Bin(BinOp::Add, bcv_m, shared, c8m));
+        f.push(Bin(BinOp::Add, dcv_m, shared, c72m));
+        f.push(Call(None, "os_mutex_lock".into(), vec![shared]));
+        let (bh, bw, bd) = (f.block(), f.block(), f.block());
+        f.push(Jump(bh));
+        f.switch_to(bh);
+        let (rcm, waitm) = (f.vreg(), f.vreg());
+        f.push(Load(rcm, shared, 24));
+        f.push(Cmp(Cond::L, waitm, rcm, nwm));
+        f.push(Branch(waitm, bw, bd));
+        f.switch_to(bw);
+        f.push(Call(None, "os_cond_wait".into(), vec![dcv_m, shared]));
+        f.push(Jump(bh));
+        f.switch_to(bd);
+        f.push(Store(shared, 32, one_m));
+        f.push(Call(None, "os_cond_broadcast".into(), vec![bcv_m]));
+        f.push(Call(None, "os_mutex_unlock".into(), vec![shared]));
+
+        let half = handles.len() / 2;
+        for &h in &handles[half..] {
+            f.push(Call(None, "os_thread_detach".into(), vec![h]));
+        }
+        for &h in &handles[..half] {
+            f.push(Call(None, "os_thread_join".into(), vec![h]));
+        }
+        f.push(Call(None, "rt_dec".into(), vec![ao]));
+        f.push(Call(None, "os_mutex_lock".into(), vec![shared]));
+        let (dh, dw, dd) = (f.block(), f.block(), f.block());
+        f.push(Jump(dh));
+        f.switch_to(dh);
+        let (dcm, waitd) = (f.vreg(), f.vreg());
+        f.push(Load(dcm, shared, 64));
+        f.push(Cmp(Cond::L, waitd, dcm, nwm));
+        f.push(Branch(waitd, dw, dd));
+        f.switch_to(dw);
+        f.push(Call(None, "os_cond_wait".into(), vec![dcv_m, shared]));
+        f.push(Jump(dh));
+        f.switch_to(dd);
+        f.push(Call(None, "os_mutex_unlock".into(), vec![shared]));
+
+        let (mtls, mism, wok, cnt, dcnt, ufree) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());
+        f.push(Call(Some(mtls), "os_tls_get".into(), vec![]));
+        f.push(Load(mism, mtls, 8));
+        f.push(Load(wok, shared, 56));
+        f.push(Load(cnt, shared, 16));
+        f.push(Load(dcnt, shared, 40));
+        for v in [mism, wok, cnt, dcnt] {
+            f.push(Call(None, "rt_print_int".into(), vec![v]));
+        }
+        f.push(Call(None, "rt_threads_wait_all".into(), vec![]));
+        f.push(Call(Some(ufree), "os_free".into(), vec![shared, pg]));
+        f.push(Ret(None));
+
+        let mut m = module(vec![ad.finish(), w.finish(), f.finish()]);
+        m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
+        ruster::runtime::add_runtime(&mut m, true, codegen::Target::Linux, gui, true);
+        if gui {
+            ruster::ir::retain_reachable(&mut m, "_start");
+        }
+        codegen::compile_image(&m, "_start", codegen::Target::Linux, gui)
+    }
+
+    #[test]
+    fn threaded_runtime_linux_static() {
+        let (code, out, err) = run_elf(threaded_linux_program(false, 4));
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(String::from_utf8_lossy(&out), "1\n1\n1\n1\n1\n4\n800\n1\n");
+    }
+
+    #[test]
+    fn threaded_runtime_linux_dynamic() {
+        let bin = threaded_linux_program(true, 2);
+        let (libs, syms) = super::dyn_elf_tests::parse_dyn_elf(&bin);
+        assert!(libs.contains(&"libc.so.6".to_string()), "libs: {libs:?}");
+        for req in ["pthread_key_create", "pthread_getspecific", "pthread_setspecific", "pthread_create", "pthread_join", "pthread_detach"] {
+            assert!(syms.contains(&req.to_string()), "missing {req} in {syms:?}");
+        }
+        let (code, out, err) = run_elf(bin);
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(String::from_utf8_lossy(&out), "1\n1\n1\n2\n400\n1\n");
     }
 }
 
@@ -1448,6 +1680,77 @@ mod pe_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(r.status.code(), Some(0), "{}", String::from_utf8_lossy(&r.stderr));
         parse(exe.expect("prog.exe written"));
+    }
+
+    #[test]
+    fn threaded_windows_pe() {
+        for gui in [false, true] {
+            let mut w = FnBuilder::new("win_worker", 1);
+            w.push(Ret(None));
+            let mut f = FnBuilder::new("u_main", 0);
+            let (fn_ptr, zero, lock, cv, r, t, h, line) = (
+                f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(),
+            );
+            f.push(Const(zero, 0));
+            f.push(AddrData(lock, "io_stdout_lock".into()));
+            f.push(AddrData(cv, "active_cond".into()));
+            f.push(AddrFunc(fn_ptr, "win_worker".into()));
+            f.push(Call(Some(h), "os_thread_spawn".into(), vec![fn_ptr, zero]));
+            f.push(Call(None, "os_thread_join".into(), vec![h]));
+            f.push(Call(None, "os_thread_detach".into(), vec![h]));
+            f.push(Call(None, "os_mutex_lock".into(), vec![lock]));
+            f.push(Call(None, "os_cond_wait".into(), vec![cv, lock]));
+            f.push(Call(None, "os_cond_signal".into(), vec![cv]));
+            f.push(Call(None, "os_cond_broadcast".into(), vec![cv]));
+            f.push(Call(None, "os_mutex_unlock".into(), vec![lock]));
+            f.push(Call(Some(t), "os_tls_get".into(), vec![]));
+            f.push(Call(None, "rt_print_int".into(), vec![zero]));
+            f.push(Call(Some(r), "rt_io_read_line".into(), vec![]));
+            if gui {
+                let (s, win) = (f.vreg(), f.vreg());
+                f.push(AddrData(s, "imm_str".into()));
+                f.push(Const(line, 1));
+                f.push(Call(Some(win), "rt_ui_window".into(), vec![s, line, line, line]));
+                f.push(Call(None, "rt_ui_alert".into(), vec![s, line]));
+            }
+            f.push(Ret(None));
+
+            let imm_str = [(-1i64).to_le_bytes().as_slice(), &[0; 8], &ruster::runtime::lp(b"x")].concat();
+            let mut m = Module {
+                funcs: vec![w.finish(), f.finish()],
+                rodata: vec![
+                    ("file_names".into(), ruster::runtime::lp(b"t.rus")),
+                    ("imm_str".into(), imm_str),
+                ],
+                rodata_funcs: vec![],
+                data: vec![],
+            };
+            ruster::runtime::add_runtime(&mut m, true, Target::Windows, gui, true);
+            ruster::ir::retain_reachable(&mut m, "_start");
+            let bin = codegen::compile_image(&m, "_start", Target::Windows, gui);
+            let pe = parse(bin.clone());
+            assert_eq!(pe.subsystem, if gui { 2 } else { 3 });
+            let k32 = &pe.imports.iter().find(|(d, _)| d == "kernel32.dll").unwrap().1;
+            for sym in [
+                "CreateThread", "WaitForSingleObject", "CloseHandle",
+                "TlsAlloc", "TlsGetValue", "TlsSetValue",
+                "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+                "SleepConditionVariableSRW", "WakeConditionVariable", "WakeAllConditionVariable",
+                "SetThreadStackGuarantee",
+            ] {
+                assert!(k32.iter().any(|(n, _)| n == sym), "gui={gui} lacks kernel32!{sym}: {k32:?}");
+            }
+            let path = tmp_exe(&format!("thr_{gui}.exe"), &bin);
+            let (x, d) = (objdump("-x", &path), objdump("-d", &path));
+            let _ = std::fs::remove_file(&path);
+            assert!(x.contains("file format pei-x86-64"), "{x}");
+            assert!(import_calls_aligned(&d) > 0, "gui={gui}");
+        }
+        // Non-threaded Windows binary must NOT import any thread/TLS/SRWLOCK/CV APIs.
+        let hello = import_names("hello.rus");
+        for sym in ["CreateThread", "TlsAlloc", "AcquireSRWLockExclusive", "SleepConditionVariableSRW"] {
+            assert!(!hello.contains(&sym.to_string()), "non-threaded hello imported {sym}: {hello:?}");
+        }
     }
 }
 
@@ -1982,7 +2285,7 @@ mod linux_ui_tests {
             rodata_funcs: vec![],
             data: vec![],
         };
-        ruster::runtime::add_runtime(&mut m, true, Target::Linux, true);
+        ruster::runtime::add_runtime(&mut m, true, Target::Linux, true, false);
         ruster::ir::retain_reachable(&mut m, "_start");
         let bin = codegen::compile_image(&m, "_start", Target::Linux, true);
         let dir = temp_dir("alert_live");

@@ -100,10 +100,16 @@ fn wide(s: &str) -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_by
 
 /// rt_ui_window(title, w, h, loc) -> window: registers the window and canvas classes, creates the (hidden) window
 /// with a w x h client area in 96-DPI pixels, scaled to the system DPI.
-fn rt_ui_window() -> Func {
+fn rt_ui_window(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_ui_window", 4);
     let (title, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3));
     let (made, zero, one) = (data(&mut f, "ui_window_made"), k(&mut f, 0), k(&mut f, 1));
+    if threaded {
+        let tls = call(&mut f, "os_tls_get", vec![]);
+        let main = load(&mut f, tls, crate::runtime::TLS_IS_MAIN);
+        let not_main = cmp(&mut f, Cond::E, main, zero);
+        panic_if(&mut f, not_main, "msg_ui_main_thread", loc);
+    }
     let again = load(&mut f, made, 0);
     panic_if(&mut f, again, "msg_ui_one_window", loc);
     f.push(Store(made, 0, one));
@@ -317,10 +323,16 @@ fn rt_ui_set_title() -> Func {
 }
 
 /// rt_ui_alert(msg, loc): an OK message box, modal to the window while it is open.
-fn rt_ui_alert() -> Func {
+fn rt_ui_alert(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_ui_alert", 2);
-    let msg = f.param(0);
+    let (msg, loc) = (f.param(0), f.param(1));
     let (owner, zero) = (f.vreg(), k(&mut f, 0));
+    if threaded {
+        let tls = call(&mut f, "os_tls_get", vec![]);
+        let main = load(&mut f, tls, crate::runtime::TLS_IS_MAIN);
+        let not_main = cmp(&mut f, Cond::E, main, zero);
+        panic_if(&mut f, not_main, "msg_ui_main_thread", loc);
+    }
     let t = call(&mut f, "ui_wstr", vec![msg, zero]);
     f.push(Copy(owner, zero));
     let (has, own, show) = (f.block(), f.block(), f.block());
@@ -451,13 +463,13 @@ pub fn add_portable_helpers(m: &mut Module) {
 /// ui_panic_box(name, line, msg): rt_panic's `panic at <name>:<line>: <msg>` in an error message box (title
 /// `Ruster panic`). From now on the window procedure only calls DefWindowProcW, so no Ruster code runs while the
 /// box is up (a handler that panics again, an on_draw panicking on every repaint).
-fn ui_panic_box() -> Func {
+fn ui_panic_box(threaded: bool) -> Func {
     let mut f = FnBuilder::new("ui_panic_box", 3);
     let (name, line, msg) = (f.param(0), f.param(1), f.param(2));
     let (panicking, one, eight, c32) = (data(&mut f, "ui_panicking"), k(&mut f, 1), k(&mut f, 8), k(&mut f, 32));
     f.push(Store(panicking, 0, one));
     let pos = call(&mut f, "rt_fmt_int", vec![line]);
-    let nb = data(&mut f, "numbuf");
+    let nb = crate::runtime::rt_slot(&mut f, threaded, "numbuf", crate::runtime::TLS_NUMBUF);
     let end = bin(&mut f, BinOp::Add, nb, c32); // rt_fmt_int's digits end at numbuf + 32
     let digits = bin(&mut f, BinOp::Sub, end, pos);
     let (pre, colon, colon_sp) = (data(&mut f, "panic_pre"), data(&mut f, "str_colon"), data(&mut f, "str_colon_sp"));
@@ -512,7 +524,7 @@ fn ui_oom_box() -> Func {
 
 /// ui_leak_box(n): --leak-check's report in a warning box (title `Ruster leak check`): `leak: <n> objects`, or
 /// `leak: gdi objects` for n = -1. The text is widened from ASCII into a static buffer.
-fn ui_leak_box() -> Func {
+fn ui_leak_box(threaded: bool) -> Func {
     let mut f = FnBuilder::new("ui_leak_box", 1);
     let n = f.param(0);
     let (text, zero, eight) = (f.vreg(), k(&mut f, 0), k(&mut f, 8));
@@ -525,7 +537,8 @@ fn ui_leak_box() -> Func {
     f.push(Jump(show));
     f.switch_to(count);
     let pos = call(&mut f, "rt_fmt_int", vec![n]);
-    let (nb, c32) = (data(&mut f, "numbuf"), k(&mut f, 32));
+    let nb = crate::runtime::rt_slot(&mut f, threaded, "numbuf", crate::runtime::TLS_NUMBUF);
+    let c32 = k(&mut f, 32);
     let end = bin(&mut f, BinOp::Add, nb, c32); // rt_fmt_int's digits end at numbuf + 32
     let digits = bin(&mut f, BinOp::Sub, end, pos);
     let (pre, post) = (data(&mut f, "leak_pre"), data(&mut f, "leak_post"));
@@ -1245,9 +1258,9 @@ fn ui_wndproc() -> Func {
     f
 }
 
-pub fn add_ui_windows(m: &mut Module, leak_check: bool) {
-    m.funcs.extend([rt_ui_window(), ui_window_drop(), ui_check_open(), ui_focus_text(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
-        rt_ui_alert(), ui_drop_quit(), ui_wstr(), ui_panic_box(), ui_final_box(), ui_oom_box(), ui_leak_box(), ui_layout(), ui_wndproc(),
+pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
+    m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus_text(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
+        rt_ui_alert(threaded), ui_drop_quit(), ui_wstr(), ui_panic_box(threaded), ui_final_box(), ui_oom_box(), ui_leak_box(threaded), ui_layout(), ui_wndproc(),
         ui_widget(), ui_widget_drop(), rt_ui_textbox(), rt_ui_button(), rt_ui_on_click(), rt_ui_click(), rt_ui_text(),
         rt_ui_set_text(), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(), rt_ui_extent("rt_ui_width", 0),
         rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(), rt_ui_line(), rt_ui_rect(),
@@ -1256,6 +1269,9 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool) {
     for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"), ("msg_ui_create", "cannot create the window")] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
+    }
+    if threaded {
+        m.rodata.push(("msg_ui_main_thread".into(), lp(b"ui can only be used on the main thread")));
     }
     for (n, s) in [(CLASS_NAME, "RusterWindow"), ("ui_alert_title", "Ruster"), ("ui_panic_title", "Ruster panic"),
         ("ui_edit_class", "EDIT"), ("ui_button_class", "BUTTON"), (CANVAS_CLASS, "RusterCanvas"),
@@ -1343,7 +1359,7 @@ mod tests {
 
     fn windows_module(gui: bool) -> Module {
         let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
-        crate::runtime::add_runtime(&mut m, false, Target::Windows, gui);
+        crate::runtime::add_runtime(&mut m, false, Target::Windows, gui, false);
         m
     }
 
@@ -1419,7 +1435,7 @@ mod tests {
     fn gdi_count_only_with_leak_check() {
         for leak in [false, true] {
             let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
-            crate::runtime::add_runtime(&mut m, leak, Target::Windows, true);
+            crate::runtime::add_runtime(&mut m, leak, Target::Windows, true, false);
             let cp = m.funcs.iter().find(|f| f.name == "ui_canvas_proc").unwrap();
             let ins: Vec<&crate::ir::Inst> = cp.blocks.iter().flatten().collect();
             let at = |sym: &str| ins.iter().enumerate().filter(|(_, i)| matches!(i, CallImport(_, _, s, _) if *s == sym)).map(|(n, _)| n).collect::<Vec<_>>();
@@ -1523,7 +1539,7 @@ mod tests {
     fn oom_and_leaks_show_a_box_in_gui_programs() {
         for gui in [false, true] {
             let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
-            crate::runtime::add_runtime(&mut m, true, Target::Windows, gui);
+            crate::runtime::add_runtime(&mut m, true, Target::Windows, gui, false);
             assert_eq!(calls(&m, "rt_oom", "ui_oom_box"), gui);
             let start = m.funcs.iter().find(|f| f.name == "_start").unwrap();
             let boxes = start.blocks.iter().flatten().filter(|i| matches!(i, Call(_, n, _) if n == "ui_leak_box")).count();

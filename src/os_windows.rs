@@ -8,7 +8,7 @@
 //! `cpath` is a NUL-terminated UTF-8 buffer, converted to UTF-16 for the `...W` calls.
 //! BOOL/DWORD results leave rax's upper 32 bits undefined: every one is masked before use.
 use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{bin, call, cmp, data, k, load};
+use crate::runtime::{bin, call, cmp, data, k, load, rt_slot, TLS_IS_MAIN, TLS_OS_GUARANTEE, TLS_OS_SCRATCH, TLS_PAGE, TLS_SELF};
 use crate::x86::Cond;
 
 const K32: &str = "kernel32.dll";
@@ -77,7 +77,7 @@ fn os_win_handle() -> Func {
 }
 
 /// os_write(fd, buf, n) -> n, or -errno: WriteFile until everything is written.
-fn os_write() -> Func {
+fn os_write(threaded: bool) -> Func {
     let mut f = FnBuilder::new("os_write", 3);
     let (fd, buf, n) = (f.param(0), f.param(1), f.param(2));
     let h = call(&mut f, "os_win_handle", vec![fd]);
@@ -87,7 +87,11 @@ fn os_write() -> Func {
     f.switch_to(head);
     let left = bin(&mut f, BinOp::Sub, n, done);
     ret_if(&mut f, Cond::Le, left, zero, done);
-    let (chunk, at, cnt) = (min(&mut f, left, MAX_IO), bin(&mut f, BinOp::Add, buf, done), data(&mut f, "os_win_count"));
+    let (chunk, at, cnt) = (
+        min(&mut f, left, MAX_IO),
+        bin(&mut f, BinOp::Add, buf, done),
+        rt_slot(&mut f, threaded, "os_win_count", TLS_OS_SCRATCH),
+    );
     let r = imp(&mut f, "WriteFile", vec![h, at, chunk, cnt, zero]);
     let ok = dword(&mut f, r);
     let (failed, wrote) = (f.block(), f.block());
@@ -119,11 +123,11 @@ const CARRY: i64 = 3 * (CONSOLE_UNITS + 1);
 /// os_read(fd, buf, n) -> bytes read (0 = end of input), or -errno. A closed pipe is end of input.
 /// Console stdin is read as UTF-16 with ReadConsoleW and converted to UTF-8 into `os_win_carry`, which later calls
 /// drain: ReadFile on a console returns non-ASCII input as NUL on Windows 10 even with code page 65001.
-fn os_read() -> Func {
+fn os_read(threaded: bool) -> Func {
     let mut f = FnBuilder::new("os_read", 3);
     let (fd, buf, n) = (f.param(0), f.param(1), f.param(2));
     let h = call(&mut f, "os_win_handle", vec![fd]);
-    let (zero, cnt) = (k(&mut f, 0), data(&mut f, "os_win_count"));
+    let (zero, cnt) = (k(&mut f, 0), rt_slot(&mut f, threaded, "os_win_count", TLS_OS_SCRATCH));
     let (head, console, file) = (f.block(), f.block(), f.block());
     f.push(Branch(fd, file, head));
 
@@ -393,13 +397,42 @@ fn overflow_handler() -> Func {
     f
 }
 
-/// os_init(): UTF-8 console input and output, 64 KiB of stack kept for the overflow handler, the handler itself.
-fn os_init() -> Func {
+/// os_init(): UTF-8 console input and output, 64 KiB of stack kept for the overflow handler, the handler itself;
+/// when `threaded`, allocate a TLS slot and initialize main's ThreadState first.
+fn os_init(threaded: bool) -> Func {
     let mut f = FnBuilder::new("os_init", 0);
+    if threaded {
+        let raw_key = imp(&mut f, "TlsAlloc", vec![]);
+        let key = dword(&mut f, raw_key);
+        let (bad_k, ok_k, m1) = (f.block(), f.block(), k(&mut f, 0xffff_ffff));
+        let is_bad = cmp(&mut f, Cond::E, key, m1);
+        f.push(Branch(is_bad, bad_k, ok_k));
+        f.switch_to(bad_k);
+        let c101 = k(&mut f, 101);
+        f.push(CallImport(None, K32, "ExitProcess", vec![c101]));
+        f.push(Trap);
+        f.switch_to(ok_k);
+        let ka = data(&mut f, "os_tls_key");
+        f.push(Store(ka, 0, key));
+        let pg = k(&mut f, TLS_PAGE);
+        let tls = call(&mut f, "os_alloc", vec![pg]);
+        let (bad_t, ok_t, zero) = (f.block(), f.block(), k(&mut f, 0));
+        let no_t = cmp(&mut f, Cond::E, tls, zero);
+        f.push(Branch(no_t, bad_t, ok_t));
+        f.switch_to(bad_t);
+        f.push(CallImport(None, K32, "ExitProcess", vec![c101]));
+        f.push(Trap);
+        f.switch_to(ok_t);
+        f.push(Store(tls, TLS_SELF, tls));
+        let one = k(&mut f, 1);
+        f.push(Store(tls, TLS_IS_MAIN, one));
+        f.push(CallImport(None, K32, "TlsSetValue", vec![key, tls]));
+    }
     let utf8 = k(&mut f, 65001);
     f.push(CallImport(None, K32, "SetConsoleOutputCP", vec![utf8]));
     f.push(CallImport(None, K32, "SetConsoleCP", vec![utf8]));
-    let (g, size) = (data(&mut f, "os_win_guarantee"), k(&mut f, 65536));
+    let g = rt_slot(&mut f, threaded, "os_win_guarantee", TLS_OS_GUARANTEE);
+    let size = k(&mut f, 65536);
     f.push(Store(g, 0, size)); // a ULONG in/out parameter
     f.push(CallImport(None, K32, "SetThreadStackGuarantee", vec![g]));
     let (first, h) = (k(&mut f, 1), f.vreg());
@@ -544,10 +577,113 @@ fn store16(f: &mut FnBuilder, base: V, off: i32, v: V) {
     f.push(Store8(base, off + 1, hi));
 }
 
-pub fn add_os_windows(m: &mut Module) {
+fn os_exit_now() -> Func {
+    let mut f = FnBuilder::new("os_exit_now", 1);
+    let c = f.param(0);
+    f.push(CallImport(None, K32, "ExitProcess", vec![c]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn os_tls_get() -> Func {
+    let mut f = FnBuilder::new("os_tls_get", 0);
+    let ka = data(&mut f, "os_tls_key");
+    let key = load(&mut f, ka, 0);
+    let r = imp(&mut f, "TlsGetValue", vec![key]);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+fn win_lock(name: &str, sym: &'static str) -> Func {
+    let mut f = FnBuilder::new(name, 1);
+    let m = f.param(0);
+    f.push(CallImport(None, K32, sym, vec![m]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn os_cond_wait() -> Func {
+    let mut f = FnBuilder::new("os_cond_wait", 2);
+    let (cv, m, inf, zero) = (f.param(0), f.param(1), k(&mut f, 0xffff_ffff), k(&mut f, 0));
+    f.push(CallImport(None, K32, "SleepConditionVariableSRW", vec![cv, m, inf, zero]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn os_win_trampoline() -> Func {
+    let mut f = FnBuilder::new("os_win_trampoline", 1);
+    let sa = f.param(0);
+    let (entry, arg, tls) = (load(&mut f, sa, 0), load(&mut f, sa, 8), load(&mut f, sa, 16));
+    let ka = data(&mut f, "os_tls_key");
+    let key = load(&mut f, ka, 0);
+    f.push(CallImport(None, K32, "TlsSetValue", vec![key, tls]));
+    f.push(Call(None, "rt_mem_free".into(), vec![sa]));
+    let (off_g, size) = (k(&mut f, TLS_OS_GUARANTEE as i64), k(&mut f, 65536));
+    let g = bin(&mut f, BinOp::Add, tls, off_g);
+    f.push(Store(g, 0, size));
+    f.push(CallImport(None, K32, "SetThreadStackGuarantee", vec![g]));
+    f.push(CallInd(None, entry, vec![arg]));
+    let zero = k(&mut f, 0);
+    let key2 = load(&mut f, ka, 0);
+    f.push(CallImport(None, K32, "TlsSetValue", vec![key2, zero]));
+    f.push(Call(None, "rt_thread_finish".into(), vec![tls]));
+    f.push(Ret(Some(zero)));
+    let mut f = f.finish();
+    f.abi = Abi::Win64;
+    f
+}
+
+fn win_thread_spawn() -> Func {
+    let mut f = FnBuilder::new("os_thread_spawn", 2);
+    let (entry, arg) = (f.param(0), f.param(1));
+    let tls = call(&mut f, "rt_tls_acquire", vec![]);
+    let (sz24, zero) = (k(&mut f, 24), k(&mut f, 0));
+    let sa = call(&mut f, "rt_mem_alloc", vec![sz24]);
+    f.push(Store(sa, 0, entry));
+    f.push(Store(sa, 8, arg));
+    f.push(Store(sa, 16, tls));
+    f.push(Call(None, "rt_thread_inc_active".into(), vec![]));
+    let tramp = f.vreg();
+    f.push(AddrFunc(tramp, "os_win_trampoline".into()));
+    let h = imp(&mut f, "CreateThread", vec![zero, zero, tramp, sa, zero, zero]);
+    let (bad, ok) = (f.block(), f.block());
+    f.push(Branch(h, ok, bad));
+    f.switch_to(bad);
+    f.push(Call(None, "rt_thread_finish".into(), vec![tls]));
+    f.push(Call(None, "rt_mem_free".into(), vec![sa]));
+    f.push(Ret(Some(zero)));
+    f.switch_to(ok);
+    f.push(Ret(Some(h)));
+    f.finish()
+}
+
+fn win_thread_join() -> Func {
+    let mut f = FnBuilder::new("os_thread_join", 1);
+    let (h, inf) = (f.param(0), k(&mut f, 0xffff_ffff));
+    f.push(CallImport(None, K32, "WaitForSingleObject", vec![h, inf]));
+    f.push(CallImport(None, K32, "CloseHandle", vec![h]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn win_thread_detach() -> Func {
+    let mut f = FnBuilder::new("os_thread_detach", 1);
+    let h = f.param(0);
+    f.push(CallImport(None, K32, "CloseHandle", vec![h]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn win_reap_threads() -> Func {
+    let mut f = FnBuilder::new("os_reap_threads", 1);
+    f.push(Ret(None));
+    f.finish()
+}
+
+pub fn add_os_windows(m: &mut Module, threaded: bool) {
     m.funcs.extend([
-        os_write(),
-        os_read(),
+        os_write(threaded),
+        os_read(threaded),
         os_exit(),
         os_alloc(),
         os_free(),
@@ -555,13 +691,31 @@ pub fn add_os_windows(m: &mut Module) {
         os_open("os_open_write", 0x4000_0000, 2),  // GENERIC_WRITE, CREATE_ALWAYS
         os_close(),
         os_exists(),
-        os_init(),
+        os_init(threaded),
         overflow_handler(),
         os_win_error(),
         os_win_handle(),
         rt_utf8_to_utf16(),
     ]);
     add_console_input(m);
-    m.data.push(("os_win_count".into(), 8));
-    m.data.push(("os_win_guarantee".into(), 8));
+    if threaded {
+        m.funcs.extend([
+            os_exit_now(),
+            os_tls_get(),
+            win_lock("os_mutex_lock", "AcquireSRWLockExclusive"),
+            win_lock("os_mutex_unlock", "ReleaseSRWLockExclusive"),
+            os_cond_wait(),
+            win_lock("os_cond_signal", "WakeConditionVariable"),
+            win_lock("os_cond_broadcast", "WakeAllConditionVariable"),
+            os_win_trampoline(),
+            win_thread_spawn(),
+            win_thread_join(),
+            win_thread_detach(),
+            win_reap_threads(),
+        ]);
+        m.data.push(("os_tls_key".into(), 8));
+    } else {
+        m.data.push(("os_win_count".into(), 8));
+        m.data.push(("os_win_guarantee".into(), 8));
+    }
 }
