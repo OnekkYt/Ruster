@@ -1752,6 +1752,42 @@ mod pe_tests {
             assert!(!hello.contains(&sym.to_string()), "non-threaded hello imported {sym}: {hello:?}");
         }
     }
+
+    #[test]
+    fn threaded_ruster_programs_windows_pe() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let req_k32 = [
+            "CreateThread", "WaitForSingleObject", "CloseHandle",
+            "TlsAlloc", "TlsGetValue", "TlsSetValue",
+            "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+            "SleepConditionVariableSRW", "WakeConditionVariable", "WakeAllConditionVariable",
+            "SetThreadStackGuarantee",
+        ];
+        for (rel, subsystem) in [
+            ("tests/programs/threads_channels.rus", 3u16),
+            ("tools/winpack/ui_threads.rus", 2u16),
+        ] {
+            let p = root.join(rel);
+            let bin = build_windows_with(&p, &["--leak-check"]);
+            let pe = parse(bin.clone());
+            assert_eq!(pe.subsystem, subsystem, "{rel}");
+            let k32 = &pe.imports.iter().find(|(d, _)| d == "kernel32.dll").unwrap().1;
+            for sym in req_k32 {
+                assert!(k32.iter().any(|(n, _)| n == sym), "{rel}: missing kernel32!{sym}: {k32:?}");
+            }
+            if subsystem == 3 {
+                assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"), "{rel}: {:?}", pe.imports);
+            } else {
+                let u32 = &pe.imports.iter().find(|(d, _)| d == "user32.dll").unwrap().1;
+                assert!(u32.iter().any(|(n, _)| n == "CreateWindowExW"), "{rel}: {u32:?}");
+            }
+            let path = tmp_exe(&format!("m6_{subsystem}.exe"), &bin);
+            let (x, d) = (objdump("-x", &path), objdump("-d", &path));
+            let _ = std::fs::remove_file(&path);
+            assert!(x.contains("file format pei-x86-64"), "{rel}: {x}");
+            assert!(import_calls_aligned(&d) > 0, "{rel}");
+        }
+    }
 }
 
 /// A source without `.rus` and no `-o` must not be overwritten by the binary.
