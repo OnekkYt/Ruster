@@ -1,0 +1,5 @@
+# panic: channel is closed
+fn main():
+    let ch: channel[int] = channel()
+    ch.close()
+    ch.send(1)

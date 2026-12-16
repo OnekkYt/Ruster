@@ -1,0 +1,58 @@
+use fs
+
+fn top_worker():
+    print("from top")
+
+fn main():
+    let t1 = spawn(top_worker)
+    t1.join()
+    t1.join()
+
+    # Concurrent print, int/float formatting, and file I/O across 4 workers
+    let res: channel[str] = channel()
+    let workers: list[thread] = []
+    for i in 0..4:
+        let idx = i
+        workers.push(spawn(fn():
+            for k in 0..5:
+                print("concurrent-line")
+            let f = idx.to_float() + 0.5
+            let expected = "w-" + idx.to_str() + "-" + f.to_str()
+            let path = "ruster_tbasic_" + idx.to_str() + ".txt"
+            match fs.write(path, expected):
+                ok:
+                    match fs.read(path):
+                        ok got:
+                            if got == expected:
+                                res.send("ok")
+                            else:
+                                res.send("mismatch:" + got)
+                        err e:
+                            res.send("read-err:" + e.message)
+                err e:
+                    res.send("write-err:" + e.message)
+        ))
+    for w in workers:
+        w.join()
+    res.close()
+    var ok_count = 0
+    while true:
+        match res.recv():
+            some s:
+                if s == "ok":
+                    ok_count += 1
+                else:
+                    print(s)
+            none:
+                break
+    print(ok_count)
+
+    # Discarded thread handle waits automatically when main finishes, after gate opens
+    let gate: channel[int] = channel()
+    spawn(fn():
+        match gate.recv():
+            some v: print("detached " + v.to_str())
+            none: return
+    )
+    gate.send(42)
+    gate.close()

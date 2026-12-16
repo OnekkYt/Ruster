@@ -1,0 +1,35 @@
+use ui
+use fs
+
+# GUI + threads self-test, built with --leak-check. Writes "ok" or diagnostics to ui_threads.txt.
+fn report(msg: str):
+    match fs.write("ui_threads.txt", msg):
+        ok: return
+        err e: return
+
+fn main():
+    let win = ui.window("ui_threads", 400, 300)
+    let box = win.textbox()
+    let btn = win.button("Compute")
+    btn.on_click(fn():
+        let ch: channel[str] = channel()
+        let nums = [10, 20, 12]
+        let t = spawn(fn():
+            var total = 0
+            for x in nums:
+                total += x
+            ch.send("sum=" + total.to_str())
+            ch.close()
+        )
+        let msg = ch.recv().unwrap()
+        box.set_text(msg)
+        t.join()
+    )
+    btn.click()
+    let got = box.text()
+    win.close()
+    win.run()
+    if got == "sum=42":
+        report("ok")
+    else:
+        report("expected sum=42, got `" + got + "`")

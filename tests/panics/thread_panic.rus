@@ -1,0 +1,7 @@
+# panic: index out of bounds
+fn main():
+    let xs = [1]
+    let t = spawn(fn():
+        print(xs[5])
+    )
+    t.join()

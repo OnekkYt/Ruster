@@ -2422,6 +2422,40 @@ mod linux_ui_tests {
         assert_eq!(out.status.code(), Some(102), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stderr).contains("leak:"), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     }
+
+    #[test]
+    fn linux_ui_threads() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack/ui_threads.rus");
+        let bin = build_linux_ui(&src, true);
+        let (libs, _) = super::dyn_elf_tests::parse_dyn_elf(&bin);
+        assert!(libs.iter().any(|l| l == "libc.so.6"), "{libs:?}");
+        assert!(libs.iter().any(|l| l == "libgtk-3.so.0"), "{libs:?}");
+        let (out, txt) = run_winpack_self_test("ui_threads");
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(txt, "ok");
+    }
+
+    #[test]
+    fn linux_ui_off_main_thread_panics() {
+        let dir = temp_dir("ui_off_main");
+        for (name, body) in [
+            ("win_bg", "use ui\n\nfn main():\n    let t = spawn(fn():\n        let w = ui.window(\"bad\", 100, 100)\n    )\n    t.join()\n"),
+            ("alert_bg", "use ui\n\nfn main():\n    let t = spawn(fn():\n        ui.alert(\"bad\")\n    )\n    t.join()\n"),
+        ] {
+            let src = dir.join(format!("{name}.rus"));
+            std::fs::write(&src, body).unwrap();
+            let bin = build_linux_ui(&src, true);
+            let out = run_xvfb(&bin, &dir);
+            assert_eq!(out.status.code(), Some(101), "{name}: stderr {}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("ui can only be used on the main thread"),
+                "{name}: stderr {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

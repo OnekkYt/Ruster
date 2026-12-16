@@ -1,0 +1,48 @@
+struct Msg:
+    worker: int
+    round: int
+    tags: list[str]
+    counts: map[str, int]
+    reply: channel[int]
+
+fn main():
+    let req: channel[Msg] = channel()
+    let done: channel[int] = channel()
+    let ws: list[thread] = []
+    for w in 0..4:
+        ws.push(spawn(fn():
+            let rep: channel[int] = channel()
+            var acc = 0
+            for r in 0..200:
+                let k = "k-" + w.to_str() + "-" + r.to_str()
+                let m: map[str, int] = {}
+                m[k] = r + 1
+                let tags = ["tag-" + r.to_str(), k]
+                if r % 4 == 0:
+                    req.send(Msg(worker: w, round: r, tags: tags, counts: m, reply: rep))
+                    acc += rep.recv().unwrap()
+                else:
+                    acc += m[k] + tags.len()
+            rep.close()
+            done.send(acc)
+        ))
+
+    var server_count = 0
+    while server_count < 200:
+        let msg = req.recv().unwrap()
+        let key = "k-" + msg.worker.to_str() + "-" + msg.round.to_str()
+        let v = msg.counts[key] + msg.tags.len()
+        msg.reply.send(v)
+        server_count += 1
+
+    for t in ws:
+        t.join()
+    req.close()
+    done.close()
+    var total = 0
+    while true:
+        match done.recv():
+            some x: total += x
+            none: break
+    print(server_count)
+    print(total)
