@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod autofix;
 pub mod elf;
 pub mod codegen;
 pub mod error;

@@ -21,7 +21,7 @@ pub struct Token {
     pub col: u32,
 }
 
-const KEYWORDS: &[&str] = &[
+pub const KEYWORDS: &[&str] = &[
     "fn", "struct", "let", "var", "if", "elif", "else", "while", "for", "in", "return", "break",
     "continue", "and", "or", "not", "true", "false", "enum", "match", "none", "some", "try", "ok", "err", "use", "weak",
 ];

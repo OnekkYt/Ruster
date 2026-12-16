@@ -1,0 +1,376 @@
+//! Typo distance, foreign-language alias mapping, diagnostic suggestions, and `use autofix`.
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub file: usize,
+    pub line: u32,
+    pub col: u32,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Match {
+    Exact,
+    Fix(String),
+    Tie(Vec<String>),
+    None,
+}
+
+pub const KW_ALIASES: &[(&str, &str)] = &[
+    ("def", "fn"),
+    ("func", "fn"),
+    ("function", "fn"),
+    ("fun", "fn"),
+    ("switch", "match"),
+    ("elseif", "elif"),
+    ("elsif", "elif"),
+    ("const", "let"),
+    ("val", "let"),
+    ("mut", "var"),
+    ("import", "use"),
+    ("include", "use"),
+    ("require", "use"),
+    ("class", "struct"),
+    ("record", "struct"),
+    ("ret", "return"),
+];
+
+pub const EXPR_ALIASES: &[(&str, &str)] = &[
+    ("null", "none"),
+    ("nil", "none"),
+    ("None", "none"),
+    ("nullptr", "none"),
+    ("True", "true"),
+    ("False", "false"),
+];
+
+pub const BUILTIN_FN_ALIASES: &[(&str, &str)] = &[
+    ("println", "print"),
+    ("printf", "print"),
+    ("echo", "print"),
+];
+
+pub const TYPE_ALIASES: &[(&str, &str)] = &[
+    ("string", "str"),
+    ("String", "str"),
+    ("Str", "str"),
+    ("integer", "int"),
+    ("i64", "int"),
+    ("i32", "int"),
+    ("Int", "int"),
+    ("number", "int"),
+    ("f64", "float"),
+    ("f32", "float"),
+    ("double", "float"),
+    ("Float", "float"),
+    ("boolean", "bool"),
+    ("Boolean", "bool"),
+    ("Bool", "bool"),
+    ("Thread", "thread"),
+    ("Error", "error"),
+    ("err", "error"),
+];
+
+pub const GENERIC_TYPE_ALIASES: &[(&str, &str)] = &[
+    ("vec", "list"),
+    ("Vec", "list"),
+    ("array", "list"),
+    ("Array", "list"),
+    ("List", "list"),
+    ("dict", "map"),
+    ("Dict", "map"),
+    ("HashMap", "map"),
+    ("Map", "map"),
+    ("chan", "channel"),
+    ("Chan", "channel"),
+    ("Channel", "channel"),
+];
+
+pub const METHOD_ALIASES: &[(&str, &str)] = &[
+    ("length", "len"),
+    ("size", "len"),
+    ("count", "len"),
+    ("append", "push"),
+    ("add", "push"),
+    ("to_string", "to_str"),
+    ("str", "to_str"),
+    ("includes", "contains"),
+    ("has", "contains"),
+    ("has_key", "contains"),
+    ("index_of", "find"),
+    ("indexOf", "find"),
+    ("delete", "remove"),
+    ("del", "remove"),
+    ("erase", "remove"),
+    ("substr", "slice"),
+    ("substring", "slice"),
+    ("parse_int", "to_int"),
+    ("to_i", "to_int"),
+    ("to_f", "to_float"),
+];
+
+/// Optimal String Alignment (Damerau-Levenshtein) distance over Unicode characters:
+/// insert, delete, substitute, or swap two adjacent characters each cost `1`.
+pub fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    d[n][m]
+}
+
+/// Allowed edit distance by word length: 0 for 0..=1 chars, 1 for 2..=4, 2 for 5+.
+pub fn max_dist(word: &str) -> usize {
+    match word.chars().count() {
+        0..=1 => 0,
+        2..=4 => 1,
+        _ => 2,
+    }
+}
+
+/// Best match for `word` among `candidates` (plus active `aliases` whose canonical is in `candidates`).
+pub fn best_match(word: &str, candidates: &[&str], aliases: &[(&str, &str)]) -> Match {
+    if candidates.contains(&word) {
+        return Match::Exact;
+    }
+    let exact_alias: BTreeSet<String> = aliases
+        .iter()
+        .filter(|&&(a, target)| a == word && candidates.contains(&target))
+        .map(|&(_, target)| target.to_string())
+        .collect();
+    if exact_alias.len() == 1 {
+        return Match::Fix(exact_alias.into_iter().next().unwrap());
+    }
+    if exact_alias.len() > 1 {
+        return Match::Tie(exact_alias.into_iter().collect());
+    }
+
+    let lim = max_dist(word);
+    if lim == 0 {
+        return Match::None;
+    }
+
+    let mut best_d = usize::MAX;
+    let mut best: BTreeSet<String> = BTreeSet::new();
+    let mut consider = |probe: &str, target: &str| {
+        let d = distance(word, probe);
+        if d <= lim {
+            if d < best_d {
+                best_d = d;
+                best.clear();
+                best.insert(target.to_string());
+            } else if d == best_d {
+                best.insert(target.to_string());
+            }
+        }
+    };
+
+    for &c in candidates {
+        consider(c, c);
+    }
+    for &(alias, target) in aliases {
+        if alias.chars().count() >= 2 && candidates.contains(&target) {
+            consider(alias, target);
+        }
+    }
+
+    match best.len() {
+        0 => Match::None,
+        1 => Match::Fix(best.into_iter().next().unwrap()),
+        _ => Match::Tie(best.into_iter().collect()),
+    }
+}
+
+pub fn format_options(opts: &[String]) -> String {
+    match opts.len() {
+        0 => String::new(),
+        1 => format!("'{}'", opts[0]),
+        _ => {
+            let head: Vec<String> = opts[..opts.len() - 1].iter().map(|s| format!("'{s}'")).collect();
+            format!("{} or '{}'", head.join(", "), opts[opts.len() - 1])
+        }
+    }
+}
+
+pub fn suggest_suffix(m: &Match) -> String {
+    match m {
+        Match::Fix(s) => format!(" (did you mean '{s}'?)"),
+        Match::Tie(opts) => format!(" (did you mean {}?)", format_options(opts)),
+        Match::Exact | Match::None => String::new(),
+    }
+}
+
+pub fn tie_error(word: &str, opts: &[String]) -> String {
+    format!("ambiguous typo '{word}': could be {}", format_options(opts))
+}
+
+/// Whether `src` begins with `use autofix` in its top `use` header (before declarations).
+pub fn has_use_autofix(src: &str) -> bool {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    for line in src.lines() {
+        let head = line.split('#').next().unwrap_or("").trim();
+        if head.is_empty() {
+            continue;
+        }
+        let mut parts = head.split_whitespace();
+        if parts.next() == Some("use") {
+            if parts.next() == Some("autofix") && parts.next().is_none() {
+                return true;
+            }
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osa_distances() {
+        assert_eq!(distance("match", "match"), 0);
+        assert_eq!(distance("", "abc"), 3);
+        assert_eq!(distance("reutrn", "return"), 1);
+        assert_eq!(distance("pritn", "print"), 1);
+        assert_eq!(distance("fi", "if"), 1);
+        assert_eq!(distance("swich", "switch"), 1);
+        assert_eq!(distance("wihle", "while"), 1);
+        assert_eq!(distance("whlie", "while"), 1);
+        assert_eq!(distance("cont", "count"), 1);
+        assert_eq!(distance("abc", "xyz"), 3);
+        assert_eq!(distance("zażółć", "zazółc"), 2);
+    }
+
+    #[test]
+    fn length_thresholds() {
+        assert_eq!(max_dist(""), 0);
+        assert_eq!(max_dist("y"), 0);
+        assert_eq!(max_dist("fi"), 1);
+        assert_eq!(max_dist("for"), 1);
+        assert_eq!(max_dist("true"), 1);
+        assert_eq!(max_dist("whlie"), 2);
+        assert_eq!(max_dist("switch"), 2);
+    }
+
+    #[test]
+    fn matches_and_aliases() {
+        let kws = crate::lexer::KEYWORDS;
+        assert_eq!(best_match("match", kws, KW_ALIASES), Match::Exact);
+        assert_eq!(best_match("y", &["x", "z"], &[]), Match::None);
+        assert_eq!(best_match("switch", kws, KW_ALIASES), Match::Fix("match".into()));
+        assert_eq!(best_match("swich", kws, KW_ALIASES), Match::Fix("match".into()));
+        assert_eq!(best_match("def", kws, KW_ALIASES), Match::Fix("fn".into()));
+        assert_eq!(best_match("func", kws, KW_ALIASES), Match::Fix("fn".into()));
+        assert_eq!(best_match("fucn", kws, KW_ALIASES), Match::Fix("fn".into()));
+        assert_eq!(best_match("elseif", kws, KW_ALIASES), Match::Fix("elif".into()));
+        assert_eq!(best_match("const", kws, KW_ALIASES), Match::Fix("let".into()));
+        assert_eq!(best_match("mut", kws, KW_ALIASES), Match::Fix("var".into()));
+        assert_eq!(best_match("class", kws, KW_ALIASES), Match::Fix("struct".into()));
+        assert_eq!(best_match("ret", kws, KW_ALIASES), Match::Fix("return".into()));
+
+        // Context filtering: alias must not fire when canonical is not in candidates
+        assert_eq!(best_match("def", &["let", "var"], KW_ALIASES), Match::None);
+        assert_eq!(best_match("switch", &["let", "var"], KW_ALIASES), Match::None);
+
+        // Expression literals
+        let expr_cands = &["count", "true", "false", "none"];
+        assert_eq!(best_match("null", expr_cands, EXPR_ALIASES), Match::Fix("none".into()));
+        assert_eq!(best_match("nil", expr_cands, EXPR_ALIASES), Match::Fix("none".into()));
+        assert_eq!(best_match("nul", expr_cands, EXPR_ALIASES), Match::Fix("none".into()));
+        assert_eq!(best_match("True", expr_cands, EXPR_ALIASES), Match::Fix("true".into()));
+        assert_eq!(best_match("False", expr_cands, EXPR_ALIASES), Match::Fix("false".into()));
+
+        // Closest distance beats farther distance
+        assert_eq!(best_match("cat", &["cats", "chart"], &[]), Match::Fix("cats".into()));
+
+        // Genuine tie is sorted and reported
+        assert_eq!(
+            best_match("count3", &["count2", "count1"], &[]),
+            Match::Tie(vec!["count1".into(), "count2".into()])
+        );
+    }
+
+    #[test]
+    fn common_keyword_typos_have_unique_fixes_in_context() {
+        let top_kws = &["fn", "struct", "enum", "use"];
+        for (typo, want) in [("nf", "fn"), ("def", "fn"), ("func", "fn"), ("class", "struct"), ("strcut", "struct"), ("enmu", "enum"), ("import", "use")] {
+            assert_eq!(best_match(typo, top_kws, KW_ALIASES), Match::Fix(want.into()), "top {typo}");
+        }
+        let stmt_kws = &["let", "var", "if", "elif", "else", "while", "for", "match", "return", "break", "continue"];
+        for (typo, want) in [
+            ("lte", "let"), ("vra", "var"), ("const", "let"), ("mut", "var"),
+            ("fi", "if"), ("eliff", "elif"), ("elseif", "elif"), ("esle", "else"),
+            ("whlie", "while"), ("fro", "for"), ("swich", "match"), ("switch", "match"),
+            ("reutrn", "return"), ("ret", "return"), ("braek", "break"), ("contineu", "continue"),
+        ] {
+            assert_eq!(best_match(typo, stmt_kws, KW_ALIASES), Match::Fix(want.into()), "stmt {typo}");
+        }
+        let expr_kws = &["true", "false", "none", "try", "not", "fn"];
+        for (typo, want) in [
+            ("ture", "true"), ("flase", "false"), ("nnoe", "none"), ("True", "true"), ("False", "false"),
+            ("null", "none"), ("nil", "none"), ("tyr", "try"), ("nto", "not"),
+        ] {
+            let mut aliases = Vec::from(KW_ALIASES);
+            aliases.extend_from_slice(EXPR_ALIASES);
+            assert_eq!(best_match(typo, expr_kws, &aliases), Match::Fix(want.into()), "expr {typo}");
+        }
+        assert_eq!(best_match("ni", &["in"], &[]), Match::Fix("in".into()));
+        assert_eq!(best_match("adn", &["and", "or"], &[]), Match::Fix("and".into()));
+        assert_eq!(best_match("ro", &["and", "or"], &[]), Match::Fix("or".into()));
+        assert_eq!(best_match("waek", &["weak"], &[]), Match::Fix("weak".into()));
+        assert_eq!(best_match("smoe", &["some", "none", "ok", "err"], &[]), Match::Fix("some".into()));
+    }
+
+    #[test]
+    fn diagnostic_formatting() {
+        assert_eq!(format_options(&["a".into()]), "'a'");
+        assert_eq!(format_options(&["a".into(), "b".into()]), "'a' or 'b'");
+        assert_eq!(format_options(&["a".into(), "b".into(), "c".into()]), "'a', 'b' or 'c'");
+        assert_eq!(suggest_suffix(&Match::None), "");
+        assert_eq!(suggest_suffix(&Match::Fix("count".into())), " (did you mean 'count'?)");
+        assert_eq!(
+            suggest_suffix(&Match::Tie(vec!["a".into(), "b".into()])),
+            " (did you mean 'a' or 'b'?)"
+        );
+        assert_eq!(
+            tie_error("x", &["a".into(), "b".into()]),
+            "ambiguous typo 'x': could be 'a' or 'b'"
+        );
+    }
+
+    #[test]
+    fn autofix_directive_detection() {
+        assert!(has_use_autofix("use autofix\nfn main():\n    print(1)\n"));
+        assert!(has_use_autofix("\u{feff}# note\r\n\r\nuse fs\r\nuse autofix\r\nfn main():\n    print(1)\n"));
+        assert!(!has_use_autofix("fn main():\n    print(1)\n"));
+        assert!(!has_use_autofix("# use autofix\nfn main():\n    print(1)\n"));
+        assert!(!has_use_autofix("fn main():\n    use autofix\n"));
+        assert!(!has_use_autofix("use autofix_other\nfn main():\n    print(1)\n"));
+    }
+}
