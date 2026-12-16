@@ -1,0 +1,50 @@
+enum Chain:
+    Link(val: int, next: Chain)
+    End
+
+struct Node:
+    val: int
+    next: Node?
+    weak back: Node
+
+fn main():
+    var c = Chain.End
+    for i in 0..100000:
+        c = Chain.Link(val: i, next: c)
+    let c2 = copy(c)
+    var cur = c2
+    var count = 0
+    var sum = 0
+    while true:
+        match cur:
+            Link(v, nxt):
+                count += 1
+                sum += v
+                cur = nxt
+            End:
+                break
+    print(count)
+    print(sum)
+
+    let head = Node(val: 0, next: none, back: none)
+    var tail = head
+    for i in 1..60000:
+        let n = Node(val: i, next: none, back: tail)
+        tail.next = n
+        tail = n
+    let head2 = copy(head)
+    head2.val = -1
+    var back_val = 999
+    if let ch = head2.next:
+        if let bk = ch.back:
+            back_val = bk.val
+    var ncur: Node? = head2
+    var ncount = 0
+    while true:
+        match ncur:
+            some node:
+                ncount += 1
+                ncur = node.next
+            none:
+                break
+    print(head.val.to_str() + " " + back_val.to_str() + " " + ncount.to_str())

@@ -46,6 +46,33 @@ pub(crate) fn call(f: &mut FnBuilder, name: &str, args: Vec<V>) -> V {
     v
 }
 
+pub(crate) const ATOMIC_OBJ: i64 = -2;
+pub(crate) const TLS_PAGE: i64 = 4096;
+pub(crate) const TLS_SELF: i32 = 0;
+pub(crate) const TLS_IS_MAIN: i32 = 8;
+pub(crate) const TLS_POOL_NEXT: i32 = 16;
+pub(crate) const TLS_CHUNK_PTR: i32 = 24;
+pub(crate) const TLS_CHUNK_END: i32 = 32;
+pub(crate) const TLS_PENDING: i32 = 40;
+pub(crate) const TLS_FREEING: i32 = 48;
+pub(crate) const TLS_LIVE_OBJS: i32 = 56;
+pub(crate) const TLS_OS_SCRATCH: i32 = 64;
+pub(crate) const TLS_OS_GUARANTEE: i32 = 72;
+pub(crate) const TLS_SIGALT: i32 = 80;
+pub(crate) const TLS_NUMBUF: i32 = 104;
+pub(crate) const TLS_FLTBUF: i32 = 144;
+pub(crate) const TLS_FREE_LISTS: i32 = 208;
+
+pub(crate) fn rt_slot(f: &mut FnBuilder, threaded: bool, sym: &str, tls_off: i32) -> V {
+    if !threaded {
+        data(f, sym)
+    } else {
+        let tls = call(f, "os_tls_get", vec![]);
+        let off = k(f, tls_off as i64);
+        bin(f, BinOp::Add, tls, off)
+    }
+}
+
 fn exit_group(f: &mut FnBuilder, code: i64) {
     let c = k(f, code);
     f.push(Call(None, "os_exit".into(), vec![c]));
@@ -65,7 +92,7 @@ fn rt_write() -> Func {
 }
 
 /// rt_fmt_int(n) -> start: decimal `n` (any i64) in `numbuf`, ending at numbuf+32.
-fn rt_fmt_int() -> Func {
+fn rt_fmt_int(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_fmt_int", 1);
     let n = f.param(0);
     let (zero, one, ten) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 10));
@@ -79,7 +106,7 @@ fn rt_fmt_int() -> Func {
     f.push(Bin(BinOp::Sub, m, zero, m));
     f.push(Jump(join));
     f.switch_to(join);
-    let pos = num_end(&mut f);
+    let pos = num_end(&mut f, threaded);
     f.push(Jump(head));
     f.switch_to(head);
     let (r, d, c) = (f.vreg(), f.vreg(), f.vreg());
@@ -105,17 +132,18 @@ fn rt_fmt_int() -> Func {
 }
 
 /// numbuf+32: one past the last digit rt_fmt_int writes.
-fn num_end(f: &mut FnBuilder) -> V {
-    let (buf, thirty2) = (data(f, "numbuf"), k(f, 32));
+fn num_end(f: &mut FnBuilder, threaded: bool) -> V {
+    let buf = rt_slot(f, threaded, "numbuf", TLS_NUMBUF);
+    let thirty2 = k(f, 32);
     bin(f, BinOp::Add, buf, thirty2)
 }
 
 /// rt_write_int(fd, n, nl): decimal `n` to `fd`, plus a newline when `nl` is 1.
-fn rt_write_int() -> Func {
+fn rt_write_int(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_write_int", 3);
     let (fd, n, nl) = (f.param(0), f.param(1), f.param(2));
     let pos = call(&mut f, "rt_fmt_int", vec![n]);
-    let (end0, nlch) = (num_end(&mut f), k(&mut f, 10));
+    let (end0, nlch) = (num_end(&mut f, threaded), k(&mut f, 10));
     f.push(Store8(end0, 0, nlch));
     let end = bin(&mut f, BinOp::Add, end0, nl);
     let len = bin(&mut f, BinOp::Sub, end, pos);
@@ -124,16 +152,42 @@ fn rt_write_int() -> Func {
     f.finish()
 }
 
-fn rt_print_int() -> Func {
+fn rt_print_int(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_print_int", 1);
+    if threaded {
+        let lk = data(&mut f, "io_stdout_lock");
+        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+        let (fd, nl) = (k(&mut f, 1), k(&mut f, 1));
+        f.push(Call(None, "rt_write_int".into(), vec![fd, f.param(0), nl]));
+        f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+        f.push(Ret(None));
+        return f.finish();
+    }
     let (fd, nl) = (k(&mut f, 1), k(&mut f, 1));
     f.push(Call(None, "rt_write_int".into(), vec![fd, f.param(0), nl]));
     f.push(Ret(None));
     f.finish()
 }
 
-fn rt_print_bool() -> Func {
+fn rt_print_bool(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_print_bool", 1);
+    if threaded {
+        let lk = data(&mut f, "io_stdout_lock");
+        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+        let (t, e, done) = (f.block(), f.block(), f.block());
+        f.push(Branch(f.param(0), t, e));
+        for (b, sym) in [(t, "str_true"), (e, "str_false")] {
+            f.switch_to(b);
+            let (fd, p) = (k(&mut f, 1), f.vreg());
+            f.push(AddrData(p, sym.into()));
+            f.push(Call(None, "rt_write".into(), vec![fd, p]));
+            f.push(Jump(done));
+        }
+        f.switch_to(done);
+        f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+        f.push(Ret(None));
+        return f.finish();
+    }
     let (t, e) = (f.block(), f.block());
     f.push(Branch(f.param(0), t, e));
     for (b, sym) in [(t, "str_true"), (e, "str_false")] {
@@ -149,9 +203,13 @@ fn rt_print_bool() -> Func {
 /// rt_panic(msg, loc): `panic at <file>:<line>: <msg>\n` on stderr, exit 101. `loc` is
 /// `(file index << 32) | line`; rodata `file_names` holds the length-prefixed names back to back.
 /// `gui`: also show it in a message box, as GUI programs have no console.
-fn rt_panic(gui: bool) -> Func {
+fn rt_panic(gui: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_panic", 2);
     let (msg, loc) = (f.param(0), f.param(1));
+    if threaded {
+        let lk = data(&mut f, "panic_lock");
+        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    }
     let (fd, zero) = (k(&mut f, 2), k(&mut f, 0));
     let write = |f: &mut FnBuilder, p: V| f.push(Call(None, "rt_write".into(), vec![fd, p]));
     let sym = |f: &mut FnBuilder, n: &str| { let p = f.vreg(); f.push(AddrData(p, n.into())); p };
@@ -186,7 +244,12 @@ fn rt_panic(gui: bool) -> Func {
     if gui {
         f.push(Call(None, "ui_panic_box".into(), vec![name, line, msg]));
     }
-    exit_group(&mut f, 101);
+    if threaded {
+        let c = k(&mut f, 101);
+        f.push(Call(None, "os_exit_now".into(), vec![c]));
+    } else {
+        exit_group(&mut f, 101);
+    }
     f.push(Ret(None));
     f.finish()
 }
@@ -231,22 +294,42 @@ pub(crate) fn alloc_or_oom(f: &mut FnBuilder, len: V) -> V {
 }
 
 /// `panic: out of memory` on stderr, exit 101 (no source location, like stack overflow). `gui`: also in a message box.
-fn rt_oom(gui: bool) -> Func {
+fn rt_oom(gui: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_oom", 0);
+    if threaded {
+        let lk = data(&mut f, "panic_lock");
+        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    }
     let (fd, p) = (k(&mut f, 2), data(&mut f, "msg_oom"));
     f.push(Call(None, "rt_write".into(), vec![fd, p]));
     if gui {
         f.push(Call(None, "ui_oom_box".into(), vec![]));
     }
-    exit_group(&mut f, 101);
+    if threaded {
+        let c = k(&mut f, 101);
+        f.push(Call(None, "os_exit_now".into(), vec![c]));
+    } else {
+        exit_group(&mut f, 101);
+    }
     f.push(Ret(None));
     f.finish()
 }
 
-fn rt_mem_alloc(leak_check: bool) -> Func {
+fn tls_addr(f: &mut FnBuilder, tls: Option<V>, sym: &str, off: i32) -> V {
+    match tls {
+        None => data(f, sym),
+        Some(t) => {
+            let o = k(f, off as i64);
+            bin(f, BinOp::Add, t, o)
+        }
+    }
+}
+
+fn rt_mem_alloc(leak_check: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_mem_alloc", 1);
     let n = f.param(0);
-    count_live(&mut f, leak_check, 1); // every block, objects and list buffers alike
+    let tls = threaded.then(|| call(&mut f, "os_tls_get", vec![]));
+    count_live(&mut f, leak_check, tls, 1); // every block, objects and list buffers alike
     let (big, small, reuse, zero_loop, fresh, refill, bump) =
         (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let (c23, m16, max, eight) = (k(&mut f, 23), k(&mut f, -16), k(&mut f, SMALL_MAX), k(&mut f, 8));
@@ -265,7 +348,7 @@ fn rt_mem_alloc(leak_check: bool) -> Func {
     f.push(Ret(Some(p)));
 
     f.switch_to(small);
-    let (lists, one) = (data(&mut f, "free_lists"), k(&mut f, 1));
+    let (lists, one) = (tls_addr(&mut f, tls, "free_lists", TLS_FREE_LISTS), k(&mut f, 1));
     let off = bin(&mut f, BinOp::Shr, size, one);
     let slot = bin(&mut f, BinOp::Add, lists, off);
     let head = load(&mut f, slot, 0);
@@ -291,7 +374,7 @@ fn rt_mem_alloc(leak_check: bool) -> Func {
 
     // Fresh chunk memory is still zero from os_alloc.
     f.switch_to(fresh);
-    let (cp, ce) = (data(&mut f, "chunk_ptr"), data(&mut f, "chunk_end"));
+    let (cp, ce) = (tls_addr(&mut f, tls, "chunk_ptr", TLS_CHUNK_PTR), tls_addr(&mut f, tls, "chunk_end", TLS_CHUNK_END));
     let cur = load(&mut f, cp, 0);
     let lim = load(&mut f, ce, 0);
     let nxt = bin(&mut f, BinOp::Add, cur, size);
@@ -314,9 +397,10 @@ fn rt_mem_alloc(leak_check: bool) -> Func {
     f.finish()
 }
 
-fn rt_mem_free(leak_check: bool) -> Func {
+fn rt_mem_free(leak_check: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_mem_free", 1);
-    count_live(&mut f, leak_check, -1);
+    let tls = threaded.then(|| call(&mut f, "os_tls_get", vec![]));
+    count_live(&mut f, leak_check, tls, -1);
     let (big, small) = (f.block(), f.block());
     let (eight, max, one) = (k(&mut f, 8), k(&mut f, SMALL_MAX), k(&mut f, 1));
     let p = f.param(0);
@@ -328,7 +412,7 @@ fn rt_mem_free(leak_check: bool) -> Func {
     f.push(Call(None, "os_free".into(), vec![b, size]));
     f.push(Ret(None));
     f.switch_to(small);
-    let lists = data(&mut f, "free_lists");
+    let lists = tls_addr(&mut f, tls, "free_lists", TLS_FREE_LISTS);
     let off = bin(&mut f, BinOp::Shr, size, one);
     let slot = bin(&mut f, BinOp::Add, lists, off);
     let head = load(&mut f, slot, 0);
@@ -339,9 +423,9 @@ fn rt_mem_free(leak_check: bool) -> Func {
 }
 
 /// `live_objects += d` when leak checking; counts live allocator blocks (objects and list buffers).
-fn count_live(f: &mut FnBuilder, leak_check: bool, d: i64) {
+fn count_live(f: &mut FnBuilder, leak_check: bool, tls: Option<V>, d: i64) {
     if leak_check {
-        let (lo, dv) = (data(f, "live_objects"), k(f, d));
+        let (lo, dv) = (tls_addr(f, tls, "live_objects", TLS_LIVE_OBJS), k(f, d));
         let n = load(f, lo, 0);
         let n2 = bin(f, BinOp::Add, n, dv);
         f.push(Store(lo, 0, n2));
@@ -381,14 +465,50 @@ fn rc_guard(f: &mut FnBuilder, p: V, ret: crate::ir::BlockId) -> V {
     rc
 }
 
-fn rt_inc() -> Func {
+fn rt_inc(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_inc", 1);
     let (p, ret) = (f.param(0), f.block());
-    let rc = rc_guard(&mut f, p, ret);
-    let one = k(&mut f, 1);
-    let rc1 = bin(&mut f, BinOp::Add, rc, one);
+    if !threaded {
+        let rc = rc_guard(&mut f, p, ret);
+        let one = k(&mut f, 1);
+        let rc1 = bin(&mut f, BinOp::Add, rc, one);
+        f.push(Store(p, 0, rc1));
+        f.push(Jump(ret));
+        f.switch_to(ret);
+        f.push(Ret(None));
+        return f.finish();
+    }
+    let (live, chk, neg, atomic_blk, non_atomic, uaf) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(p, live, ret));
+    f.switch_to(live);
+    let rc = load(&mut f, p, 0);
+    let zombie = k(&mut f, ZOMBIE);
+    let is_freed = cmp(&mut f, Cond::Le, rc, zombie);
+    f.push(Branch(is_freed, uaf, chk));
+    f.switch_to(chk);
+    let zero = k(&mut f, 0);
+    let is_neg = cmp(&mut f, Cond::L, rc, zero);
+    f.push(Branch(is_neg, neg, non_atomic));
+    f.switch_to(neg);
+    let atom_k = k(&mut f, ATOMIC_OBJ);
+    let is_atom = cmp(&mut f, Cond::E, rc, atom_k);
+    f.push(Branch(is_atom, atomic_blk, ret));
+    f.switch_to(atomic_blk);
+    let (c16, one_a) = (k(&mut f, 16), k(&mut f, 1));
+    let addr = bin(&mut f, BinOp::Add, p, c16);
+    let old = f.vreg();
+    f.push(AtomicAdd64(old, addr, one_a));
+    let bad_atom = cmp(&mut f, Cond::Le, old, zero);
+    f.push(Branch(bad_atom, uaf, ret));
+    f.switch_to(non_atomic);
+    let one_n = k(&mut f, 1);
+    let rc1 = bin(&mut f, BinOp::Add, rc, one_n);
     f.push(Store(p, 0, rc1));
     f.push(Jump(ret));
+    f.switch_to(uaf);
+    let (msg, line) = (data(&mut f, "msg_uaf"), k(&mut f, 0));
+    f.push(Call(None, "rt_panic".into(), vec![msg, line]));
+    f.push(Jump(uaf));
     f.switch_to(ret);
     f.push(Ret(None));
     f.finish()
@@ -396,18 +516,101 @@ fn rt_inc() -> Func {
 
 /// Iterative release: dead objects are pushed on `pending` (linked through their rc field) and only
 /// the outermost rt_dec drains it, so drop functions that dec children never recurse.
-fn rt_dec() -> Func {
+fn rt_dec(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_dec", 1);
     let (p, ret) = (f.param(0), f.block());
     let (dead, start, head, body, drop, free, done) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
-    let rc = rc_guard(&mut f, p, ret);
-    let one = k(&mut f, 1);
-    let rc1 = bin(&mut f, BinOp::Sub, rc, one);
+    if !threaded {
+        let rc = rc_guard(&mut f, p, ret);
+        let one = k(&mut f, 1);
+        let rc1 = bin(&mut f, BinOp::Sub, rc, one);
+        f.push(Store(p, 0, rc1));
+        f.push(Branch(rc1, ret, dead));
+
+        f.switch_to(dead);
+        let (pend, freeing) = (data(&mut f, "pending"), data(&mut f, "freeing"));
+        let old = load(&mut f, pend, 0);
+        f.push(Store(p, 0, old));
+        f.push(Store(pend, 0, p));
+        let busy = load(&mut f, freeing, 0);
+        f.push(Branch(busy, ret, start));
+
+        f.switch_to(start);
+        f.push(Store(freeing, 0, one));
+        f.push(Jump(head));
+        f.switch_to(head);
+        let q = load(&mut f, pend, 0);
+        f.push(Branch(q, body, done));
+        f.switch_to(body);
+        let rest = load(&mut f, q, 0);
+        f.push(Store(pend, 0, rest));
+        let freed = k(&mut f, FREED);
+        f.push(Store(q, 0, freed));
+        let (dropped, zombie) = (f.block(), f.block());
+        let d = drop_addr(&mut f, q);
+        f.push(Branch(d, drop, dropped));
+        f.switch_to(drop);
+        f.push(CallInd(None, d, vec![q])); // decs children: may push more onto pending
+        f.push(Jump(dropped));
+        // Read after the drop: it may have released weak references to q itself.
+        f.switch_to(dropped);
+        let wc = weak_count(&mut f, q);
+        f.push(Branch(wc, zombie, free));
+        f.switch_to(zombie);
+        let zk = k(&mut f, ZOMBIE);
+        f.push(Store(q, 0, zk)); // rt_weak_dec frees it when the last weak reference goes
+        f.push(Jump(head));
+        f.switch_to(free);
+        f.push(Call(None, "rt_mem_free".into(), vec![q]));
+        f.push(Jump(head));
+        f.switch_to(done);
+        let zero = k(&mut f, 0);
+        f.push(Store(freeing, 0, zero));
+        f.push(Jump(ret));
+        f.switch_to(ret);
+        f.push(Ret(None));
+        return f.finish();
+    }
+    let (live, chk, neg, atomic_blk, ok_atom, non_atomic, uaf) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(p, live, ret));
+    f.switch_to(live);
+    let rc = load(&mut f, p, 0);
+    let zombie = k(&mut f, ZOMBIE);
+    let is_freed = cmp(&mut f, Cond::Le, rc, zombie);
+    f.push(Branch(is_freed, uaf, chk));
+    f.switch_to(chk);
+    let zero = k(&mut f, 0);
+    let is_neg = cmp(&mut f, Cond::L, rc, zero);
+    f.push(Branch(is_neg, neg, non_atomic));
+    f.switch_to(neg);
+    let atom_k = k(&mut f, ATOMIC_OBJ);
+    let is_atom = cmp(&mut f, Cond::E, rc, atom_k);
+    f.push(Branch(is_atom, atomic_blk, ret));
+    f.switch_to(atomic_blk);
+    let (c16, m1) = (k(&mut f, 16), k(&mut f, -1));
+    let addr = bin(&mut f, BinOp::Add, p, c16);
+    let old = f.vreg();
+    f.push(AtomicAdd64(old, addr, m1));
+    let bad_atom = cmp(&mut f, Cond::Le, old, zero);
+    f.push(Branch(bad_atom, uaf, ok_atom));
+    f.switch_to(ok_atom);
+    let one_a = k(&mut f, 1);
+    let last = cmp(&mut f, Cond::E, old, one_a);
+    f.push(Branch(last, dead, ret));
+    f.switch_to(non_atomic);
+    let one_n = k(&mut f, 1);
+    let rc1 = bin(&mut f, BinOp::Sub, rc, one_n);
     f.push(Store(p, 0, rc1));
     f.push(Branch(rc1, ret, dead));
+    f.switch_to(uaf);
+    let (msg, line) = (data(&mut f, "msg_uaf"), k(&mut f, 0));
+    f.push(Call(None, "rt_panic".into(), vec![msg, line]));
+    f.push(Jump(uaf));
 
     f.switch_to(dead);
-    let (pend, freeing) = (data(&mut f, "pending"), data(&mut f, "freeing"));
+    let tls = call(&mut f, "os_tls_get", vec![]);
+    let (poff, foff) = (k(&mut f, TLS_PENDING as i64), k(&mut f, TLS_FREEING as i64));
+    let (pend, freeing) = (bin(&mut f, BinOp::Add, tls, poff), bin(&mut f, BinOp::Add, tls, foff));
     let old = load(&mut f, pend, 0);
     f.push(Store(p, 0, old));
     f.push(Store(pend, 0, p));
@@ -415,7 +618,8 @@ fn rt_dec() -> Func {
     f.push(Branch(busy, ret, start));
 
     f.switch_to(start);
-    f.push(Store(freeing, 0, one));
+    let one_s = k(&mut f, 1);
+    f.push(Store(freeing, 0, one_s));
     f.push(Jump(head));
     f.switch_to(head);
     let q = load(&mut f, pend, 0);
@@ -429,22 +633,21 @@ fn rt_dec() -> Func {
     let d = drop_addr(&mut f, q);
     f.push(Branch(d, drop, dropped));
     f.switch_to(drop);
-    f.push(CallInd(None, d, vec![q])); // decs children: may push more onto pending
+    f.push(CallInd(None, d, vec![q]));
     f.push(Jump(dropped));
-    // Read after the drop: it may have released weak references to q itself.
     f.switch_to(dropped);
     let wc = weak_count(&mut f, q);
     f.push(Branch(wc, zombie, free));
     f.switch_to(zombie);
     let zk = k(&mut f, ZOMBIE);
-    f.push(Store(q, 0, zk)); // rt_weak_dec frees it when the last weak reference goes
+    f.push(Store(q, 0, zk));
     f.push(Jump(head));
     f.switch_to(free);
     f.push(Call(None, "rt_mem_free".into(), vec![q]));
     f.push(Jump(head));
     f.switch_to(done);
-    let zero = k(&mut f, 0);
-    f.push(Store(freeing, 0, zero));
+    let zero_d = k(&mut f, 0);
+    f.push(Store(freeing, 0, zero_d));
     f.push(Jump(ret));
     f.switch_to(ret);
     f.push(Ret(None));
@@ -549,35 +752,137 @@ pub(crate) fn elem_at(f: &mut FnBuilder, l: V, i: V) -> V {
     bin(f, BinOp::Add, buf, off)
 }
 
-/// rt_copy(x, copy_fn) -> deep copy of x (borrowed). `copy_fn(x, visited, weaks)` is the generated
-/// `copy#<type>` (see lower.rs): `visited` maps original addresses to their copies (raw, not owned), and
-/// `weaks` collects (copy, offset, original target) of each copied weak field, all pointing at the
-/// original target. Once everything is copied, a target that was copied too is swapped for its copy.
-fn rt_copy() -> Func {
-    let mut f = FnBuilder::new("rt_copy", 2);
+/// Worklist context for deep copying (32 bytes, `rt_mem_alloc`):
+/// `[0] vis` (`rt_map_new(0)`: orig addr -> copy addr), `[8] work` (plain list of triples `(orig, copy, fill_fn)`),
+/// `[16] weaks` (plain list of triples `(copy_obj, field_off, orig_target)`), `[24] cross_thread` (0 = local `copy`, 1 = thread transfer).
+fn rt_copy_begin() -> Func {
+    let mut f = FnBuilder::new("rt_copy_begin", 1);
+    let cross = f.param(0);
     let zero = k(&mut f, 0);
-    let vis = call(&mut f, "rt_map_new", vec![zero]); // int keys, plain values
+    let vis = call(&mut f, "rt_map_new", vec![zero]);
+    let work = call(&mut f, "rt_list_new", vec![zero, zero]);
     let weaks = call(&mut f, "rt_list_new", vec![zero, zero]);
-    let r = f.vreg();
-    f.push(CallInd(Some(r), f.param(1), vec![f.param(0), vis, weaks]));
-    let n = load(&mut f, weaks, 16);
-    count_loop(&mut f, n, 3, |f, i| {
+    let sz = k(&mut f, 32);
+    let ctx = call(&mut f, "rt_mem_alloc", vec![sz]);
+    f.push(Store(ctx, 0, vis));
+    f.push(Store(ctx, 8, work));
+    f.push(Store(ctx, 16, weaks));
+    f.push(Store(ctx, 24, cross));
+    f.push(Ret(Some(ctx)));
+    f.finish()
+}
+
+/// rt_copy_push(ctx, orig, copy, fill_fn): push one copy shell whose children still need filling.
+fn rt_copy_push() -> Func {
+    let mut f = FnBuilder::new("rt_copy_push", 4);
+    let (ctx, orig, copy, fill) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    let work = load(&mut f, ctx, 8);
+    for v in [orig, copy, fill] {
+        f.push(Call(None, "rt_list_push".into(), vec![work, v]));
+    }
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_copy_finish(ctx): drain the copy worklist iteratively, resolve recorded weak fields, and free `ctx`.
+/// For targets inside `vis`, weak fields re-point to the target's copy; for targets outside `vis`, local
+/// `copy` (`cross_thread == 0`) keeps the original target while cross-thread copy leaves the field `0` (`none`).
+fn rt_copy_finish() -> Func {
+    let mut f = FnBuilder::new("rt_copy_finish", 1);
+    let ctx = f.param(0);
+    let (vis, work, weaks, cross) = (load(&mut f, ctx, 0), load(&mut f, ctx, 8), load(&mut f, ctx, 16), load(&mut f, ctx, 24));
+    let (w_head, w_body, w_done) = (f.block(), f.block(), f.block());
+    let three = k(&mut f, 3);
+    f.push(Jump(w_head));
+    f.switch_to(w_head);
+    let wlen = load(&mut f, work, 16);
+    f.push(Branch(wlen, w_body, w_done));
+    f.switch_to(w_body);
+    let n = bin(&mut f, BinOp::Sub, wlen, three);
+    f.push(Store(work, 16, n));
+    let a = elem_at(&mut f, work, n);
+    let (orig, copy, fill) = (load(&mut f, a, 0), load(&mut f, a, 8), load(&mut f, a, 16));
+    f.push(CallInd(None, fill, vec![orig, copy, ctx]));
+    f.push(Jump(w_head));
+    f.switch_to(w_done);
+
+    let nw = load(&mut f, weaks, 16);
+    count_loop(&mut f, nw, 3, |f, i| {
         let a = elem_at(f, weaks, i);
         let (o, off, t) = (load(f, a, 0), load(f, a, 8), load(f, a, 16));
-        let (hit, miss) = (f.block(), f.block());
+        let (live, check_vis, hit, miss, local, next) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+        f.push(Branch(t, live, next));
+        f.switch_to(live);
         let slot = call(f, "rt_map_slot", vec![vis, t]);
+        f.push(Jump(check_vis));
+        f.switch_to(check_vis);
         f.push(Branch(slot, hit, miss));
         f.switch_to(hit);
         let c = load(f, slot, 0);
         f.push(Call(None, "rt_weak_set".into(), vec![o, off, c]));
-        f.push(Jump(miss));
+        f.push(Jump(next));
         f.switch_to(miss);
+        f.push(Branch(cross, next, local));
+        f.switch_to(local);
+        f.push(Call(None, "rt_weak_set".into(), vec![o, off, t]));
+        f.push(Jump(next));
+        f.switch_to(next);
     });
-    f.push(Call(None, "rt_dec".into(), vec![vis]));
-    f.push(Call(None, "rt_dec".into(), vec![weaks]));
+    for obj in [vis, work, weaks] {
+        f.push(Call(None, "rt_dec".into(), vec![obj]));
+    }
+    f.push(Call(None, "rt_mem_free".into(), vec![ctx]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_copy_str(s, ctx) -> owned str for a copied slot: shares `s` for local `copy` (or immortal rodata);
+/// clones mortal heap strings (deduplicated via `vis`) when `cross_thread != 0`.
+fn rt_copy_str() -> Func {
+    let mut f = FnBuilder::new("rt_copy_str", 2);
+    let (s, ctx) = (f.param(0), f.param(1));
+    let (share, clone, mortal, seen, fresh) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    let cross = load(&mut f, ctx, 24);
+    f.push(Branch(cross, clone, share));
+    f.switch_to(share);
+    f.push(Call(None, "rt_inc".into(), vec![s]));
+    f.push(Ret(Some(s)));
+    f.switch_to(clone);
+    let (rc, zero) = (load(&mut f, s, 0), k(&mut f, 0));
+    let imm = cmp(&mut f, Cond::L, rc, zero);
+    f.push(Branch(imm, share, mortal));
+    f.switch_to(mortal);
+    let vis = load(&mut f, ctx, 0);
+    let slot = call(&mut f, "rt_map_slot", vec![vis, s]);
+    f.push(Branch(slot, seen, fresh));
+    f.switch_to(seen);
+    let c = load(&mut f, slot, 0);
+    f.push(Call(None, "rt_inc".into(), vec![c]));
+    f.push(Ret(Some(c)));
+    f.switch_to(fresh);
+    let len = load(&mut f, s, 16);
+    let n = str_new(&mut f, len);
+    let (dst, src) = (bytes(&mut f, n), bytes(&mut f, s));
+    f.push(Call(None, "rt_memcpy".into(), vec![dst, src, len]));
+    f.push(Call(None, "rt_map_insert".into(), vec![vis, s, n]));
+    f.push(Ret(Some(n)));
+    f.finish()
+}
+
+fn copy_entry(name: &str, cross: i64) -> Func {
+    let mut f = FnBuilder::new(name, 2);
+    let flag = k(&mut f, cross);
+    let ctx = call(&mut f, "rt_copy_begin", vec![flag]);
+    let r = f.vreg();
+    f.push(CallInd(Some(r), f.param(1), vec![f.param(0), ctx]));
+    f.push(Call(None, "rt_copy_finish".into(), vec![ctx]));
     f.push(Ret(Some(r)));
     f.finish()
 }
+
+/// rt_copy(x, stub_fn) -> local deep copy of `x` (borrowed); `rt_send_copy` -> isolated cross-thread deep copy.
+fn rt_copy() -> Func { copy_entry("rt_copy", 0) }
+fn rt_send_copy() -> Func { copy_entry("rt_send_copy", 1) }
 
 // ---- strings: header, [16] len, [24..] bytes ----
 
@@ -669,11 +974,11 @@ fn rt_str_len() -> Func {
     f.finish()
 }
 
-fn rt_int_to_str() -> Func {
+fn rt_int_to_str(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_int_to_str", 1);
     let n = f.param(0);
     let pos = call(&mut f, "rt_fmt_int", vec![n]);
-    let end = num_end(&mut f);
+    let end = num_end(&mut f, threaded);
     let n = bin(&mut f, BinOp::Sub, end, pos);
     let s = str_new(&mut f, n);
     let d = bytes(&mut f, s);
@@ -748,10 +1053,10 @@ fn pow10(f: &mut FnBuilder, kk: V) -> V {
 /// shortcut: scaling by powers of ten rounds once or twice, so the 15th digit can be off by one, for
 /// ordinary magnitudes too (~1.7% of random values; 0.7093239911970365 prints 0.709323991197037, not
 /// ...036); switch to exact big-integer scaling if that ever matters.
-fn rt_float_to_str() -> Func {
+fn rt_float_to_str(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_float_to_str", 1);
     let bits = f.param(0);
-    let buf = data(&mut f, "fltbuf");
+    let buf = rt_slot(&mut f, threaded, "fltbuf", TLS_FLTBUF);
     let w = f.vreg();
     f.push(Copy(w, buf));
     let (fin, not_nan, finite, general) = (f.block(), f.block(), f.block(), f.block());
@@ -887,7 +1192,7 @@ fn rt_float_to_str() -> Func {
     // digits at [pos, pos+nd); ex = exponent of the leading digit.
     f.switch_to(sdone);
     let pos = call(&mut f, "rt_fmt_int", vec![m]);
-    let end = num_end(&mut f);
+    let end = num_end(&mut f, threaded);
     let nd = bin(&mut f, BinOp::Sub, end, pos);
     let t = bin(&mut f, BinOp::Add, e, nd);
     let ex = bin(&mut f, BinOp::Sub, t, one);
@@ -914,7 +1219,7 @@ fn rt_float_to_str() -> Func {
     f.switch_to(expo);
     put(&mut f, w, b'e');
     let ps = call(&mut f, "rt_fmt_int", vec![ex]); // reuses numbuf: the digits were copied out above
-    let pe = num_end(&mut f);
+    let pe = num_end(&mut f, threaded);
     let ln = bin(&mut f, BinOp::Sub, pe, ps);
     let w2 = call(&mut f, "rt_put_digits", vec![w, ps, ln]);
     f.push(Copy(w, w2));
@@ -963,7 +1268,7 @@ fn rt_float_to_str() -> Func {
     f.push(Jump(fin));
 
     f.switch_to(fin);
-    let buf = data(&mut f, "fltbuf");
+    let buf = rt_slot(&mut f, threaded, "fltbuf", TLS_FLTBUF);
     let len = bin(&mut f, BinOp::Sub, w, buf);
     let s = str_new(&mut f, len);
     let d = bytes(&mut f, s);
@@ -984,8 +1289,21 @@ fn rt_print_float() -> Func {
 }
 
 /// rt_print_str(s): the bytes and a newline to stdout. [s+16] is length-prefixed, as rt_write wants.
-fn rt_print_str() -> Func {
+fn rt_print_str(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_print_str", 1);
+    if threaded {
+        let lk = data(&mut f, "io_stdout_lock");
+        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+        let (fd, c16) = (k(&mut f, 1), k(&mut f, 16));
+        let s = f.param(0);
+        let lp = bin(&mut f, BinOp::Add, s, c16);
+        f.push(Call(None, "rt_write".into(), vec![fd, lp]));
+        let nl = data(&mut f, "str_nl");
+        f.push(Call(None, "rt_write".into(), vec![fd, nl]));
+        f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+        f.push(Ret(None));
+        return f.finish();
+    }
     let (fd, c16) = (k(&mut f, 1), k(&mut f, 16));
     let s = f.param(0);
     let lp = bin(&mut f, BinOp::Add, s, c16);
@@ -1483,16 +1801,118 @@ fn rt_list_contains() -> Func {
     f.finish()
 }
 
+fn rt_tls_acquire() -> Func {
+    let mut f = FnBuilder::new("rt_tls_acquire", 0);
+    let (lk, pool) = (data(&mut f, "thread_lock"), data(&mut f, "thread_state_pool"));
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let head = load(&mut f, pool, 0);
+    let (reuse, fresh) = (f.block(), f.block());
+    f.push(Branch(head, reuse, fresh));
+    f.switch_to(reuse);
+    let next = load(&mut f, head, TLS_POOL_NEXT);
+    f.push(Store(pool, 0, next));
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    let zero = k(&mut f, 0);
+    f.push(Store(head, TLS_POOL_NEXT, zero));
+    f.push(Store(head, TLS_IS_MAIN, zero));
+    f.push(Ret(Some(head)));
+    f.switch_to(fresh);
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    let sz = k(&mut f, TLS_PAGE);
+    let tls = alloc_or_oom(&mut f, sz);
+    f.push(Store(tls, TLS_SELF, tls));
+    f.push(Ret(Some(tls)));
+    f.finish()
+}
+
+fn rt_thread_inc_active() -> Func {
+    let mut f = FnBuilder::new("rt_thread_inc_active", 0);
+    let (lk, at, one) = (data(&mut f, "thread_lock"), data(&mut f, "active_threads"), k(&mut f, 1));
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let n = load(&mut f, at, 0);
+    let n1 = bin(&mut f, BinOp::Add, n, one);
+    f.push(Store(at, 0, n1));
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn rt_thread_finish() -> Func {
+    let mut f = FnBuilder::new("rt_thread_finish", 1);
+    let tls = f.param(0);
+    let (zero, one, lo) = (k(&mut f, 0), k(&mut f, 1), data(&mut f, "live_objects"));
+    let delta = load(&mut f, tls, TLS_LIVE_OBJS);
+    f.push(Store(tls, TLS_LIVE_OBJS, zero));
+    let old_lo = f.vreg();
+    f.push(AtomicAdd64(old_lo, lo, delta));
+    let (lk, pool, at, cv) = (
+        data(&mut f, "thread_lock"),
+        data(&mut f, "thread_state_pool"),
+        data(&mut f, "active_threads"),
+        data(&mut f, "active_cond"),
+    );
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let next = load(&mut f, pool, 0);
+    f.push(Store(tls, TLS_POOL_NEXT, next));
+    f.push(Store(pool, 0, tls));
+    let n = load(&mut f, at, 0);
+    let n1 = bin(&mut f, BinOp::Sub, n, one);
+    f.push(Store(at, 0, n1));
+    let (done, wake) = (f.block(), f.block());
+    f.push(Branch(n1, done, wake));
+    f.switch_to(wake);
+    f.push(Call(None, "os_cond_broadcast".into(), vec![cv]));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn rt_threads_wait_all() -> Func {
+    let mut f = FnBuilder::new("rt_threads_wait_all", 0);
+    let (lk, at, cv, one) = (
+        data(&mut f, "thread_lock"),
+        data(&mut f, "active_threads"),
+        data(&mut f, "active_cond"),
+        k(&mut f, 1),
+    );
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let (head, wait, done) = (f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let n = load(&mut f, at, 0);
+    f.push(Branch(n, wait, done));
+    f.switch_to(wait);
+    f.push(Call(None, "os_cond_wait".into(), vec![cv, lk]));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Call(None, "os_reap_threads".into(), vec![one]));
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// `gui`: the program uses `ui`: on Windows, add the window runtime and the panic message box; on Linux, use libc/GTK.
-pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) {
+pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, threaded: bool) {
     let win_gui = gui && target == Target::Windows;
     let mut s = FnBuilder::new("_start", 0);
     s.push(Call(None, "os_init".into(), vec![]));
     s.push(Call(None, "u_main".into(), vec![]));
+    if threaded {
+        s.push(Call(None, "rt_threads_wait_all".into(), vec![]));
+    }
     if leak_check {
         let (leak, ok) = (s.block(), s.block());
         let lo = data(&mut s, "live_objects");
         let n = load(&mut s, lo, 0);
+        let n = if threaded {
+            let tls = call(&mut s, "os_tls_get", vec![]);
+            let ml = load(&mut s, tls, TLS_LIVE_OBJS);
+            bin(&mut s, BinOp::Add, n, ml)
+        } else {
+            n
+        };
         s.push(Branch(n, leak, ok));
         s.switch_to(leak);
         let (fd, zero, pre, post) = (k(&mut s, 2), k(&mut s, 0), data(&mut s, "leak_pre"), data(&mut s, "leak_post"));
@@ -1529,25 +1949,31 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
         start.abi = Abi::SysV;
     }
     m.funcs.extend([
-        start, rt_oom(win_gui), rt_write(), rt_fmt_int(), rt_write_int(), rt_print_int(), rt_print_bool(), rt_panic(win_gui),
-        rt_mem_alloc(leak_check), rt_mem_free(leak_check), rt_alloc(), rt_inc(), rt_dec(),
-        rt_weak_set(), rt_weak_dec(), rt_weak_get(), rt_copy(),
-        rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(), rt_print_str(),
+        start, rt_oom(win_gui, threaded), rt_write(), rt_fmt_int(threaded), rt_write_int(threaded),
+        rt_print_int(threaded), rt_print_bool(threaded), rt_panic(win_gui, threaded),
+        rt_mem_alloc(leak_check, threaded), rt_mem_free(leak_check, threaded), rt_alloc(), rt_inc(threaded), rt_dec(threaded),
+        rt_weak_set(), rt_weak_dec(), rt_weak_get(),
+        rt_copy_begin(), rt_copy_push(), rt_copy_finish(), rt_copy_str(), rt_copy(), rt_send_copy(),
+        rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(threaded), rt_print_str(threaded),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(), rt_drop_payload(), drop_slot16("rt_error_drop"), drop_slot16("rt_box_drop_ref"),
         rt_str_find_from(), rt_str_find(), rt_str_slice(), rt_str_split(), rt_str_to_int(), rt_list_join(), rt_list_slice(), rt_list_contains(),
-        rt_put_digits(), rt_put_zeros(), rt_float_to_str(), rt_print_float(),
+        rt_put_digits(), rt_put_zeros(), rt_float_to_str(threaded), rt_print_float(),
     ]);
+    if threaded {
+        m.funcs.extend([rt_tls_acquire(), rt_thread_inc_active(), rt_thread_finish(), rt_threads_wait_all()]);
+        crate::thread::add_thread_runtime(m);
+    }
     crate::map::add_map_runtime(m);
-    crate::fs::add_fs_runtime(m);
+    crate::fs::add_fs_runtime(m, threaded);
     match target {
         Target::Linux => {
-            crate::os_linux::add_os_linux(m, gui);
-            if gui { crate::ui_linux::add_ui_linux(m); }
+            crate::os_linux::add_os_linux(m, gui, threaded);
+            if gui { crate::ui_linux::add_ui_linux(m, threaded); }
         }
         Target::Windows => {
-            crate::os_windows::add_os_windows(m);
-            if gui { crate::ui_windows::add_ui_windows(m, leak_check) }
+            crate::os_windows::add_os_windows(m, threaded);
+            if gui { crate::ui_windows::add_ui_windows(m, leak_check, threaded) }
         }
     }
     // The one shared `none`: immortal (rc = -1, drop = 0), tag 0.
@@ -1574,14 +2000,28 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool) 
     ] {
         m.rodata.push((n.into(), lp(b)));
     }
-    m.data.push(("numbuf".into(), 40));
-    m.data.push(("fltbuf".into(), 64));
-    if target == Target::Linux {
-        m.data.push(("sigaltstack_buf".into(), 24));
-        m.data.push(("sigaction_buf".into(), 32));
-    }
-    m.data.push(("free_lists".into(), 8 * (SMALL_MAX as u64 / 16 + 1)));
-    for n in ["chunk_ptr", "chunk_end", "pending", "freeing", "live_objects"] {
-        m.data.push((n.into(), 8));
+    if threaded {
+        m.rodata.push(("msg_cannot_create_thread".into(), lp(b"cannot create thread")));
+        if target == Target::Linux {
+            m.data.push(("sigaction_buf".into(), 32));
+        }
+        m.data.push(("live_objects".into(), 8));
+        for n in [
+            "io_stdout_lock", "io_stdin_lock", "panic_lock",
+            "thread_lock", "active_threads", "active_cond", "thread_state_pool",
+        ] {
+            m.data.push((n.into(), 8));
+        }
+    } else {
+        m.data.push(("numbuf".into(), 40));
+        m.data.push(("fltbuf".into(), 64));
+        if target == Target::Linux {
+            m.data.push(("sigaltstack_buf".into(), 24));
+            m.data.push(("sigaction_buf".into(), 32));
+        }
+        m.data.push(("free_lists".into(), 8 * (SMALL_MAX as u64 / 16 + 1)));
+        for n in ["chunk_ptr", "chunk_end", "pending", "freeing", "live_objects"] {
+            m.data.push((n.into(), 8));
+        }
     }
 }

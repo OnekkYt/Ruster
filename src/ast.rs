@@ -70,6 +70,8 @@ pub enum TypeExpr {
     List(Box<TypeExpr>),
     /// `map[K, V]`
     Map(Box<TypeExpr>, Box<TypeExpr>),
+    /// `channel[T]`
+    Channel(Box<TypeExpr>),
     /// `T?`
     Option(Box<TypeExpr>),
     /// `T!`; `-> !` is `Result(Void)`.

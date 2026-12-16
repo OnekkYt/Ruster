@@ -135,7 +135,7 @@ echo done
 pause
 B
 # GUI tests (no console): self-tests judged by ui-tests.bat, plus the manual notes window and canvas demo.
-for n in ui_click ui_reentry ui_text ui_closed ui_canvas ui_draw_outside ui_panic_in_click ui_panic_in_draw notes_window canvas_demo; do
+for n in ui_click ui_reentry ui_text ui_closed ui_canvas ui_draw_outside ui_panic_in_click ui_panic_in_draw ui_threads notes_window canvas_demo; do
   "$rus" build --target windows --leak-check "tools/winpack/$n.rus" -o "$pack/$n.exe"
 done
 cat > "$pack/ui-tests.bat" <<'B'
@@ -148,6 +148,7 @@ if exist ui-results.txt del ui-results.txt
 call :t ui_click 0 1
 call :t ui_reentry 0 1
 call :t ui_text 0 1
+call :t ui_threads 0 1
 echo ui_closed shows an error box on purpose - click OK
 call :t ui_closed 101 0
 echo ui_canvas shows a window for a few seconds and closes it by itself - if it stays open, close it: that is a FAIL

@@ -1,0 +1,132 @@
+struct Req:
+    n: int
+    reply: channel[int]
+
+fn main():
+    # Ring buffer wraparound and growth past initial capacity 8
+    let ch: channel[int] = channel()
+    match ch.try_recv():
+        some _: print("bad-empty")
+        none: print("empty-ok")
+    for i in 0..5:
+        ch.send(i)
+    for i in 0..3:
+        match ch.try_recv():
+            some v:
+                if v != i:
+                    print("bad-head")
+            none:
+                print("missing-head")
+    for i in 5..45:
+        ch.send(i)
+    var expected = 3
+    var fifo_ok = true
+    while true:
+        match ch.try_recv():
+            some v:
+                if v != expected:
+                    fifo_ok = false
+                expected += 1
+            none:
+                break
+    print(fifo_ok)
+    print(expected)
+
+    # close() idempotency and waking multiple blocked receivers
+    let wake_ch: channel[int] = channel()
+    let started: channel[int] = channel()
+    let done: channel[int] = channel()
+    let sleepers: list[thread] = []
+    for i in 0..4:
+        sleepers.push(spawn(fn():
+            started.send(1)
+            while true:
+                match wake_ch.recv():
+                    some v: done.send(v)
+                    none:
+                        done.send(100)
+                        break
+        ))
+    for i in 0..4:
+        started.recv()
+    wake_ch.send(7)
+    wake_ch.send(8)
+    wake_ch.close()
+    wake_ch.close()
+    for s in sleepers:
+        s.join()
+    done.close()
+    var wake_sum = 0
+    while true:
+        match done.recv():
+            some v: wake_sum += v
+            none: break
+    print(wake_sum)
+
+    # MPMC fan-in / fan-out: 3 producers * (1..21) -> 3 workers squaring -> sum
+    let jobs: channel[int] = channel()
+    let results: channel[int] = channel()
+    let prods: list[thread] = []
+    for p in 0..3:
+        prods.push(spawn(fn():
+            for i in 1..21:
+                jobs.send(i)
+        ))
+    let workers: list[thread] = []
+    for w in 0..3:
+        workers.push(spawn(fn():
+            while true:
+                match jobs.recv():
+                    some x: results.send(x * x)
+                    none: break
+        ))
+    for p in prods:
+        p.join()
+    jobs.close()
+    for w in workers:
+        w.join()
+    results.close()
+    var count = 0
+    var total = 0
+    while true:
+        match results.recv():
+            some r:
+                count += 1
+                total += r
+            none:
+                break
+    print(count)
+    print(total)
+
+    # Reply channel sent inside a struct
+    let rch: channel[Req] = channel()
+    let srv = spawn(fn():
+        while true:
+            match rch.recv():
+                some req:
+                    req.reply.send(req.n * 10)
+                    req.reply.close()
+                none:
+                    break
+    )
+    let rep: channel[int] = channel()
+    rch.send(Req(n: 7, reply: rep))
+    rch.close()
+    match rep.recv():
+        some v: print(v)
+        none: print("no-reply")
+    srv.join()
+
+    # Optional channel inferred from context
+    let opt_ch: channel[int]? = channel()
+    if let oc = opt_ch:
+        oc.send(99)
+        oc.close()
+        match oc.recv():
+            some v: print(v)
+            none: print("missing")
+
+    # Dropping channel with unread ref-counted values (verified clean by --leak-check)
+    let unread: channel[list[str]] = channel()
+    for i in 0..20:
+        unread.send(["item-" + i.to_str(), "extra-" + i.to_str()])

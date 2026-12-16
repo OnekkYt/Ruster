@@ -1,0 +1,3 @@
+# error: cannot infer the type of channel
+fn main():
+    let ch = channel()

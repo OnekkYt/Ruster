@@ -2,8 +2,13 @@
 //! Contract (both targets): fd 0/1/2 are stdin/stdout/stderr; results are a count/fd or a negative Linux errno
 //! (2 ENOENT, 4 EINTR, 13 EACCES, 21 EISDIR, 22 EINVAL, 36 ENAMETOOLONG, ...), which fs.rs turns into messages;
 //! `cpath` is a NUL-terminated UTF-8 buffer.
-use crate::ir::{FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{alloc_or_oom, data, k};
+use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
+use crate::runtime::{alloc_or_oom, bin, call, cmp, data, k, load, rt_slot, TLS_IS_MAIN, TLS_PAGE, TLS_SELF, TLS_SIGALT};
+use crate::x86::Cond;
+
+const STATIC_STACK_SIZE: i64 = 2 * 1024 * 1024 + 4096;
+const ALT_STACK_SIZE: i64 = 65536;
+const CLONE_FLAGS: i64 = 0x0039_0f00;
 
 /// Issue syscall `nr` with `args`; returns the raw result.
 fn sys(f: &mut FnBuilder, nr: i64, args: &[V]) -> V {
@@ -38,6 +43,15 @@ fn os_exit(gui: bool) -> Func {
     f.finish()
 }
 
+/// Immediate process termination without running libc atexit handlers (safe from any worker thread).
+fn os_exit_now() -> Func {
+    let mut f = FnBuilder::new("os_exit_now", 1);
+    let c = f.param(0);
+    sys(&mut f, 231, &[c]);
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// os_alloc(size) -> zeroed page-granular memory, or 0.
 fn os_alloc() -> Func {
     let mut f = FnBuilder::new("os_alloc", 1);
@@ -46,7 +60,7 @@ fn os_alloc() -> Func {
     let r = sys(&mut f, 9, &[z, len, prot, flags, fd, z]);
     // Failure is -errno; real addresses are positive in user space.
     let (fail, ok) = (f.block(), f.block());
-    let neg = crate::runtime::cmp(&mut f, crate::x86::Cond::L, r, z);
+    let neg = cmp(&mut f, Cond::L, r, z);
     f.push(Branch(neg, fail, ok));
     f.switch_to(fail);
     f.push(Ret(Some(z)));
@@ -59,7 +73,7 @@ fn os_exists() -> Func {
     let mut f = FnBuilder::new("os_exists", 1);
     let (p, zero) = (f.param(0), k(&mut f, 0));
     let r = sys(&mut f, 21, &[p, zero]);
-    let ok = crate::runtime::cmp(&mut f, crate::x86::Cond::E, r, zero);
+    let ok = cmp(&mut f, Cond::E, r, zero);
     f.push(Ret(Some(ok)));
     f.finish()
 }
@@ -87,12 +101,45 @@ fn sigreturn_stub() -> Func {
     f.finish()
 }
 
-/// os_init(): 64 KiB alternate stack plus SIGSEGV/SIGBUS handlers, so a blown stack can still report.
-fn os_init() -> Func {
+/// os_init(): 64 KiB alternate stack plus SIGSEGV/SIGBUS handlers, so a blown stack can still report;
+/// when `threaded`, also initialize the main thread's TLS (`arch_prctl` for static, `pthread_key_create` for dynamic).
+fn os_init(gui: bool, threaded: bool) -> Func {
     let mut s = FnBuilder::new("os_init", 0);
-    let len = k(&mut s, 65536);
+    if threaded {
+        let zero = k(&mut s, 0);
+        if gui {
+            let ka = data(&mut s, "os_tls_key");
+            let rc = s.vreg();
+            s.push(CallSysV(Some(rc), "libc.so.6", "pthread_key_create", vec![ka, zero], vec![]));
+            let mask = k(&mut s, 0xffff_ffff);
+            let low = bin(&mut s, BinOp::And, rc, mask);
+            let (bad, ok) = (s.block(), s.block());
+            s.push(Branch(low, bad, ok));
+            s.switch_to(bad);
+            let c101 = k(&mut s, 101);
+            sys(&mut s, 231, &[c101]);
+            s.push(Trap);
+            s.switch_to(ok);
+            let sz = k(&mut s, TLS_PAGE);
+            let tls = alloc_or_oom(&mut s, sz);
+            let one = k(&mut s, 1);
+            s.push(Store(tls, TLS_SELF, tls));
+            s.push(Store(tls, TLS_IS_MAIN, one));
+            let key = s.vreg();
+            s.push(Load32(key, ka, 0));
+            s.push(CallSysV(None, "libc.so.6", "pthread_setspecific", vec![key, tls], vec![]));
+        } else {
+            let sz = k(&mut s, TLS_PAGE);
+            let tls = alloc_or_oom(&mut s, sz);
+            let (one, op) = (k(&mut s, 1), k(&mut s, 0x1002));
+            s.push(Store(tls, TLS_SELF, tls));
+            s.push(Store(tls, TLS_IS_MAIN, one));
+            sys(&mut s, 158, &[op, tls]);
+        }
+    }
+    let len = k(&mut s, ALT_STACK_SIZE);
     let stack = alloc_or_oom(&mut s, len);
-    let (ss, sa) = (data(&mut s, "sigaltstack_buf"), data(&mut s, "sigaction_buf"));
+    let (ss, sa) = (rt_slot(&mut s, threaded, "sigaltstack_buf", TLS_SIGALT), data(&mut s, "sigaction_buf"));
     let (zero, h, rs) = (k(&mut s, 0), s.vreg(), s.vreg());
     s.push(AddrFunc(h, "os_overflow_handler".into()));
     s.push(AddrFunc(rs, "os_sigreturn_stub".into()));
@@ -114,7 +161,353 @@ fn os_init() -> Func {
     s.finish()
 }
 
-pub fn add_os_linux(m: &mut Module, gui: bool) {
+fn os_tls_get(gui: bool) -> Func {
+    let mut f = FnBuilder::new("os_tls_get", 0);
+    let r = f.vreg();
+    if gui {
+        let (ka, key) = (data(&mut f, "os_tls_key"), f.vreg());
+        f.push(Load32(key, ka, 0));
+        f.push(CallSysV(Some(r), "libc.so.6", "pthread_getspecific", vec![key], vec![]));
+    } else {
+        f.push(TlsFs0(r));
+    }
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// Drepper 3-state futex mutex: 0 unlocked, 1 locked uncontended, 2 locked contended.
+fn os_mutex_lock() -> Func {
+    let mut f = FnBuilder::new("os_mutex_lock", 1);
+    let m = f.param(0);
+    let (zero, one, two, nr, wait_op) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 2), k(&mut f, 202), k(&mut f, 128));
+    let c = f.vreg();
+    f.push(AtomicCas32(c, m, zero, one));
+    let (contend, done, head, wait) = (f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(c, contend, done));
+    f.switch_to(contend);
+    f.push(Jump(head));
+    f.switch_to(head);
+    let old = f.vreg();
+    f.push(AtomicXchg32(old, m, two));
+    f.push(Branch(old, wait, done));
+    f.switch_to(wait);
+    let fw = f.vreg();
+    f.push(Syscall(fw, vec![nr, m, wait_op, two, zero, zero, zero]));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn os_mutex_unlock() -> Func {
+    let mut f = FnBuilder::new("os_mutex_unlock", 1);
+    let m = f.param(0);
+    let (zero, one, two, nr, wake_op) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 2), k(&mut f, 202), k(&mut f, 129));
+    let old = f.vreg();
+    f.push(AtomicXchg32(old, m, zero));
+    let wake_c = cmp(&mut f, Cond::E, old, two);
+    let (wake, done) = (f.block(), f.block());
+    f.push(Branch(wake_c, wake, done));
+    f.switch_to(wake);
+    let fw = f.vreg();
+    f.push(Syscall(fw, vec![nr, m, wake_op, one, zero, zero, zero]));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn os_cond_wait() -> Func {
+    let mut f = FnBuilder::new("os_cond_wait", 2);
+    let (cv, m) = (f.param(0), f.param(1));
+    let (nr, wait_op, zero, seq, fw) = (k(&mut f, 202), k(&mut f, 128), k(&mut f, 0), f.vreg(), f.vreg());
+    f.push(Load32(seq, cv, 0));
+    f.push(Call(None, "os_mutex_unlock".into(), vec![m]));
+    f.push(Syscall(fw, vec![nr, cv, wait_op, seq, zero, zero, zero]));
+    f.push(Call(None, "os_mutex_lock".into(), vec![m]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn os_cond_wake(name: &str, wake_n: i64) -> Func {
+    let mut f = FnBuilder::new(name, 1);
+    let (cv, nr, wake_op, one, count, zero, old, fw) = (
+        f.param(0), k(&mut f, 202), k(&mut f, 129), k(&mut f, 1), k(&mut f, wake_n), k(&mut f, 0), f.vreg(), f.vreg(),
+    );
+    f.push(AtomicAdd32(old, cv, one));
+    f.push(Syscall(fw, vec![nr, cv, wake_op, count, zero, zero, zero]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+// Static Linux threads (no libc): StaticThread control block is 64 bytes (`rt_mem_alloc`):
+// [0] ctid (u32), [8] stack, [16] stack_size, [24] altstack, [32] next, [40] entry, [48] arg, [56] tls.
+fn os_linux_static_trampoline() -> Func {
+    let mut f = FnBuilder::new("os_linux_static_trampoline", 1);
+    let st = f.param(0);
+    let (entry, arg, tls, alt) = (load(&mut f, st, 40), load(&mut f, st, 48), load(&mut f, st, 56), load(&mut f, st, 24));
+    let (zero, alt_sz, off_ss) = (k(&mut f, 0), k(&mut f, ALT_STACK_SIZE), k(&mut f, TLS_SIGALT as i64));
+    let ss = bin(&mut f, BinOp::Add, tls, off_ss);
+    f.push(Store(ss, 0, alt));
+    f.push(Store(ss, 8, zero));
+    f.push(Store(ss, 16, alt_sz));
+    sys(&mut f, 131, &[ss, zero]);
+    f.push(CallInd(None, entry, vec![arg]));
+    f.push(Call(None, "rt_thread_finish".into(), vec![tls]));
+    f.push(Ret(None));
+    let mut f = f.finish();
+    f.abi = Abi::SysV;
+    f
+}
+
+fn static_thread_spawn() -> Func {
+    let mut f = FnBuilder::new("os_thread_spawn", 2);
+    let (entry, arg) = (f.param(0), f.param(1));
+    let zero = k(&mut f, 0);
+    f.push(Call(None, "os_reap_threads".into(), vec![zero]));
+    let ssz = k(&mut f, STATIC_STACK_SIZE);
+    let stack = call(&mut f, "os_alloc", vec![ssz]);
+    let (no_stk, guard_chk) = (f.block(), f.block());
+    f.push(Branch(stack, guard_chk, no_stk));
+    f.switch_to(no_stk);
+    f.push(Ret(Some(zero)));
+
+    f.switch_to(guard_chk);
+    let pg = k(&mut f, 4096);
+    let mp = sys(&mut f, 10, &[stack, pg, zero]); // mprotect(stack, 4096, PROT_NONE)
+    let bad_mp = cmp(&mut f, Cond::L, mp, zero);
+    let (fail_stk, alt_step) = (f.block(), f.block());
+    f.push(Branch(bad_mp, fail_stk, alt_step));
+    f.switch_to(fail_stk);
+    let u = f.vreg();
+    f.push(Call(Some(u), "os_free".into(), vec![stack, ssz]));
+    f.push(Ret(Some(zero)));
+
+    f.switch_to(alt_step);
+    let alt_sz = k(&mut f, ALT_STACK_SIZE);
+    let alt = call(&mut f, "os_alloc", vec![alt_sz]);
+    let go = f.block();
+    f.push(Branch(alt, go, fail_stk));
+
+    f.switch_to(go);
+    let (tls, sz64) = (call(&mut f, "rt_tls_acquire", vec![]), k(&mut f, 64));
+    let st = call(&mut f, "rt_mem_alloc", vec![sz64]);
+    let one = k(&mut f, 1);
+    f.push(Store32(st, 0, one));
+    f.push(Store(st, 8, stack));
+    f.push(Store(st, 16, ssz));
+    f.push(Store(st, 24, alt));
+    f.push(Store(st, 32, zero));
+    f.push(Store(st, 40, entry));
+    f.push(Store(st, 48, arg));
+    f.push(Store(st, 56, tls));
+    f.push(Call(None, "rt_thread_inc_active".into(), vec![]));
+    let (flags, stack_top, tramp, tid) = (k(&mut f, CLONE_FLAGS), bin(&mut f, BinOp::Add, stack, ssz), f.vreg(), f.vreg());
+    f.push(AddrFunc(tramp, "os_linux_static_trampoline".into()));
+    f.push(LinuxClone(tid, flags, stack_top, st, tls, tramp, st));
+    let clone_bad = cmp(&mut f, Cond::L, tid, zero);
+    let (fail_clone, ok) = (f.block(), f.block());
+    f.push(Branch(clone_bad, fail_clone, ok));
+    f.switch_to(fail_clone);
+    f.push(Call(None, "rt_thread_finish".into(), vec![tls]));
+    f.push(Call(None, "rt_mem_free".into(), vec![st]));
+    let u2 = f.vreg();
+    f.push(Call(Some(u2), "os_free".into(), vec![alt, alt_sz]));
+    f.push(Jump(fail_stk));
+    f.switch_to(ok);
+    f.push(Ret(Some(st)));
+    f.finish()
+}
+
+fn free_static_thread(f: &mut FnBuilder, st: V) {
+    let (stack, ssz, alt, alt_sz) = (load(f, st, 8), load(f, st, 16), load(f, st, 24), k(f, ALT_STACK_SIZE));
+    let (u1, u2) = (f.vreg(), f.vreg());
+    f.push(Call(Some(u1), "os_free".into(), vec![stack, ssz]));
+    f.push(Call(Some(u2), "os_free".into(), vec![alt, alt_sz]));
+    f.push(Call(None, "rt_mem_free".into(), vec![st]));
+}
+
+fn wait_ctid_zero(f: &mut FnBuilder, st: V) {
+    let (wait_op, zero, head, wait, done) = (k(f, 0), k(f, 0), f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let val = f.vreg();
+    f.push(Load32(val, st, 0));
+    f.push(Branch(val, wait, done));
+    f.switch_to(wait);
+    sys(f, 202, &[st, wait_op, val, zero, zero, zero]);
+    f.push(Jump(head));
+    f.switch_to(done);
+}
+
+fn static_thread_join() -> Func {
+    let mut f = FnBuilder::new("os_thread_join", 1);
+    let st = f.param(0);
+    wait_ctid_zero(&mut f, st);
+    free_static_thread(&mut f, st);
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn static_thread_detach() -> Func {
+    let mut f = FnBuilder::new("os_thread_detach", 1);
+    let (st, lk, dt) = (f.param(0), data(&mut f, "thread_lock"), data(&mut f, "dead_threads"));
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let head = load(&mut f, dt, 0);
+    f.push(Store(st, 32, head));
+    f.push(Store(dt, 0, st));
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn static_reap_threads() -> Func {
+    let mut f = FnBuilder::new("os_reap_threads", 1);
+    let wait = f.param(0);
+    let (lk, dt, zero) = (data(&mut f, "thread_lock"), data(&mut f, "dead_threads"), k(&mut f, 0));
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let list = load(&mut f, dt, 0);
+    f.push(Store(dt, 0, zero));
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+
+    let (cur, keep_head, keep_tail) = (f.vreg(), f.vreg(), f.vreg());
+    f.push(Copy(cur, list));
+    f.push(Copy(keep_head, zero));
+    f.push(Copy(keep_tail, zero));
+    let (head, body, busy, do_wait, defer, has_tail, keep_next, free_cur, done, splice, exit) = (
+        f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(),
+    );
+    f.push(Jump(head));
+    f.switch_to(head);
+    f.push(Branch(cur, body, done));
+    f.switch_to(body);
+    let next = load(&mut f, cur, 32);
+    let val = f.vreg();
+    f.push(Load32(val, cur, 0));
+    f.push(Branch(val, busy, free_cur));
+
+    f.switch_to(busy);
+    f.push(Branch(wait, do_wait, defer));
+    f.switch_to(do_wait);
+    wait_ctid_zero(&mut f, cur);
+    f.push(Jump(free_cur));
+
+    f.switch_to(defer);
+    f.push(Store(cur, 32, keep_head));
+    f.push(Branch(keep_tail, keep_next, has_tail));
+    f.switch_to(has_tail);
+    f.push(Copy(keep_tail, cur));
+    f.push(Jump(keep_next));
+    f.switch_to(keep_next);
+    f.push(Copy(keep_head, cur));
+    f.push(Copy(cur, next));
+    f.push(Jump(head));
+
+    f.switch_to(free_cur);
+    free_static_thread(&mut f, cur);
+    f.push(Copy(cur, next));
+    f.push(Jump(head));
+
+    f.switch_to(done);
+    f.push(Branch(keep_tail, splice, exit));
+    f.switch_to(splice);
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let old = load(&mut f, dt, 0);
+    f.push(Store(keep_tail, 32, old));
+    f.push(Store(dt, 0, keep_head));
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Jump(exit));
+    f.switch_to(exit);
+    f.push(Ret(None));
+    f.finish()
+}
+
+// Dynamic Linux threads (libc.so.6 pthreads so glibc maintains %fs):
+fn os_linux_pthread_trampoline() -> Func {
+    let mut f = FnBuilder::new("os_linux_pthread_trampoline", 1);
+    let sa = f.param(0);
+    let (entry, arg, tls) = (load(&mut f, sa, 0), load(&mut f, sa, 8), load(&mut f, sa, 16));
+    let (ka, key) = (data(&mut f, "os_tls_key"), f.vreg());
+    f.push(Load32(key, ka, 0));
+    f.push(CallSysV(None, "libc.so.6", "pthread_setspecific", vec![key, tls], vec![]));
+    f.push(Call(None, "rt_mem_free".into(), vec![sa]));
+    let (alt_sz, zero, off_ss) = (k(&mut f, ALT_STACK_SIZE), k(&mut f, 0), k(&mut f, TLS_SIGALT as i64));
+    let alt = alloc_or_oom(&mut f, alt_sz);
+    let ss = bin(&mut f, BinOp::Add, tls, off_ss);
+    f.push(Store(ss, 0, alt));
+    f.push(Store(ss, 8, zero));
+    f.push(Store(ss, 16, alt_sz));
+    sys(&mut f, 131, &[ss, zero]);
+    f.push(CallInd(None, entry, vec![arg]));
+    let dis = k(&mut f, 2); // SS_DISABLE
+    f.push(Store(ss, 0, zero));
+    f.push(Store(ss, 8, dis));
+    f.push(Store(ss, 16, zero));
+    sys(&mut f, 131, &[ss, zero]);
+    let u = f.vreg();
+    f.push(Call(Some(u), "os_free".into(), vec![alt, alt_sz]));
+    let key2 = f.vreg();
+    f.push(Load32(key2, ka, 0));
+    f.push(CallSysV(None, "libc.so.6", "pthread_setspecific", vec![key2, zero], vec![]));
+    f.push(Call(None, "rt_thread_finish".into(), vec![tls]));
+    f.push(Ret(Some(zero)));
+    let mut f = f.finish();
+    f.abi = Abi::SysV;
+    f
+}
+
+fn pthread_spawn() -> Func {
+    let mut f = FnBuilder::new("os_thread_spawn", 2);
+    let (entry, arg) = (f.param(0), f.param(1));
+    let tls = call(&mut f, "rt_tls_acquire", vec![]);
+    let (sz24, sz8, zero) = (k(&mut f, 24), k(&mut f, 8), k(&mut f, 0));
+    let sa = call(&mut f, "rt_mem_alloc", vec![sz24]);
+    f.push(Store(sa, 0, entry));
+    f.push(Store(sa, 8, arg));
+    f.push(Store(sa, 16, tls));
+    let tid_buf = call(&mut f, "rt_mem_alloc", vec![sz8]);
+    f.push(Call(None, "rt_thread_inc_active".into(), vec![]));
+    let (tramp, rc) = (f.vreg(), f.vreg());
+    f.push(AddrFunc(tramp, "os_linux_pthread_trampoline".into()));
+    f.push(CallSysV(Some(rc), "libc.so.6", "pthread_create", vec![tid_buf, zero, tramp, sa], vec![]));
+    let mask = k(&mut f, 0xffff_ffff);
+    let low = bin(&mut f, BinOp::And, rc, mask);
+    let tid = load(&mut f, tid_buf, 0);
+    f.push(Call(None, "rt_mem_free".into(), vec![tid_buf]));
+    let (bad, ok) = (f.block(), f.block());
+    f.push(Branch(low, bad, ok));
+    f.switch_to(bad);
+    f.push(Call(None, "rt_thread_finish".into(), vec![tls]));
+    f.push(Call(None, "rt_mem_free".into(), vec![sa]));
+    f.push(Ret(Some(zero)));
+    f.switch_to(ok);
+    f.push(Ret(Some(tid)));
+    f.finish()
+}
+
+fn pthread_join() -> Func {
+    let mut f = FnBuilder::new("os_thread_join", 1);
+    let (tid, zero) = (f.param(0), k(&mut f, 0));
+    f.push(CallSysV(None, "libc.so.6", "pthread_join", vec![tid, zero], vec![]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn pthread_detach() -> Func {
+    let mut f = FnBuilder::new("os_thread_detach", 1);
+    let tid = f.param(0);
+    f.push(CallSysV(None, "libc.so.6", "pthread_detach", vec![tid], vec![]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+fn pthread_reap_threads() -> Func {
+    let mut f = FnBuilder::new("os_reap_threads", 1);
+    f.push(Ret(None));
+    f.finish()
+}
+
+pub fn add_os_linux(m: &mut Module, gui: bool, threaded: bool) {
     m.funcs.extend([
         wrap("os_write", 3, 1, &[]),
         wrap("os_read", 3, 0, &[]),
@@ -125,8 +518,38 @@ pub fn add_os_linux(m: &mut Module, gui: bool) {
         wrap("os_open_write", 1, 2, &[0x241, 0o644]),
         wrap("os_close", 1, 3, &[]),
         os_exists(),
-        os_init(),
+        os_init(gui, threaded),
         overflow_handler(gui),
         sigreturn_stub(),
     ]);
+    if threaded {
+        m.funcs.extend([
+            os_exit_now(),
+            os_tls_get(gui),
+            os_mutex_lock(),
+            os_mutex_unlock(),
+            os_cond_wait(),
+            os_cond_wake("os_cond_signal", 1),
+            os_cond_wake("os_cond_broadcast", 0x7fff_ffff),
+        ]);
+        if gui {
+            m.funcs.extend([
+                os_linux_pthread_trampoline(),
+                pthread_spawn(),
+                pthread_join(),
+                pthread_detach(),
+                pthread_reap_threads(),
+            ]);
+            m.data.push(("os_tls_key".into(), 8));
+        } else {
+            m.funcs.extend([
+                os_linux_static_trampoline(),
+                static_thread_spawn(),
+                static_thread_join(),
+                static_thread_detach(),
+                static_reap_threads(),
+            ]);
+            m.data.push(("dead_threads".into(), 8));
+        }
+    }
 }

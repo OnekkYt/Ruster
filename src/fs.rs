@@ -308,8 +308,12 @@ fn rt_io_append() -> Func {
 
 /// rt_io_read_line() -> `str?`: next stdin line without its `\n` / `\r\n`; none at EOF with nothing read.
 /// Input is buffered in `io_buf` ([io_pos, io_end) unread); a line spanning refills is accumulated.
-fn rt_io_read_line() -> Func {
+fn rt_io_read_line(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_io_read_line", 0);
+    if threaded {
+        let lk = data(&mut f, "io_stdin_lock");
+        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    }
     let (head, refill, chk, got, scan, sloop, sbody, step, found, nofound, eof, finish) = (
         f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(),
     );
@@ -374,6 +378,10 @@ fn rt_io_read_line() -> Func {
     f.push(Branch(len, finish2, none));
     f.switch_to(none);
     let r = data(&mut f, "opt_none");
+    if threaded {
+        let lk = data(&mut f, "io_stdin_lock");
+        f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    }
     f.push(Ret(Some(r)));
     f.switch_to(finish2);
     f.push(Jump(finish));
@@ -409,12 +417,16 @@ fn rt_io_read_line() -> Func {
     f.push(Store(cap_a, 0, zero));
     f.push(Store(len_a, 0, zero));
     let r = result(&mut f, 1, s);
+    if threaded {
+        let lk = data(&mut f, "io_stdin_lock");
+        f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    }
     f.push(Ret(Some(r)));
     f.finish()
 }
 
-pub fn add_fs_runtime(m: &mut Module) {
-    m.funcs.extend([rt_fs_cpath(), rt_fs_fail(), rt_fs_read(), rt_fs_write(), rt_fs_exists(), rt_io_append(), rt_io_read_line()]);
+pub fn add_fs_runtime(m: &mut Module, threaded: bool) {
+    m.funcs.extend([rt_fs_cpath(), rt_fs_fail(), rt_fs_read(), rt_fs_write(), rt_fs_exists(), rt_io_append(), rt_io_read_line(threaded)]);
     for (n, t) in [
         ("fs_msg_noent", ": file not found"),
         ("fs_msg_acces", ": permission denied"),

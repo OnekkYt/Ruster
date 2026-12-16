@@ -149,10 +149,16 @@ fn ui_check_open() -> Func {
 }
 
 /// rt_ui_window(title, w, h, loc) -> window: creates one top-level GtkWindow with a vertical GtkBox.
-fn rt_ui_window() -> Func {
+fn rt_ui_window(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_ui_window", 4);
     let (title, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3));
     let (made, zero, one) = (data(&mut f, "ui_window_made"), k(&mut f, 0), k(&mut f, 1));
+    if threaded {
+        let tls = call(&mut f, "os_tls_get", vec![]);
+        let main = load(&mut f, tls, crate::runtime::TLS_IS_MAIN);
+        let not_main = cmp(&mut f, Cond::E, main, zero);
+        panic_if(&mut f, not_main, "msg_ui_main_thread", loc);
+    }
     let again = load(&mut f, made, 0);
     panic_if(&mut f, again, "msg_ui_one_window", loc);
     f.push(Call(None, "ui_gtk_init".into(), vec![loc]));
@@ -394,9 +400,16 @@ fn rt_ui_set_title() -> Func {
 }
 
 /// rt_ui_alert(msg, loc): an OK GtkMessageDialog, modal to the open window if one exists.
-fn rt_ui_alert() -> Func {
+fn rt_ui_alert(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_ui_alert", 2);
     let (msg, loc) = (f.param(0), f.param(1));
+    if threaded {
+        let zero = k(&mut f, 0);
+        let tls = call(&mut f, "os_tls_get", vec![]);
+        let main = load(&mut f, tls, crate::runtime::TLS_IS_MAIN);
+        let not_main = cmp(&mut f, Cond::E, main, zero);
+        panic_if(&mut f, not_main, "msg_ui_main_thread", loc);
+    }
     f.push(Call(None, "ui_gtk_init".into(), vec![loc]));
     let cmsg = call(&mut f, "ui_utf8_cstr", vec![msg]);
     let (parent, flags) = (f.vreg(), f.vreg());
@@ -764,11 +777,11 @@ fn rt_ui_draw_text() -> Func {
     f.finish()
 }
 
-pub fn add_ui_linux(m: &mut Module) {
+pub fn add_ui_linux(m: &mut Module, threaded: bool) {
     m.funcs.extend([
         ui_gtk_init(), ui_utf8_cstr(), ui_check_open(),
-        rt_ui_window(), ui_on_destroy(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
-        rt_ui_run(), rt_ui_close(), rt_ui_set_title(), rt_ui_alert(),
+        rt_ui_window(threaded), ui_on_destroy(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
+        rt_ui_run(), rt_ui_close(), rt_ui_set_title(), rt_ui_alert(threaded),
         ui_attach_widget(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
         rt_ui_button(), ui_on_click_cb(), rt_ui_on_click(), rt_ui_click(),
         crate::ui_windows::ui_cstr(), crate::ui_windows::ui_crlf_to_lf(),
@@ -784,6 +797,9 @@ pub fn add_ui_linux(m: &mut Module) {
         ("msg_ui_create", "cannot create the window"),
     ] {
         m.rodata.push((n.into(), lp(s.as_bytes())));
+    }
+    if threaded {
+        m.rodata.push(("msg_ui_main_thread".into(), lp(b"ui can only be used on the main thread")));
     }
     for (n, s) in [
         ("ui_alert_title", &b"Ruster\0"[..]),
@@ -817,7 +833,7 @@ mod tests {
 
     fn linux_ui_module() -> Module {
         let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
-        crate::runtime::add_runtime(&mut m, false, Target::Linux, true);
+        crate::runtime::add_runtime(&mut m, false, Target::Linux, true, false);
         m
     }
 

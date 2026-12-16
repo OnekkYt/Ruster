@@ -1,0 +1,9 @@
+# panic: stack overflow
+fn f(n: int) -> int:
+    return f(n + 1) + 1
+
+fn main():
+    let t = spawn(fn():
+        print(f(0))
+    )
+    t.join()

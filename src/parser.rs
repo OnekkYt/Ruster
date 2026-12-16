@@ -167,6 +167,10 @@ impl<'a> P<'a> {
             let v = self.type_expr()?;
             self.expect_op("]")?;
             TypeExpr::Map(Box::new(k), Box::new(v))
+        } else if n == "channel" && self.eat_op("[") {
+            let t = self.type_expr()?;
+            self.expect_op("]")?;
+            TypeExpr::Channel(Box::new(t))
         } else {
             TypeExpr::Name(n)
         };

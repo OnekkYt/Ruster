@@ -43,8 +43,24 @@ pub enum Inst {
     Load(V, V, i32),
     /// [base + off] = src
     Store(V, i32, V),
+    /// dst = zero-extended u32 at [base + off]
+    Load32(V, V, i32),
+    /// dword [base + off] = low 32 bits of src
+    Store32(V, i32, V),
     Load8(V, V, i32),
     Store8(V, i32, V),
+    /// dst = old qword at [addr]; [addr] += val
+    AtomicAdd64(V, V, V),
+    /// dst = zero-extended old dword at [addr]; dword [addr] += val
+    AtomicAdd32(V, V, V),
+    /// dst = zero-extended old dword at [addr]; if old == low32(exp) { dword [addr] = low32(des) }
+    AtomicCas32(V, V, V, V),
+    /// dst = zero-extended old dword at [addr]; dword [addr] = low32(val)
+    AtomicXchg32(V, V, V),
+    /// dst = fs:[0] (static Linux only)
+    TlsFs0(V),
+    /// dst, flags, stack_top, ctid_ptr, tls_ptr, entry_fn (Abi::SysV(arg)), arg (static Linux only)
+    LinuxClone(V, V, V, V, V, V, V),
     Call(Option<V>, String, Vec<V>),
     /// call through an address held in a vreg
     CallInd(Option<V>, V, Vec<V>),

@@ -1,0 +1,6 @@
+# error: weak is not supported for thread handles
+struct Holder:
+    weak t: thread
+
+fn main():
+    print(1)

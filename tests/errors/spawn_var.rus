@@ -1,0 +1,7 @@
+# error: spawn closure cannot capture var 'x'
+fn main():
+    var x = 1
+    let t = spawn(fn():
+        print(x)
+    )
+    t.join()

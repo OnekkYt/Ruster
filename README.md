@@ -102,6 +102,42 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 - Handlers that capture the window or its widgets form a cycle, which closing the window breaks. A window that is
   made but never run or closed keeps that cycle, so `--leak-check` reports it as a leak; call `win.close()`.
 
+## Threads and channels
+
+`spawn` runs a function concurrently on a background thread, and typed `channel[T]` queues pass values safely across threads:
+
+    fn worker(ch: channel[int], items: list[int]):
+        var sum = 0
+        for x in items:
+            sum += x
+        ch.send(sum)
+        ch.close()
+
+    fn main():
+        let ch: channel[int] = channel()
+        let data = [10, 20, 30]
+        let t = spawn(fn():
+            worker(ch, data)         # `data` is deep-copied; `ch` is shared
+        )
+        data.push(999)               # does not affect the worker
+        while true:
+            match ch.recv():
+                some total: print(total)
+                none: break
+        t.join()
+
+| Type / Built-in | Made by | Methods / Behaviour |
+|---|---|---|
+| `channel[T]` | `channel()` (type from context) | `send(v: T)`, `recv() -> T?`, `try_recv() -> T?`, `close()` |
+| `thread` | `spawn(fn(): ...)` or `spawn(top_fn)` | `join()` |
+
+- Values sent over a channel or captured by `spawn` are deep-copied automatically (mortal heap strings are cloned, internal weak cycles stay connected, and weak fields pointing outside the copied graph become `none`). Channels themselves share one synchronized queue across threads via atomic reference counts.
+- `channel[T]` cannot hold `T?` or `T!` directly (wrap them in a struct or enum), and cannot contain `ui.*`, `fn(...)`, or `thread`.
+- `spawn` closures cannot capture outer `var` variables or values containing `ui.*`, `fn(...)`, or `thread`.
+- `t.join()` waits for thread `t` to finish (a second `join()` is a no-op). Dropping a `thread` handle detaches it without blocking, and returning from `main` waits for all spawned threads before exiting and running `--leak-check`.
+- `ui.window` and `ui.alert` can only be called on the main thread (calling them on a spawned thread panics with `ui can only be used on the main thread`).
+- Linux console programs with threads remain static ELFs (no libc); `use ui` programs with threads remain dynamic ELFs using GTK 3 and `libc.so.6`.
+
 ## Limits
 
 - Calls work only on names: `fs[1]()` and `b.on_click(3)` are not supported; put the function in a local first (`let f = fs[1]` then `f()`).
@@ -115,4 +151,4 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 
 ## Next
 
-- M6–M7: threads + channels, typo fixer (see the project plan)
+- M7: typo fixer (see the project plan)

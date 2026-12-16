@@ -1,0 +1,29 @@
+fn main():
+    # 8 concurrent workers
+    let ch8: channel[int] = channel()
+    let ts: list[thread] = []
+    for i in 0..8:
+        ts.push(spawn(fn():
+            ch8.send(100 + i)
+        ))
+    for t in ts:
+        t.join()
+    ch8.close()
+    var sum8 = 0
+    while true:
+        match ch8.recv():
+            some v: sum8 += v
+            none: break
+    print(sum8)
+
+    # 50 sequential unjoined spawns exercising stack reaping and ThreadState pool reuse
+    let seq_ch: channel[int] = channel()
+    for i in 0..50:
+        spawn(fn():
+            seq_ch.send(i)
+        )
+    var sum50 = 0
+    for i in 0..50:
+        sum50 += seq_ch.recv().unwrap()
+    seq_ch.close()
+    print(sum50)

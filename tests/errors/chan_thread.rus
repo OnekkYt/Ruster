@@ -1,0 +1,3 @@
+# error: thread handles cannot be sent across threads
+fn main():
+    let ch: channel[thread] = channel()
