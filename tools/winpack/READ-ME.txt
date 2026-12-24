@@ -1,0 +1,35 @@
+RUSTER WINDOWS TESTS
+
+PART 1 - AUTOMATIC (about 2 minutes)
+
+1. Right-click the zip, choose "Extract All...", and open the new folder.
+2. Double-click RUN-ME.bat. If Windows shows a blue "Windows protected your PC" box, click "More info", then
+   "Run anyway". Windows and error boxes will open and close by themselves: do not click or type until the black
+   window says "Finished".
+3. Send back ALL-RESULTS.txt. It appears next to RUN-ME.bat; its first line says if everything passed.
+
+If the first line says FAILED and the file mentions blocked or missing programs, that is Windows security, not
+Ruster. These tiny programs are not signed, so an antivirus may distrust them. Open "Windows Security" > "Virus &
+threat protection" > "Manage settings" > "Exclusions" > "Add an exclusion" > "Folder", pick the folder you
+extracted, extract the zip into it again (removed files do not come back), and run RUN-ME.bat again.
+If the file mentions "Smart App Control": it allows no exceptions. Change nothing and send the file as it is.
+
+PART 2 - BY HAND (about 5 minutes; after part 1; everything is in the folder "by-hand")
+
+1. Double-click echo-test.bat and type what it asks. The answers must match, Polish letters and emoji included.
+2. Double-click notes_window.exe and type straight away, without clicking: the text appears. Type a few lines with
+   Polish letters. Enter starts a new line; Esc does nothing.
+3. Press Tab several times: the outline goes from the text to Load, Save, Clear and back to the text; Shift+Tab goes
+   the other way. Go to Save with Tab and press Space: a box says "Saved ... characters". Press Enter to close it and
+   type again without clicking: the letters go into the text.
+4. Close the window, open notes_window.exe again and click Load: the text you saved is back. Click Clear: it is empty.
+5. Resize the window by a corner, then maximize it: the text box grows, the buttons stay visible, the text is sharp.
+6. Double-click canvas_demo.exe: a grey grid, a red square, next to it an empty rectangle with a diagonal line, and
+   under them two lines of text ("... colour 1 of 4" and "Canvas ... x ..."). Click "Change colour" four times: green,
+   blue, orange, red.
+7. Resize and maximize that window, minimize it and bring it back: the grid always fills it, the numbers in the text
+   change with the size, nothing of the old picture is left behind.
+8. Optional: set Settings > System > Display > Scale to 125% or 150% and repeat steps 6 and 7. The picture looks the
+   same, only bigger. Then set the scale back.
+
+Write down the number of every step where something was different, and what you saw (a screenshot helps).

@@ -1788,6 +1788,86 @@ mod pe_tests {
             assert!(import_calls_aligned(&d) > 0, "{rel}");
         }
     }
+
+    /// Run by tools/winpack.sh on the pack it has just built (folder in RUSTER_PACK): each test in tests.csv has its
+    /// files, no test program is missing from the list, every .exe is a valid image with the right subsystem.
+    #[test]
+    #[ignore]
+    fn windows_pack_is_complete() {
+        let pack = std::path::PathBuf::from(std::env::var("RUSTER_PACK").expect("RUSTER_PACK: the pack's folder"));
+        let tests = pack.join("files/tests");
+        let csv = std::fs::read_to_string(pack.join("files/tests.csv")).unwrap();
+        let rows: Vec<Vec<&str>> = csv.lines().skip(1).map(|l| l.trim_matches('"').split("\",\"").collect()).collect();
+        for r in &rows {
+            let [kind, name, want, times] = r[..] else { panic!("bad row {r:?}") };
+            assert!(times.parse::<u32>().unwrap() > 0, "{name}");
+            assert!(tests.join(format!("{name}.exe")).is_file(), "{name}.exe");
+            assert!(pack.join(format!("files/src/{name}.rus")).is_file() || pack.join(format!("files/src/{name}/main.rus")).is_file(), "{name}: source");
+            match kind {
+                "prog" => assert!(tests.join(format!("{name}.expected")).is_file(), "{name}.expected"),
+                "panic" | "uipanic" => assert!(!want.is_empty(), "{name}: no panic text"),
+                "ui" => {}
+                _ => panic!("{name}: unknown kind {kind}"),
+            }
+        }
+        for dir in ["programs", "panics"] {
+            for p in super::rus_files(dir) {
+                let name = if p.ends_with("main.rus") { p.parent().unwrap() } else { &p }.file_stem().unwrap().to_str().unwrap();
+                assert!(rows.iter().any(|r| r[1] == name), "{name} is not in tests.csv");
+                assert_eq!(p.with_extension("stdin").is_file(), tests.join(format!("{name}.stdin")).is_file(), "{name}.stdin");
+            }
+        }
+        let mut exes = 0;
+        for dir in [&tests, &pack.join("by-hand")] {
+            for p in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "exe")) {
+                let name = p.file_stem().unwrap().to_str().unwrap();
+                println!("{name}"); // shown if the walk fails
+                let gui = name.starts_with("ui_") || name == "notes_window" || name == "canvas_demo";
+                assert_eq!(parse(std::fs::read(&p).unwrap()).subsystem, if gui { 2 } else { 3 }, "{name}: subsystem");
+                exes += 1;
+            }
+        }
+        assert_eq!(exes, rows.len() + 5, "programs outside tests.csv: big_output, count_input and three by hand");
+    }
+}
+
+/// The pack's autofix source: right output, the listed fixes on stderr and an untouched file, with LF and CRLF lines.
+#[test]
+fn winpack_autofix() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack");
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+    for (tag, src) in [("winpack_fix", read("autofix.rus")), ("winpack_fix_crlf", read("autofix.rus").replace('\n', "\r\n"))] {
+        let tmp = temp_project(tag, &[("autofix.rus", &src)]);
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "autofix.rus"]).current_dir(&tmp).output().unwrap();
+        let after = std::fs::read_to_string(tmp.join("autofix.rus")).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(String::from_utf8_lossy(&r.stderr), read("autofix.fixes"), "{tag}");
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stdout).as_ref()), (Some(0), read("autofix.expected").as_str()), "{tag}");
+        assert_eq!(after, src, "{tag}");
+    }
+}
+
+/// The pack's other console programs, piped into each other: 100,000 lines arrive complete.
+#[test]
+fn winpack_big_output_through_a_pipe() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack");
+    let tmp = temp_project("winpack_big", &[]);
+    for n in ["big_output", "count_input"] {
+        let b = ruster(&["build", src.join(format!("{n}.rus")).to_str().unwrap(), "-o", tmp.join(n).to_str().unwrap(), "--leak-check"]);
+        assert_eq!(b.status.code(), Some(0), "{n}: {}", String::from_utf8_lossy(&b.stderr));
+    }
+    let r = Command::new("sh").args(["-c", "./big_output | timeout 60 ./count_input"]).current_dir(&tmp).output().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stdout).as_ref()), (Some(0), "100000 lines, 3688890 bytes\n"));
+}
+
+/// The pack's expected output of its compiler test, and win_files.rus.
+#[test]
+fn winpack_expected_files() {
+    for n in ["tour", "win_files"] {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tools/winpack/{n}.rus"));
+        assert_eq!(run_program(&p), (0, std::fs::read_to_string(p.with_extension("expected")).unwrap(), String::new()), "{n}");
+    }
 }
 
 /// A source without `.rus` and no `-o` must not be overwritten by the binary.
@@ -2476,6 +2556,15 @@ mod linux_ui_tests {
         assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(txt, "ok");
+    }
+
+    /// A worker panics while the main thread paints in run(): one message, exit code 101.
+    #[test]
+    fn linux_ui_panic_in_worker() {
+        let (out, _) = run_winpack_self_test("ui_panic_in_worker");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "stderr: {err}");
+        assert!(err.ends_with(":13: index out of bounds\n") && err.matches("panic at").count() == 1, "stderr: {err}");
     }
 
     #[test]

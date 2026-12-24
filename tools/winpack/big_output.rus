@@ -1,0 +1,4 @@
+# 100,000 lines through print; the pack checks that all of them arrive in a file, a pipe and another program.
+fn main():
+    for i in 0..100000:
+        print("line " + i.to_str() + " zażółć gęślą jaźń")

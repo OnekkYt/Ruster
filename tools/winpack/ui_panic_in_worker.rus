@@ -1,0 +1,24 @@
+use ui
+
+# GUI self-test, built with --leak-check: a worker thread panics while the main thread shows a window and loops in
+# run(). The program exits with code 101 and shows the panic in one message box to dismiss.
+# panic: index out of bounds
+fn main():
+    let win = ui.window("ui_panic_in_worker", 400, 300)
+    let cv = win.canvas()
+    let ends = [10, 20]
+    let shown: channel[int] = channel()
+    let t = spawn(fn():
+        let i = shown.recv().unwrap()   # sent by the first paint: the window is on the screen
+        print(ends[i])
+    )
+    var paints = 0
+    cv.on_draw(fn():
+        paints += 1
+        cv.line(0, 0, 100, 100)
+        if paints == 1:
+            shown.send(2)
+        cv.redraw()                     # keep the main thread painting while the worker panics
+    )
+    win.run()
+    t.join()
