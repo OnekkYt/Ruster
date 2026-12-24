@@ -61,9 +61,9 @@ pub fn plan(f: &Func) -> Plan {
     let (mut loc, uses) = fold(&mut f);
     write_directly(&mut f, &uses);
     let order = order(&mut f);
-    let live = Liveness::of(&mut f, &order, &uses);
+    let live = Liveness::of(&mut f, &order, &uses, &loc);
     let mut saved = if f.abi == Abi::Win64 { vec![Rsi, Rdi] } else { vec![] }; // any internal callee may write these two
-    assign(&f, &order, &live, &mut loc, &mut saved);
+    assign(&mut f, &order, &live, &mut loc, &mut saved);
     let mut frame = 0;
     let mut slot = || { frame += 8; -frame };
     let saved: Vec<_> = saved.into_iter().map(|r| (r, slot())).collect();
@@ -101,12 +101,13 @@ struct Liveness {
 const MAX_BITS: usize = 1 << 28;
 
 impl Liveness {
-    fn of(f: &mut Func, order: &[BlockId], uses: &[u32]) -> Liveness {
+    fn of(f: &mut Func, order: &[BlockId], uses: &[u32], loc: &[Loc]) -> Liveness {
         let n = f.nvregs as usize;
         const NONE: u32 = u32::MAX;
         // Give a number to each vreg that can be live where a block starts.
         let (mut home, mut num, mut globals) = (vec![NONE; n], vec![NONE; n], 0u32);
-        let mut global = |v: V| if num[v as usize] == NONE { num[v as usize] = globals; globals += 1; };
+        // (Constants have a place already; nothing defines them any more.)
+        let mut global = |v: V| if num[v as usize] == NONE && loc[v as usize] == Loc::None { num[v as usize] = globals; globals += 1; };
         for &p in &f.params { if uses[p as usize] > 0 { global(p) } }
         for &b in order {
             for i in &f.blocks[b as usize] {
@@ -211,8 +212,8 @@ fn frequency(f: &mut Func, order: &[BlockId]) -> Vec<f32> {
 }
 
 /// Give registers to the vregs that are read and written most, as long as nothing else live at the same time has them.
-fn assign(f: &Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: &mut Vec<Reg>) {
-    let freq = frequency(&mut f.clone(), order);
+fn assign(f: &mut Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: &mut Vec<Reg>) {
+    let freq = frequency(f, order);
     let n = f.nvregs as usize;
     // Registers that would save a move: that of another vreg, or the one an argument travels in.
     let (mut weight, mut hint, mut arg) = (vec![0f32; n], vec![V::MAX; n], vec![None; n]);
