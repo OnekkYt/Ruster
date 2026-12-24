@@ -1716,6 +1716,7 @@ impl<'a> Cx<'a> {
                     "split" => self.call("rt_str_split", vec![vs[0], vs[1], line]),
                     "find" => self.call("rt_str_find", vs.clone()),
                     "to_int" => self.call("rt_str_to_int", vs.clone()),
+                    "to_float" => self.call("rt_str_to_float", vs.clone()),
                     "upper" => self.call("rt_str_upper", vs.clone()),
                     "lower" => self.call("rt_str_lower", vs.clone()),
                     "trim" => self.call("rt_str_trim", vs.clone()),

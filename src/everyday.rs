@@ -1,6 +1,6 @@
 //! Runtime of the everyday `str` and `list` methods: changing case, trimming, replacing, comparing, text to float, sorting.
-use crate::ir::{BinOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{bin, call, cmp, count_loop, data, k, load, lp, panic_if, str_new};
+use crate::ir::{BinOp, BlockId, FOp, FnBuilder, Func, Inst::*, Module, V};
+use crate::runtime::{bin, call, cmp, count_loop, data, k, load, lp, panic_if, pow10, ret_int_opt, str_new};
 use crate::x86::Cond;
 
 /// Letters of U+0000..U+017F as `rt_str_upper` / `rt_str_lower` map them, one u32 each; a letter whose other form is
@@ -200,11 +200,371 @@ fn rt_str_cmp() -> Func {
     f.finish()
 }
 
+/// rt_str_byte(s, i) -> byte i of s, or -1 at its end.
+fn rt_str_byte() -> Func {
+    let mut f = FnBuilder::new("rt_str_byte", 2);
+    let (s, i) = (f.param(0), f.param(1));
+    let (n, c, inside, end) = (load(&mut f, s, 16), k(&mut f, -1), f.block(), f.block());
+    let more = cmp(&mut f, Cond::L, i, n);
+    f.push(Branch(more, inside, end));
+    f.switch_to(inside);
+    let p = bin(&mut f, BinOp::Add, s, i);
+    f.push(Load8(c, p, 24));
+    f.push(Jump(end));
+    f.switch_to(end);
+    f.push(Ret(Some(c)));
+    f.finish()
+}
+
+/// Read digits of s from i on, running `each(f, digit)`; at least one, or go to `fail`. Leaves i after them and the byte
+/// there in c.
+fn digits(f: &mut FnBuilder, s: V, i: V, c: V, fail: BlockId, each: impl FnOnce(&mut FnBuilder, V)) {
+    let (head, body, done, ok) = (f.block(), f.block(), f.block(), f.block());
+    let (seen, zero, one, c0, c9) = (k(f, 0), k(f, 0), k(f, 1), k(f, 48), k(f, 9));
+    f.push(Jump(head));
+    f.switch_to(head);
+    f.push(Call(Some(c), "rt_str_byte".into(), vec![s, i]));
+    let d = bin(f, BinOp::Sub, c, c0);
+    let (lo, hi) = (cmp(f, Cond::L, d, zero), cmp(f, Cond::G, d, c9));
+    let other = bin(f, BinOp::Or, lo, hi);
+    f.push(Branch(other, done, body));
+    f.switch_to(body);
+    each(f, d);
+    f.push(Copy(seen, one));
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Branch(seen, ok, fail));
+    f.switch_to(ok);
+}
+
+/// `n = 10 * n + d` while n < 10^17, else `full = 1`.
+fn add_digit(f: &mut FnBuilder, n: V, d: V, full: V) {
+    let (fits, over, next, max, ten) = (f.block(), f.block(), f.block(), k(f, 100_000_000_000_000_000), k(f, 10));
+    let room = cmp(f, Cond::L, n, max);
+    f.push(Branch(room, fits, over));
+    f.switch_to(fits);
+    f.push(Bin(BinOp::Mul, n, n, ten));
+    f.push(Bin(BinOp::Add, n, n, d));
+    f.push(Jump(next));
+    f.switch_to(over);
+    f.push(Const(full, 1));
+    f.push(Jump(next));
+    f.switch_to(next);
+}
+
+/// rt_str_to_float(s) -> float?: an optional `-`, digits, optional `.` digits, optional e or E, sign and digits; the
+/// nearest float (ties to even), none if that is infinite.
+fn rt_str_to_float() -> Func {
+    let mut f = FnBuilder::new("rt_str_to_float", 1);
+    let s = f.param(0);
+    let (zero, one, fail) = (k(&mut f, 0), k(&mut f, 1), f.block());
+    let c = call(&mut f, "rt_str_byte", vec![s, zero]);
+    let minus = k(&mut f, b'-' as i64);
+    let (neg, i) = (cmp(&mut f, Cond::E, c, minus), f.vreg());
+    f.push(Copy(i, neg));
+    // The number is w * 10^e, if w has not run full; `point` counts the digits before the `.`.
+    let (w, full, point, frac, e, e_full) = (k(&mut f, 0), k(&mut f, 0), k(&mut f, 0), k(&mut f, 0), k(&mut f, 0), k(&mut f, 0));
+    digits(&mut f, s, i, c, fail, |f, d| {
+        add_digit(f, w, d, full);
+        f.push(Bin(BinOp::Add, point, point, one));
+    });
+    let (dot, exp, sign, end) = (f.block(), f.block(), f.block(), f.block());
+    let ch = k(&mut f, b'.' as i64);
+    let is_dot = cmp(&mut f, Cond::E, c, ch);
+    f.push(Branch(is_dot, dot, exp));
+    f.switch_to(dot);
+    f.push(Bin(BinOp::Add, i, i, one));
+    digits(&mut f, s, i, c, fail, |f, d| {
+        add_digit(f, w, d, full);
+        f.push(Bin(BinOp::Add, frac, frac, one));
+    });
+    f.push(Jump(exp));
+    f.switch_to(exp);
+    let (case, ch) = (k(&mut f, 32), k(&mut f, b'e' as i64));
+    let low = bin(&mut f, BinOp::Or, c, case);
+    let is_e = cmp(&mut f, Cond::E, low, ch);
+    f.push(Branch(is_e, sign, end));
+    f.switch_to(sign);
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Call(Some(c), "rt_str_byte".into(), vec![s, i]));
+    let plus = k(&mut f, b'+' as i64);
+    let (down, up) = (cmp(&mut f, Cond::E, c, minus), cmp(&mut f, Cond::E, c, plus));
+    let signed = bin(&mut f, BinOp::Or, down, up);
+    f.push(Bin(BinOp::Add, i, i, signed));
+    // An exponent that runs full is far beyond what the digits of any text could make up for.
+    digits(&mut f, s, i, c, fail, |f, d| add_digit(f, e, d, e_full));
+    let flip = f.block();
+    f.push(Branch(down, flip, end));
+    f.switch_to(flip);
+    f.push(Bin(BinOp::Sub, e, zero, e));
+    f.push(Jump(end));
+    f.switch_to(end);
+    let (all, m1) = (f.block(), k(&mut f, -1));
+    let ended = cmp(&mut f, Cond::E, c, m1);
+    f.push(Branch(ended, all, fail));
+
+    f.switch_to(all);
+    let (r, some, few, near, by, times, slow, finish) = (k(&mut f, 0), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(w, some, finish));
+    f.switch_to(some);
+    f.push(Bin(BinOp::Add, point, point, e));
+    f.push(Bin(BinOp::Sub, e, e, frac));
+    f.push(Branch(full, slow, few));
+    // w and 10^|e| are exact floats: one rounding, so the result is the nearest float.
+    f.switch_to(few);
+    let (max, lo, hi) = (k(&mut f, 1 << 53), k(&mut f, -22), k(&mut f, 22));
+    let (c1, c2, c3) = (cmp(&mut f, Cond::Le, w, max), cmp(&mut f, Cond::Ge, e, lo), cmp(&mut f, Cond::Le, e, hi));
+    let c = bin(&mut f, BinOp::And, c1, c2);
+    let quick = bin(&mut f, BinOp::And, c, c3);
+    f.push(Branch(quick, near, slow));
+    f.switch_to(near);
+    let x = f.vreg();
+    f.push(IntToF(x, w));
+    let small = cmp(&mut f, Cond::L, e, zero);
+    f.push(Branch(small, by, times));
+    f.switch_to(by);
+    let abs = bin(&mut f, BinOp::Sub, zero, e);
+    let p = pow10(&mut f, abs);
+    f.push(FBin(FOp::Div, r, x, p));
+    f.push(Jump(finish));
+    f.switch_to(times);
+    let p = pow10(&mut f, e);
+    f.push(FBin(FOp::Mul, r, x, p));
+    f.push(Jump(finish));
+    f.switch_to(slow);
+    f.push(Call(Some(r), "rt_float_nearest".into(), vec![s, neg, point]));
+    let large = cmp(&mut f, Cond::L, r, zero);
+    f.push(Branch(large, fail, finish));
+
+    f.switch_to(finish);
+    let c63 = k(&mut f, 63);
+    let sign = bin(&mut f, BinOp::Shl, neg, c63);
+    let bits = bin(&mut f, BinOp::Or, r, sign);
+    ret_int_opt(&mut f, bits, one);
+    f.switch_to(fail);
+    let none = data(&mut f, "opt_none");
+    f.push(Ret(Some(none)));
+    f.finish()
+}
+
+// Exact decimal numbers for rt_float_nearest: LIMBS words of 9 digits, the first WHOLE before the decimal point. The
+// fraction holds the 1075 digits that a number halfway between two floats can have; the last word only says that
+// something smaller follows.
+const WHOLE: i64 = 35;
+const LIMBS: i64 = WHOLE + 125 + 1;
+const LIMB: i64 = 1_000_000_000;
+
+/// Address of word i of the number at `n`.
+fn limb(f: &mut FnBuilder, n: V, i: V) -> V {
+    let three = k(f, 3);
+    let off = bin(f, BinOp::Shl, i, three);
+    bin(f, BinOp::Add, n, off)
+}
+
+/// rt_dec_double(n, s): n = n * 2^s, for s < 30.
+fn rt_dec_double() -> Func {
+    let mut f = FnBuilder::new("rt_dec_double", 2);
+    let (n, s) = (f.param(0), f.param(1));
+    let (limbs, last, base, carry) = (k(&mut f, LIMBS), k(&mut f, LIMBS - 1), k(&mut f, LIMB), k(&mut f, 0));
+    count_loop(&mut f, limbs, 1, |f, i| {
+        let i = bin(f, BinOp::Sub, last, i);
+        let (p, r) = (limb(f, n, i), f.vreg());
+        let v = load(f, p, 0);
+        let v = bin(f, BinOp::Shl, v, s);
+        let v = bin(f, BinOp::Add, v, carry);
+        f.push(Rem(r, v, base));
+        f.push(Store(p, 0, r));
+        f.push(Div(carry, v, base));
+    });
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_dec_halve(n, s): n = n / 2^s, for s < 30.
+fn rt_dec_halve() -> Func {
+    let mut f = FnBuilder::new("rt_dec_halve", 2);
+    let (n, s) = (f.param(0), f.param(1));
+    let (limbs, last, base, rem, one) = (k(&mut f, LIMBS), k(&mut f, LIMBS - 1), k(&mut f, LIMB), k(&mut f, 0), k(&mut f, 1));
+    let pow = bin(&mut f, BinOp::Shl, one, s);
+    let mask = bin(&mut f, BinOp::Sub, pow, one);
+    count_loop(&mut f, limbs, 1, |f, i| {
+        let p = limb(f, n, i);
+        let (v, high) = (load(f, p, 0), bin(f, BinOp::Mul, rem, base));
+        let v = bin(f, BinOp::Add, v, high);
+        let q = bin(f, BinOp::Shr, v, s);
+        f.push(Store(p, 0, q));
+        f.push(Bin(BinOp::And, rem, v, mask));
+    });
+    let zero = k(&mut f, 0);
+    let (p, lost) = (limb(&mut f, n, last), cmp(&mut f, Cond::Ne, rem, zero));
+    let v = load(&mut f, p, 0);
+    let v = bin(&mut f, BinOp::Or, v, lost);
+    f.push(Store(p, 0, v));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_dec_whole(n) -> the part of n before the decimal point, or i64::MAX if that may be 2^62 or more.
+fn rt_dec_whole() -> Func {
+    let mut f = FnBuilder::new("rt_dec_whole", 1);
+    let n = f.param(0);
+    let (whole, base, r, max, large) = (k(&mut f, WHOLE), k(&mut f, LIMB), k(&mut f, 0), k(&mut f, 9 * LIMB), f.block());
+    count_loop(&mut f, whole, 1, |f, i| {
+        let (over, ok) = (cmp(f, Cond::Ge, r, max), f.block());
+        f.push(Branch(over, large, ok));
+        f.switch_to(ok);
+        let p = limb(f, n, i);
+        let v = load(f, p, 0);
+        f.push(Bin(BinOp::Mul, r, r, base));
+        f.push(Bin(BinOp::Add, r, r, v));
+    });
+    f.push(Ret(Some(r)));
+    f.switch_to(large);
+    let m = k(&mut f, i64::MAX);
+    f.push(Ret(Some(m)));
+    f.finish()
+}
+
+/// rt_float_nearest(s, i, point) -> bits of the float nearest to the nonzero digits (and one `.`) of s from byte i on, of
+/// which the first `point` (any int) stand before the decimal point; -1 if that is infinite.
+/// The exact decimal value is doubled or halved until its whole part has the 53 bits of a float, then rounded.
+/// shortcut: up to ~0.1 ms for numbers above 1e40 or below 1e-40; keep the range of nonzero words if that ever matters.
+fn rt_float_nearest() -> Func {
+    let mut f = FnBuilder::new("rt_float_nearest", 3);
+    let (s, i, pos) = (f.param(0), f.param(1), f.param(2));
+    let (zero, one, size) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 8 * LIMBS));
+    let n = call(&mut f, "rt_mem_alloc", vec![size]); // zeroed
+    let (scan, look, digit, place, tiny, put, skip, start, large) =
+        (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Jump(scan));
+    f.switch_to(scan);
+    let c = call(&mut f, "rt_str_byte", vec![s, i]);
+    f.push(Bin(BinOp::Add, i, i, one));
+    let ch = k(&mut f, b'.' as i64);
+    let dot = cmp(&mut f, Cond::E, c, ch);
+    f.push(Branch(dot, scan, look));
+    f.switch_to(look);
+    let (c0, c9) = (k(&mut f, 48), k(&mut f, 9));
+    let d = bin(&mut f, BinOp::Sub, c, c0);
+    let (lo, hi) = (cmp(&mut f, Cond::L, d, zero), cmp(&mut f, Cond::G, d, c9));
+    let end = bin(&mut f, BinOp::Or, lo, hi);
+    f.push(Branch(end, start, digit));
+    f.switch_to(digit);
+    f.push(Bin(BinOp::Sub, pos, pos, one)); // the digit counts 10^pos
+    f.push(Branch(d, place, scan));
+    f.switch_to(place);
+    let (top, low) = (k(&mut f, 9 * WHOLE), k(&mut f, 9 * (LIMBS - 1 - WHOLE)));
+    let huge = cmp(&mut f, Cond::Ge, pos, top);
+    f.push(Branch(huge, large, tiny));
+    f.switch_to(tiny);
+    let at = bin(&mut f, BinOp::Add, pos, low);
+    let below = cmp(&mut f, Cond::L, at, zero);
+    f.push(Branch(below, skip, put));
+    f.switch_to(skip);
+    f.push(Store(n, 8 * (LIMBS as i32 - 1), one));
+    f.push(Jump(scan));
+    f.switch_to(put);
+    let (q, r, unit, last) = (f.vreg(), f.vreg(), f.vreg(), k(&mut f, LIMBS - 2));
+    f.push(Div(q, at, c9));
+    f.push(Rem(r, at, c9));
+    let ten_r = pow10(&mut f, r);
+    f.push(FToInt(unit, ten_r, large)); // 1..=10^8
+    let v = bin(&mut f, BinOp::Mul, d, unit);
+    let word = bin(&mut f, BinOp::Sub, last, q);
+    let p = limb(&mut f, n, word);
+    let old = load(&mut f, p, 0);
+    let v = bin(&mut f, BinOp::Add, old, v);
+    f.push(Store(p, 0, v));
+    f.push(Jump(scan));
+
+    // value = n * 2^e
+    f.switch_to(start);
+    let e = k(&mut f, 0);
+    let (head, halve, low, double, fit, round) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let m = call(&mut f, "rt_dec_whole", vec![n]);
+    let c = k(&mut f, 1 << 53);
+    let big = cmp(&mut f, Cond::Ge, m, c);
+    f.push(Branch(big, halve, low));
+    let pick = |f: &mut FnBuilder, by: V, m: V, c: Cond, steps: &[(i64, i64)]| { // by = the s of the last (s, limit) with `m c limit`
+        for &(s, limit) in steps {
+            let (yes, next, limit) = (f.block(), f.block(), k(f, limit));
+            let hit = cmp(f, c, m, limit);
+            f.push(Branch(hit, yes, next));
+            f.switch_to(yes);
+            f.push(Const(by, s));
+            f.push(Jump(next));
+            f.switch_to(next);
+        }
+    };
+    f.switch_to(halve);
+    let by = k(&mut f, 1);
+    pick(&mut f, by, m, Cond::Ge, &[(4, 1 << 57), (9, 1 << 62)]);
+    f.push(Call(None, "rt_dec_halve".into(), vec![n, by]));
+    f.push(Bin(BinOp::Add, e, e, by));
+    f.push(Jump(head));
+    f.switch_to(low);
+    let (c52, room, min) = (k(&mut f, 1 << 52), f.vreg(), k(&mut f, -1074));
+    f.push(Bin(BinOp::Sub, room, e, min));
+    let (small, left) = (cmp(&mut f, Cond::L, m, c52), cmp(&mut f, Cond::G, room, zero));
+    let more = bin(&mut f, BinOp::And, small, left);
+    f.push(Branch(more, double, round));
+    f.switch_to(double);
+    let by = k(&mut f, 1);
+    pick(&mut f, by, m, Cond::L, &[(8, 1 << 45), (29, 1 << 24)]);
+    let far = cmp(&mut f, Cond::G, by, room); // subnormal floats stop at 2^-1074
+    let less = f.block();
+    f.push(Branch(far, less, fit));
+    f.switch_to(less);
+    f.push(Copy(by, room));
+    f.push(Jump(fit));
+    f.switch_to(fit);
+    f.push(Call(None, "rt_dec_double".into(), vec![n, by]));
+    f.push(Bin(BinOp::Sub, e, e, by));
+    f.push(Jump(head));
+
+    f.switch_to(round);
+    // The fraction against one half: its first word, then whether anything follows; a tie goes to the even neighbour.
+    let (half, rest, words) = (k(&mut f, LIMB / 2), bin(&mut f, BinOp::And, m, one), k(&mut f, LIMBS - 1 - WHOLE));
+    let first = load(&mut f, n, 8 * WHOLE as i32);
+    count_loop(&mut f, words, 1, |f, i| {
+        let p = limb(f, n, i);
+        let v = load(f, p, 8 * (WHOLE as i32 + 1));
+        f.push(Bin(BinOp::Or, rest, rest, v));
+    });
+    let (above, equal) = (cmp(&mut f, Cond::G, first, half), cmp(&mut f, Cond::E, first, half));
+    let rest = cmp(&mut f, Cond::Ne, rest, zero);
+    let tie_up = bin(&mut f, BinOp::And, equal, rest);
+    let up = bin(&mut f, BinOp::Or, above, tie_up);
+    f.push(Bin(BinOp::Add, m, m, up));
+    let (emax, ok) = (k(&mut f, 971), f.block());
+    let over = cmp(&mut f, Cond::G, e, emax);
+    f.push(Branch(over, large, ok));
+    f.switch_to(ok);
+    // The leading bit of m adds 1 to the exponent field: right for subnormal floats (m < 2^52) and for m = 2^53 too.
+    let (field, c52) = (bin(&mut f, BinOp::Sub, e, min), k(&mut f, 52));
+    let field = bin(&mut f, BinOp::Shl, field, c52);
+    let bits = bin(&mut f, BinOp::Add, field, m);
+    let (inf, fine) = (k(&mut f, 0x7FF0_0000_0000_0000), f.block());
+    let over = cmp(&mut f, Cond::Ge, bits, inf);
+    f.push(Branch(over, large, fine));
+    f.switch_to(fine);
+    f.push(Call(None, "rt_mem_free".into(), vec![n]));
+    f.push(Ret(Some(bits)));
+    f.switch_to(large);
+    f.push(Call(None, "rt_mem_free".into(), vec![n]));
+    let m1 = k(&mut f, -1);
+    f.push(Ret(Some(m1)));
+    f.finish()
+}
+
 /// Called by `lower` rather than `add_runtime`: these functions need `add_rodata`.
 pub fn add_everyday_runtime(m: &mut Module) {
     m.funcs.extend([
         str_case("rt_str_upper", "case_upper"), str_case("rt_str_lower", "case_lower"), rt_str_trim(), rt_str_replace(),
-        rt_str_has_at(), rt_str_cmp(),
+        rt_str_has_at(), rt_str_cmp(), rt_str_byte(), rt_str_to_float(), rt_float_nearest(), rt_dec_double(), rt_dec_halve(), rt_dec_whole(),
     ]);
 }
 

@@ -110,12 +110,20 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
                 while i < c.len() && c[i].is_ascii_digit() {
                     i += 1;
                 }
+                let int_end = i;
+                let digit = |k: usize| c.get(k).is_some_and(|d| d.is_ascii_digit());
                 // `1.5` is a float; `1.` and `3.to_float()` stay an int followed by `.`.
-                if c.get(i) == Some(&'.') && c.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                if c.get(i) == Some(&'.') && digit(i + 1) {
                     i += 1;
-                    while i < c.len() && c[i].is_ascii_digit() {
-                        i += 1;
-                    }
+                    while digit(i) { i += 1; }
+                }
+                // `1e5` and `1.5e-3` too
+                let exp = i + if matches!(c.get(i + 1), Some('+' | '-')) { 2 } else { 1 };
+                if matches!(c.get(i), Some('e' | 'E')) && digit(exp) {
+                    i = exp;
+                    while digit(i) { i += 1; }
+                }
+                if i > int_end {
                     let x: f64 = c[st..i].iter().collect::<String>().parse().unwrap();
                     if !x.is_finite() {
                         return err(line, col, "float literal too large");
@@ -357,6 +365,14 @@ mod tests {
         assert_eq!(toks("1..2"), vec![Int(1), Op(".."), Int(2), Newline, Eof]);
         assert_eq!(toks(".5"), vec![Op("."), Int(5), Newline, Eof]);
         assert_eq!(toks("1."), vec![Int(1), Op("."), Newline, Eof]);
+        for (s, x) in [("1e5", 1e5), ("2.5e-3", 2.5e-3), ("1E+3", 1e3), ("0e0", 0.0), ("1e-999", 0.0)] {
+            assert_eq!(toks(s), vec![Float(x), Newline, Eof], "{s}");
+        }
+        assert_eq!(toks("1e"), vec![Int(1), Ident("e".into()), Newline, Eof]);
+        assert_eq!(toks("1.5e+x")[..3], [Float(1.5), Ident("e".into()), Op("+")]);
+        assert_eq!(toks("1.e5"), vec![Int(1), Op("."), Ident("e5".into()), Newline, Eof]);
+        assert_eq!(toks("0..1e1"), vec![Int(0), Op(".."), Float(10.0), Newline, Eof]);
+        assert_eq!(lex("1e309").unwrap_err().msg, "float literal too large");
     }
 
     #[test]
