@@ -11,8 +11,8 @@ use crate::x86::Cond;
 
 const FLAGS: i32 = 16;
 const LEN: i32 = 24;
-const USED: i32 = 32;
-const ENTRIES: i32 = 40;
+pub(crate) const USED: i32 = 32;
+pub(crate) const ENTRIES: i32 = 40;
 const INDEX: i32 = 48;
 const CAP: i32 = 56;
 const ENTRY: i64 = 24;
@@ -25,7 +25,7 @@ pub fn add_map_runtime(m: &mut Module) {
 }
 
 /// Address of entry n in the entries buffer `ents`.
-fn entry(f: &mut FnBuilder, ents: V, n: V) -> V {
+pub(crate) fn entry(f: &mut FnBuilder, ents: V, n: V) -> V {
     let sz = k(f, ENTRY);
     let off = bin(f, BinOp::Mul, n, sz);
     bin(f, BinOp::Add, ents, off)

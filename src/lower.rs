@@ -162,6 +162,7 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     let threaded = uses_threads(prog);
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
     crate::everyday::add_everyday_runtime(&mut m);
+    crate::show::add_show_runtime(&mut m);
     crate::sys::add_sys_runtime(&mut m, prog, target, threaded);
     crate::fs::add_fs_list(&mut m, target);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
@@ -285,15 +286,29 @@ impl Scan {
 
 /// What lowering the functions adds to the module besides them.
 #[derive(Default)]
-struct Out {
+pub(crate) struct Out {
     /// Distinct string literals of the module; index i is rodata `strlit_<i>`.
     lits: Vec<String>,
-    /// Closure bodies and their drop fns.
-    funcs: Vec<Func>,
+    /// Closure bodies, their drop fns and the helpers made per type.
+    pub(crate) funcs: Vec<Func>,
     /// Closures made so far; closure k is `closure#<k>`.
     closures: usize,
-    /// `copy#<type>` fns generated so far (their bodies are in `funcs`).
-    copies: HashSet<String>,
+    /// Names of the helpers made per type so far, such as `copy#<type>` (their bodies are in `funcs`).
+    pub(crate) made: HashSet<String>,
+}
+
+impl Out {
+    /// The immortal string object for literal `t`: owning it needs no inc.
+    pub(crate) fn lit(&mut self, f: &mut FnBuilder, t: &str) -> V {
+        // shortcut: linear dedup; use a HashMap if programs grow thousands of literals.
+        let i = self.lits.iter().position(|l| l == t).unwrap_or_else(|| {
+            self.lits.push(t.to_string());
+            self.lits.len() - 1
+        });
+        let v = f.vreg();
+        f.push(AddrData(v, format!("strlit_{i}")));
+        v
+    }
 }
 
 /// Struct objects: header, then 8 bytes per field in declaration order.
@@ -317,7 +332,7 @@ fn is_weak(prog: &Program, x: &Expr, name: &str) -> bool {
 }
 
 /// Enum objects: header, `[16]` tag (variant index), then payload field i at `[24 + 8i]`.
-fn payload_off(i: usize) -> i32 { 24 + 8 * i as i32 }
+pub(crate) fn payload_off(i: usize) -> i32 { 24 + 8 * i as i32 }
 
 /// Offsets of the ref payload fields of variant `vi` of enum `ei`.
 fn variant_ref_fields(prog: &Program, ei: usize, vi: usize) -> Vec<i32> {
@@ -372,7 +387,7 @@ fn push_fill(f: &mut FnBuilder, ctx: V, orig: V, copy: V, fill_name: &str) {
 /// pushes `copy_fill#<t>` onto the worklist in `ctx` so arbitrary-depth graphs copy with O(1) stack.
 fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     let name = format!("copy#{t:?}");
-    if !out.copies.insert(name.clone()) { return name; }
+    if !out.made.insert(name.clone()) { return name; }
     let fill_name = format!("copy_fill#{t:?}");
     let mut f = FnBuilder::new(&name, 2);
     let (x, ctx) = (f.param(0), f.param(1));
@@ -1385,15 +1400,7 @@ impl<'a> Cx<'a> {
 
     /// The immortal string object for literal `t`.
     fn strlit(&mut self, t: &str) -> V {
-        // shortcut: linear dedup; use a HashMap if programs grow thousands of literals.
-        let lits = &mut self.out.lits;
-        let i = lits.iter().position(|l| l == t).unwrap_or_else(|| {
-            lits.push(t.to_string());
-            lits.len() - 1
-        });
-        let v = self.f.vreg(); // immortal: owning it needs no inc
-        self.push(AddrData(v, format!("strlit_{i}")));
-        v
+        self.out.lit(&mut self.f, t)
     }
 
     /// New block that panics `called unwrap on an error: <message>` for the err object `o` at `line`.
@@ -1413,7 +1420,7 @@ impl<'a> Cx<'a> {
         b
     }
 
-    /// The int, float, bool or str `e` as a str.
+    /// The value of `e` as a str.
     fn text(&mut self, e: &Expr) -> V {
         match ty(e) {
             Type::Float => {
@@ -1437,7 +1444,10 @@ impl<'a> Cx<'a> {
                 r
             }
             Type::Str => self.val(e),
-            t => unreachable!("checker rejects {t:?} as text"),
+            t => {
+                let (v, text) = (self.val(e), crate::show::text_fn(self.prog, self.out, &t));
+                self.call_rt(&text, vec![v])
+            }
         }
     }
 
@@ -1564,10 +1574,9 @@ impl<'a> Cx<'a> {
                     Type::Int => "rt_print_int",
                     Type::Float => "rt_print_float",
                     Type::Bool => "rt_print_bool",
-                    Type::Str => "rt_print_str",
-                    _ => unreachable!("checker rejects printing lists and structs"),
+                    _ => "rt_print_str",
                 };
-                let a = self.val(&args[0]);
+                let a = if rt == "rt_print_str" { self.text(&args[0]) } else { self.val(&args[0]) };
                 self.push(Call(None, rt.into(), vec![a]));
                 if rt == "rt_print_str" { self.dec(a); }
                 return None;
@@ -1611,6 +1620,7 @@ impl<'a> Cx<'a> {
                 let rt = format!("rt_{}", name.replace('.', "_"));
                 return self.ui_call(&rt, &args.iter().collect::<Vec<_>>(), e);
             }
+            ExprKind::Method { recv, name, .. } if name == "to_str" => self.text(recv),
             ExprKind::Method { recv, name, args } if matches!(ty(recv), Type::Ui(_)) => {
                 let Type::Ui(k) = ty(recv) else { unreachable!() };
                 let rt = crate::ui::method(k, name).expect("checker resolved ui method").2;
@@ -1680,7 +1690,6 @@ impl<'a> Cx<'a> {
                 self.push(FToInt(r, x, bad));
                 r
             }
-            ExprKind::Method { recv, name, .. } if name == "to_str" => self.text(recv),
             ExprKind::Method { recv, name, .. } if name == "unwrap" => {
                 let (o, ok, tag) = (self.val(recv), self.f.block(), self.f.vreg());
                 self.push(Load(tag, o, 16));

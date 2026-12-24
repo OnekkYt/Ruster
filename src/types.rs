@@ -43,7 +43,7 @@ use crate::error::{err, CompileError};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// Hint for a number or bool that is added to a str.
+/// Hint for another value that is added to a str.
 const TO_TEXT: &str = " (use '.to_str()' to make it text)";
 type R<T> = Result<T, CompileError>;
 
@@ -460,12 +460,43 @@ pub fn resolve<'t>(prog: &Program, t: &'t TypeExpr) -> Result<Type, (String, Opt
     }
 }
 
+/// `t` as it is written in the source; `short` leaves out the modules of the program's own types.
+pub fn type_name(prog: &Program, t: &Type, short: bool) -> String {
+    let show = |t: &Type| type_name(prog, t, short);
+    let own = |n: &str| if short { n[prefix_of(n).len()..].to_string() } else { n.to_string() };
+    match t {
+        Type::Int => "int".into(),
+        Type::Float => "float".into(),
+        Type::Bool => "bool".into(),
+        Type::Str => "str".into(),
+        Type::Void => "void".into(),
+        Type::List(e) => format!("list[{}]", show(e)),
+        Type::Map(k, v) => format!("map[{}, {}]", show(k), show(v)),
+        Type::Channel(e) => format!("channel[{}]", show(e)),
+        Type::Thread => "thread".into(),
+        Type::Struct(i) => own(&prog.structs[*i].name),
+        Type::Enum(i) => own(&prog.enums[*i].name),
+        Type::Option(t) => format!("{}?", show(t)),
+        Type::Result(t) if **t == Type::Void => "!".into(),
+        Type::Result(t) => format!("{}!", show(t)),
+        Type::Error => "error".into(),
+        Type::Ui(k) => crate::ui::type_name(*k).into(),
+        Type::Fn(ps, r) => {
+            let ps: Vec<String> = ps.iter().map(|p| show(p)).collect();
+            match &**r {
+                Type::Void => format!("fn({})", ps.join(", ")),
+                r => format!("fn({}) -> {}", ps.join(", "), show(r)),
+            }
+        }
+    }
+}
+
 /// Built-in functions on int or float, with their number of arguments; a function of the program with that name wins.
 pub const NUMBER_FNS: &[(&str, usize)] = &[("min", 2), ("max", 2), ("abs", 1)];
 
 /// Names of the methods a value of type `t` has, as `C::expr` accepts them.
 fn methods(t: &Type) -> Vec<&'static str> {
-    match t {
+    let mut all = match t {
         Type::List(e) => {
             let mut v = vec!["len", "pop", "push", "slice", "insert", "remove", "reverse", "sort_by"];
             if matches!(**e, Type::Int | Type::Float | Type::Str) { v.push("sort"); }
@@ -474,17 +505,19 @@ fn methods(t: &Type) -> Vec<&'static str> {
             v
         }
         Type::Str => vec!["len", "slice", "contains", "find", "to_int", "to_float", "split", "upper", "lower", "trim", "replace", "starts_with", "ends_with"],
-        Type::Bool => vec!["to_str"],
-        Type::Int => vec!["to_float", "to_str"],
-        Type::Float => vec!["to_int", "to_str"],
+        Type::Int => vec!["to_float"],
+        Type::Float => vec!["to_int"],
         Type::Map(_, v) if matches!(**v, Type::Option(_) | Type::Result(_)) => vec!["len", "keys", "contains", "remove"],
         Type::Map(..) => vec!["len", "keys", "contains", "remove", "get"],
         Type::Ui(k) => crate::ui::METHODS.iter().copied().filter(|m| crate::ui::method(*k, m).is_some()).collect(),
         Type::Channel(_) => vec!["send", "recv", "try_recv", "close"],
         Type::Thread => vec!["join"],
         Type::Option(_) | Type::Result(_) => vec!["unwrap"],
+        Type::Void => return vec![],
         _ => vec![],
-    }
+    };
+    all.push("to_str");
+    all
 }
 
 /// Variant name and binds of a non-wildcard pattern; `some x` / `none` name the optional's variants,
@@ -699,33 +732,7 @@ impl<'a> C<'a> {
         }
     }
 
-    fn show(&self, t: &Type) -> String {
-        match t {
-            Type::Int => "int".into(),
-            Type::Float => "float".into(),
-            Type::Bool => "bool".into(),
-            Type::Str => "str".into(),
-            Type::Void => "void".into(),
-            Type::List(e) => format!("list[{}]", self.show(e)),
-            Type::Map(k, v) => format!("map[{}, {}]", self.show(k), self.show(v)),
-            Type::Channel(e) => format!("channel[{}]", self.show(e)),
-            Type::Thread => "thread".into(),
-            Type::Struct(i) => self.prog.structs[*i].name.clone(),
-            Type::Enum(i) => self.prog.enums[*i].name.clone(),
-            Type::Option(t) => format!("{}?", self.show(t)),
-            Type::Result(t) if **t == Type::Void => "!".into(),
-            Type::Result(t) => format!("{}!", self.show(t)),
-            Type::Error => "error".into(),
-            Type::Ui(k) => crate::ui::type_name(*k).into(),
-            Type::Fn(ps, r) => {
-                let ps: Vec<String> = ps.iter().map(|p| self.show(p)).collect();
-                match &**r {
-                    Type::Void => format!("fn({})", ps.join(", ")),
-                    r => format!("fn({}) -> {}", ps.join(", "), self.show(r)),
-                }
-            }
-        }
-    }
+    fn show(&self, t: &Type) -> String { type_name(self.prog, t, false) }
 
     fn want(&self, want: &Type, got: &Type, line: u32, col: u32) -> R<()> {
         if want == got { Ok(()) } else { err(line, col, format!("expected {}, found {}", self.show(want), self.show(got))) }
@@ -831,8 +838,8 @@ impl<'a> C<'a> {
                 }
                 let tt = self.expr(target, None)?;
                 self.coerce(&tt, value).map_err(|mut e| {
-                    let number = ["int", "float", "bool"].iter().any(|t| e.msg == format!("expected str, found {t}"));
-                    if *op == Some(BinOp::Add) && number && (e.line, e.col) == (value.line, value.col) { e.msg += TO_TEXT; }
+                    let other = value.ty.borrow().as_ref().is_some_and(|t| *t != Type::Void && e.msg == format!("expected str, found {}", self.show(t)));
+                    if *op == Some(BinOp::Add) && other && (e.line, e.col) == (value.line, value.col) { e.msg += TO_TEXT; }
                     e
                 })?;
                 match op {
@@ -1094,9 +1101,10 @@ impl<'a> C<'a> {
                         BinOp::Add => "add", BinOp::Sub => "subtract", BinOp::Mul => "multiply", BinOp::Div => "divide",
                         BinOp::Rem => "take the remainder of", BinOp::And | BinOp::Or => "combine", _ => "compare",
                     };
-                    return err(l, c, format!("cannot {} {} and {}", verb, self.show(&ta), self.show(&tb)));
+                    let hint = if (op, &ta) == (&BinOp::Add, &Type::Str) { TO_TEXT } else { "" };
+                    return err(l, c, format!("cannot {} {} and {}{hint}", verb, self.show(&ta), self.show(&tb)));
                 }
-                if (op, &ta) == (&BinOp::Add, &Type::Str) && matches!(tb, Type::Int | Type::Float | Type::Bool) {
+                if (op, &ta) == (&BinOp::Add, &Type::Str) && !matches!(tb, Type::Str | Type::Void) {
                     return err(b.line, b.col, format!("expected str, found {}{TO_TEXT}", self.show(&tb)));
                 }
                 self.want(&ta, &tb, b.line, b.col)?;
@@ -1134,8 +1142,8 @@ impl<'a> C<'a> {
                 } else if name == "print" {
                     for a in args {
                         let t = self.expr(a, None)?;
-                        if !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str) {
-                            return err(a.line, a.col, format!("cannot print {}", self.show(&t)));
+                        if t == Type::Void {
+                            return err(a.line, a.col, "cannot print void");
                         }
                     }
                     Type::Void
@@ -1306,7 +1314,7 @@ impl<'a> C<'a> {
                     (Type::List(_) | Type::Str, "len") => { self.args(&[], args, l, c)?; Type::Int }
                     (Type::Int, "to_float") => { self.args(&[], args, l, c)?; Type::Float }
                     (Type::Float, "to_int") => { self.args(&[], args, l, c)?; Type::Int }
-                    (Type::Float | Type::Int | Type::Bool, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
+                    (t, "to_str") if *t != Type::Void => { self.args(&[], args, l, c)?; Type::Str }
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
                     (Type::Str, "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; Type::Str }

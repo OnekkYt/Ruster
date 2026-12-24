@@ -3923,11 +3923,11 @@ fn beginner_hints() {
         ("print(\"n = \" + 5)", "3:20: error: expected str, found int (use '.to_str()' to make it text)"),
         ("print(\"n = \" + 5.5 + \"!\")", "3:20: error: expected str, found float (use '.to_str()' to make it text)"),
         ("print(\"n = \" + true)", "3:20: error: expected str, found bool (use '.to_str()' to make it text)"),
+        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int] (use '.to_str()' to make it text)"),
         ("var s = \"n\"\n    s += 5", "4:10: error: expected str, found int (use '.to_str()' to make it text)"),
         ("[\"b\"].sort_by(fn(a: str, b: str): return a < b)", "3:19: error: sort_by needs a function with a bool result (write 'fn(a: str, b: str) -> bool: ...')"),
         ("match 5:\n        1: print(1)\n        else: print(2)", "5:9: error: expected a name, found `else` (write '_:' for all other values)"),
-        // no hint: nothing to convert, or another operator
-        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int]"),
+        // no hint: another operator
         ("print(\"5\" == 5)", "3:18: error: expected str, found int"),
         ("print(5 + \"a\")", "3:15: error: expected int, found str"),
         // the usual suggestion stays

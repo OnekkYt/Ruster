@@ -1,0 +1,13 @@
+use shapes
+
+struct Point:
+    y: int
+
+fn main():
+    let all: list[shapes.Point] = []
+    let p = shapes.Point(x: 1, near: none, all: all)
+    all.push(p)
+    p.near = p
+    print(p, Point(y: 2))
+    print([shapes.Shape.Dot(at: p), shapes.Shape.None_])
+    print(shapes.text(shapes.Shape.Named(name: "n")))
