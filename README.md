@@ -90,7 +90,7 @@ value, and `x.to_str()` gives the same text as a `str`:
         print(f"{p}: {[p.x, p.y].len()} numbers, {{braces}}") # Point(x: 1, y: 2): 2 numbers, {braces}
 
 - `{{` and `}}` are single braces; `\n`, `\"` and the other escapes work as in every text. Inside the braces quotes need no `\`: `f"{ages["Ada"]}"`.
-- The expressions are worked out from left to right. There are no format codes, no line breaks inside the braces, and an f-string cannot be a `match` arm.
+- The expressions are worked out from left to right. There are no format codes (`{x.to_fixed(2)}` gives 2 digits after the point), no line breaks inside the braces, and an f-string cannot be a `match` arm.
 - `f` must stand right before the quote and be a small letter. A text without it stays as it is: `"{score}"` prints `{score}`.
 
 | Value | Text |
@@ -131,7 +131,7 @@ value, and `x.to_str()` gives the same text as a `str`:
 | `str` | `len()`, `slice(a, b)`, `split(sep)`, `find(s) -> int?`, `contains(s)`, `starts_with(s)`, `ends_with(s)`, `replace(old, new)`, `trim()`, `upper()`, `lower()`, `to_int() -> int?`, `to_float() -> float?` |
 | `list[T]` | `len()`, `push(v)`, `pop()`, `insert(i, v)`, `remove(i) -> T`, `reverse()`, `sort()`, `sort_by(f)`, `slice(a, b)`, `contains(v)`, `join(sep)` (`list[str]`) |
 | `map[K, V]` | `len()`, `keys()`, `contains(k)`, `get(k) -> V?`, `remove(k) -> bool` |
-| `int`, `float` | `int.to_float()`, `float.to_int()` |
+| `int`, `float` | `int.to_float()`, `float.to_int()`, `float.to_fixed(n) -> str` |
 | `int`, `float` | functions `min(a, b)`, `max(a, b)`, `abs(x)`; a function or variable of yours with such a name is used instead |
 
 - `upper` and `lower` change ASCII letters and the letters from `À` to `ž` (U+00C0 to U+017F: Polish, Czech, German, French,
@@ -140,6 +140,9 @@ value, and `x.to_str()` gives the same text as a `str`:
 - `<`, `<=`, `>` and `>=` on `str` compare by character code: `"Z" < "a" < "ą"`. That is not the order of a dictionary: `sort()`
   puts `Łukasz` after `Zoe`.
 - `to_float` takes what a float literal looks like, or a whole number: `"-2.5"`, `"3"`, `"1e-3"`, but not `"+1"`, `" 1"` or `".5"`.
+- `x.to_fixed(2)` is the number as text with exactly 2 digits after the point: `3.14159` gives `3.14`, `1234.5` gives `1234.50`. 0 to 15 digits are possible,
+  another number panics. It rounds the exact value, so `2.675.to_fixed(2)` is `2.67` (the nearest `float` is a little less than 2.675); a number exactly in the middle goes to the
+  even digit, as in Python: `0.125` gives `0.12`. There is no `-0.00`.
 - `list.remove(i)` takes an **index** and gives the item back; it does not look for a value as in Python.
 - `sort()` works on `int`, `float` and `str`, in place, smallest first; NaNs go last. For anything else, or another order, say
   what comes first: `people.sort_by(fn(a: Person, b: Person) -> bool: return a.age < b.age)`. Equal items keep their order. Changes that the function

@@ -985,6 +985,10 @@ impl<'a> P<'a> {
                     }
                     self.i += 1; // the `{`
                     v.push(self.expr()?);
+                    if self.is_op(":") {
+                        let (l, c) = self.pos();
+                        return err(l, c, "expected `}`, found `:` (there are no format codes; for 2 digits after the point write 'x.to_fixed(2)')");
+                    }
                     self.expect_op("}")?;
                 }
             }

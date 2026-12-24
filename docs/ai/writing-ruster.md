@@ -20,7 +20,7 @@ of a program that fails while running. A test of the compiler builds every one o
 5. `int` and `float` never mix, not even in `==`: write `n.to_float() / 2.0`, `2.0 * x`, not `n / 2.0` or `2 * x`.
 6. `/` on two `int` gives an `int`, cut toward zero: `7 / 2` is `3`, `-7 / 2` is `-3`, `-7 % 2` is `-1`. There is no `//` or `**`.
 7. Text joins only with text: `"n = " + n.to_str()`. Shorter: an f-string, `f"n = {n}, next {n + 1}"`, takes any expression between `{` and `}`, but no
-   format codes (`{x:.2f}`). No `%` formatting, no `str(n)`. `print("n =", n)` puts one space between its values.
+   format codes: for `{x:.2f}` write `{x.to_fixed(2)}`. No `%` formatting, no `str(n)`. `print("n =", n)` puts one space between its values.
 8. Strings use double quotes only. No `'x'`, no `"""`, no raw strings.
 9. `print` takes any values and always ends the line. Text inside a list or struct is shown in quotes: `print(["a"])` writes `["a"]`; for bare text
    use `xs.join(", ")`. `x.to_str()` gives the same text as a `str`.
@@ -126,7 +126,7 @@ ruster build app.rus --target windows -o my.exe # a Windows program, also from L
 There are no type parameters of your own, no tuples, no sets, no `any`, no unions (use an `enum`), no type names for other types.
 
 Conversions are always written: `n.to_float()`, `x.to_int()` (cuts toward zero, panics `float out of range` for `inf` and `nan`),
-`x.to_str()` (on every value), `s.to_int()` (gives `int?`), `s.to_float()` (gives `float?`).
+`x.to_fixed(2)` (a `float` as text with exactly 2 digits after the point), `x.to_str()` (on every value), `s.to_int()` (gives `int?`), `s.to_float()` (gives `float?`).
 
 <!-- check: values -->
 ```ruster
@@ -139,6 +139,10 @@ Conversions are always written: `n.to_float()`, `x.to_int()` (cuts toward zero, 
 3.to_float()                           # -> 3.0
 [1, 2] == [1, 2] and 3 not in [1, 2]   # -> true
 (-3.7).to_int()                        # -> -3
+3.14159.to_fixed(2)                    # -> 3.14
+"$" + 1234.5.to_fixed(2)               # -> $1234.50
+2.5.to_fixed(0)                        # -> 2
+1.5.to_fixed(16)                       # -> panic: digits must be 0 to 15
 (-5).to_str() + "!"                    # -> -5!
 true.to_str()                          # -> true
 "42".to_int()                          # -> 42
@@ -390,6 +394,7 @@ fn main():
 | `[f(x) for x in xs if c]` | `let out: list[T] = []`, a loop with `out.push(...)` |
 | `s.split()`, `s.strip()`, `s.lower()`, `", ".join(xs)` | `s.split(" ")` and skip empty parts, `s.trim()`, `s.lower()`, `xs.join(", ")` |
 | `"-" * 20`, `s[::-1]`, `chr`, `ord` | a loop; no `chr` or `ord`, see below |
+| `f"{x:.2f}"`, `"%.2f" % x`, `str(round(x, 2))` | `x.to_fixed(2)` |
 | `a if c else b` | `var x = b` then `if c: x = a` |
 | `try/except`, `raise ValueError("m")` | `match f():` with `ok`/`err`, `return error("m")` |
 | `(a, b)` as a result, `a, b = b, a` | a `struct`; `let t = a`, `a = b`, `b = t` |
@@ -998,8 +1003,10 @@ stock["bag"]                           # -> panic: key not found
 stock["bag"] += 1                      # -> panic: key not found
 ```
 
-`int` also has `to_float()`, `float` has `to_int()`, optionals and results have `unwrap()`. No other methods.
-There is no `round`: `(x + 0.5).to_int()` for positive `x`; two decimals: `(x * 100.0 + 0.5).to_int().to_float() / 100.0`. No `sqrt`, `pow`, `sin`: copy the
+`int` also has `to_float()`, `float` has `to_int()` and `to_fixed(n)`, optionals and results have `unwrap()`. No other methods.
+`x.to_fixed(n)` is a `str` with exactly `n` digits after the point (0 to 15, else it panics; 0: no point), rounded from the exact value: `2.5.to_fixed(0)` is `2`, a tie goes to the even digit;
+`nan` and `inf` as `print` shows them; never `-0.00`.
+There is no `round`: `(x + 0.5).to_int()` for positive `x`; a rounded number: `(x * 100.0 + 0.5).to_int().to_float() / 100.0`. No `sqrt`, `pow`, `sin`: copy the
 helpers of section 9.
 
 ## 13. Modules of the standard library
@@ -1198,7 +1205,7 @@ let s = Shape.Empty
 count = 1  # error: unknown name 'count'  # fix: let count = 1
 xs = [3]  # error: cannot assign to let variable 'xs'
 print("n: " + 5)  # error: expected str, found int (use '.to_str()' to make it text)  # fix: print("n: " + 5.to_str())
-print(f"n: {5:.2f}")  # error: expected `}`, found `:`
+print(f"n: {5.0:.2f}")  # error: expected `}`, found `:` (there are no format codes; for 2 digits after the point write 'x.to_fixed(2)')  # fix: print(f"n: {5.0.to_fixed(2)}")
 print(f"a } b")  # error: a single `}` in an f-string (write `}}` for a brace)  # fix: print(f"a }} b")
 print(p.x / 2.0)  # error: cannot divide int and float  # fix: print(p.x.to_float() / 2.0)
 let a: float = 1  # error: expected float, found int  # fix: let a: float = 1.0
@@ -1286,6 +1293,7 @@ A panic prints `panic at app.rus:12: index out of bounds` to stderr and ends the
 | `integer overflow` | `+ - * / abs`, unary `-`, results outside 64 bits | smaller numbers, `%`, `float` |
 | `division by zero` | `/` or `%` on `int` | test the divisor |
 | `float out of range` | `to_int()` of `inf`, `nan` or a huge number | test the divisor first |
+| `digits must be 0 to 15` | `x.to_fixed(n)` | a fixed number of digits |
 | `empty separator`, `cannot replace an empty str` | `split("")`, `replace("", x)` | `for c in s:` for characters |
 | `random.int needs lo <= hi` | `random.int(0, xs.len() - 1)` with an empty list | test the length |
 | `channel is closed` | `send` after `close()` | close after the last sender has finished |

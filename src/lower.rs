@@ -1746,6 +1746,10 @@ impl<'a> Cx<'a> {
                 self.push(FToInt(r, x, bad));
                 r
             }
+            ExprKind::Method { recv, name, args } if ty(recv) == Type::Float && name == "to_fixed" => {
+                let (x, n, line) = (self.val(recv), self.val(&args[0]), self.loc(e.line));
+                self.call("rt_float_to_fixed", vec![x, n, line])
+            }
             ExprKind::Method { recv, name, .. } if name == "unwrap" => {
                 let (o, ok, tag) = (self.val(recv), self.f.block(), self.f.vreg());
                 self.push(Load(tag, o, 16));

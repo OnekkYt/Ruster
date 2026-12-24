@@ -1,0 +1,4 @@
+# panic: to_fixed_digits.rus:4: digits must be 0 to 15
+fn main():
+    print(1.5.to_fixed(15))
+    print(1.5.to_fixed(16))

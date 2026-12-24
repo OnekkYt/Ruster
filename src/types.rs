@@ -506,7 +506,7 @@ fn methods(t: &Type) -> Vec<&'static str> {
         }
         Type::Str => vec!["len", "slice", "contains", "find", "to_int", "to_float", "split", "upper", "lower", "trim", "replace", "starts_with", "ends_with"],
         Type::Int => vec!["to_float"],
-        Type::Float => vec!["to_int"],
+        Type::Float => vec!["to_int", "to_fixed"],
         Type::Map(_, v) if matches!(**v, Type::Option(_) | Type::Result(_)) => vec!["len", "keys", "contains", "remove"],
         Type::Map(..) => vec!["len", "keys", "contains", "remove", "get"],
         Type::Ui(k) => crate::ui::METHODS.iter().copied().filter(|m| crate::ui::method(*k, m).is_some()).collect(),
@@ -1376,6 +1376,7 @@ impl<'a> C<'a> {
                     (Type::List(_) | Type::Str, "len") => { self.args(&[], args, l, c)?; Type::Int }
                     (Type::Int, "to_float") => { self.args(&[], args, l, c)?; Type::Float }
                     (Type::Float, "to_int") => { self.args(&[], args, l, c)?; Type::Int }
+                    (Type::Float, "to_fixed") => { self.args(&[Type::Int], args, l, c)?; Type::Str }
                     (t, "to_str") if *t != Type::Void => { self.args(&[], args, l, c)?; Type::Str }
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
