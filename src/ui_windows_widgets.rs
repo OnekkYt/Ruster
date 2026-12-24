@@ -193,8 +193,8 @@ pub(super) fn ui_add() -> Func {
     let w = call(&mut f, "rt_alloc", vec![size, drop]); // zeroed
     let depth = load(&mut f, parent, DEPTH);
     let deeper = bin(&mut f, BinOp::Add, depth, one);
-    let (control, unselected) = (cmp(&mut f, Cond::Ne, h, zero), k(&mut f, NO_SELECTION));
-    for (off, v) in [(HWND, h), (KIND, kind), (PARENT, parent), (DEPTH, deeper), (SHOWN, control), (SEL, unselected)] {
+    let control = cmp(&mut f, Cond::Ne, h, zero);
+    for (off, v) in [(HWND, h), (KIND, kind), (PARENT, parent), (DEPTH, deeper), (SHOWN, control)] {
         f.push(Store(w, off, v));
     }
     let win = window(&mut f);
@@ -265,8 +265,8 @@ fn begin_box(f: &mut FnBuilder, b: V, margin: V) {
 /// ui_layout(): places every widget of the (open) window. Two passes over the depth-first list instead of a recursion:
 /// backwards, each widget adds what it needs to its box; forwards, each takes its place from its box.
 /// Column: full width, one below the other; row: side by side. MARGIN between widgets and around the whole. What is
-/// left after the fixed sizes is shared equally by the widgets with FLEX_H (FLEX_W in a row). In a row, lower one-line
-/// widgets are centred on the highest one. An empty box takes no space, not even a gap.
+/// left after the fixed sizes is shared equally by the widgets with FLEX_H (FLEX_W in a row). In a row everything
+/// starts at the top, but the ONE_LINE widgets are centred on the highest of them, so that their texts line up. An empty box takes no space, not even a gap.
 /// Setting a position runs no Ruster code; only controls whose place changed are touched.
 pub(super) fn ui_layout() -> Func {
     let mut f = FnBuilder::new("ui_layout", 0);
@@ -283,7 +283,7 @@ pub(super) fn ui_layout() -> Func {
     let list = load(&mut f, win, WIDGETS);
     let n = load(&mut f, list, 16);
 
-    let clear = |f: &mut FnBuilder, b: V| for off in [COUNT, FIX_W, FLEX_WS, FIX_H, FLEX_HS, MAX_H] { f.push(Store(b, off, zero)) };
+    let clear = |f: &mut FnBuilder, b: V| for off in [COUNT, FIX_W, FLEX_WS, FIX_H, FLEX_HS, MAX_H, LINE_H] { f.push(Store(b, off, zero)) };
     clear(&mut f, win);
     count_loop(&mut f, n, 1, |f, i| {
         let a = elem_at(f, list, i);
@@ -325,6 +325,10 @@ pub(super) fn ui_layout() -> Func {
             let max = load(f, p, MAX_H);
             let higher = cmp(f, Cond::G, height, max);
             when(f, higher, |f| f.push(Store(p, MAX_H, height)));
+            let (one_line, max) = (load(f, w, ONE_LINE), load(f, p, LINE_H));
+            let higher = cmp(f, Cond::G, height, max);
+            let higher = bin(f, BinOp::And, one_line, higher);
+            when(f, higher, |f| f.push(Store(p, LINE_H, height)));
         });
     });
 
@@ -366,10 +370,10 @@ pub(super) fn ui_layout() -> Func {
             let next = bin(f, BinOp::Add, next, margin);
             f.push(Store(p, CUR, next));
             // across the box
-            let max_h = load(f, p, MAX_H);
-            let lower = bin(f, BinOp::Sub, max_h, nat_h);
+            let (one_line, line_h) = (load(f, w, ONE_LINE), load(f, p, LINE_H));
+            let lower = bin(f, BinOp::Sub, line_h, nat_h);
             let lower = bin(f, BinOp::Shr, lower, one);
-            let lower = pick(f, flex_h, zero, lower);
+            let lower = pick(f, one_line, lower, zero);
             let in_row = bin(f, BinOp::Add, py, lower);
             let too_high = cmp(f, Cond::G, nat_h, ph);
             let own = pick(f, too_high, ph, nat_h);
@@ -430,7 +434,7 @@ pub(super) fn ui_widget() -> Func {
 pub(super) fn widget(f: &mut FnBuilder, parent: V, kind: i64, class: &str, style: i64, ex: i64, flex: (i64, i64), loc: V) -> V {
     let (kind, class, style, ex) = (k(f, kind), data(f, class), k(f, style), k(f, ex));
     let w = call(f, "ui_widget", vec![parent, kind, class, style, ex, loc]);
-    for (off, v) in [(FLEX_W, flex.0), (FLEX_H, flex.1)] {
+    for (off, v) in [(FLEX_W, flex.0), (FLEX_H, flex.1), (ONE_LINE, 1 - flex.1)] {
         let v = k(f, v);
         f.push(Store(w, off, v));
     }
@@ -481,8 +485,10 @@ fn ui_set_label() -> Func {
     let is_label = is(&mut f, Cond::E, kind, LABEL);
     f.push(Branch(is_label, label, other));
     f.switch_to(label);
-    f.push(Store(w, NAT_W, width));
-    f.push(Store(w, NAT_H, height));
+    let one_line = cmp(&mut f, Cond::E, height, line);
+    for (off, v) in [(NAT_W, width), (NAT_H, height), (ONE_LINE, one_line)] {
+        f.push(Store(w, off, v));
+    }
     f.push(CallImport(None, USER32, "SetWindowTextW", vec![h, plain]));
     f.push(Jump(done));
     f.switch_to(other);
@@ -736,14 +742,41 @@ pub(super) fn ui_command() -> Func {
     });
     let chosen = test(&mut f, &[LISTBOX, DROPDOWN], 1); // LBN_SELCHANGE, CBN_SELCHANGE
     post(&mut f, chosen, CHANGED);
-    let opened = test(&mut f, &[LISTBOX], 2); // LBN_DBLCLK
-    post(&mut f, opened, OPENED);
+    let opened = test(&mut f, &[LISTBOX], 2); // LBN_DBLCLK, also below the last item
+    when(&mut f, opened, |f| {
+        let on_it = call(f, "ui_mouse_on_selection", vec![w]);
+        post(f, on_it, OPENED);
+    });
     f.push(Ret(None));
     f.finish()
 }
 
+/// ui_mouse_on_selection(list) -> 1 when the mouse message being handled is on the selected item of a list box.
+fn ui_mouse_on_selection() -> Func {
+    let mut f = FnBuilder::new("ui_mouse_on_selection", 1);
+    let w = f.param(0);
+    let (h, sel, zero, size) = (load(&mut f, w, HWND), call(&mut f, "ui_selection", vec![w]), k(&mut f, 0), k(&mut f, RECT_SIZE));
+    let none = is(&mut f, Cond::E, sel, NO_SELECTION);
+    ret_when(&mut f, none, Some(zero));
+    let r = call(&mut f, "rt_mem_alloc", vec![size]);
+    let place = user(&mut f, "GetMessagePos", vec![]);
+    for (off, shift) in [(0, 0), (4, 16)] {
+        let v = signed_word(&mut f, place, shift);
+        f.push(Store32(r, off, v));
+    }
+    f.push(CallImport(None, USER32, "ScreenToClient", vec![h, r]));
+    let (y, bottom) = (f.vreg(), f.vreg());
+    f.push(Load32(y, r, 4));
+    send(&mut f, h, 0x198, sel, r); // LB_GETITEMRECT
+    f.push(Load32(bottom, r, 12));
+    f.push(Call(None, "rt_mem_free".into(), vec![r]));
+    let on = cmp(&mut f, Cond::L, y, bottom);
+    f.push(Ret(Some(on)));
+    f.finish()
+}
+
 /// ui_notified(what, h): a posted notification of control h. Windows also reports a click on the selected item: only a
-/// new selection counts. A double click below the last item opens nothing when nothing is selected.
+/// new selection counts.
 pub(super) fn ui_notified() -> Func {
     let mut f = FnBuilder::new("ui_notified", 2);
     let (what, h, idx) = (f.param(0), f.param(1), k(&mut f, GWLP_USERDATA));
@@ -971,18 +1004,24 @@ fn rt_ui_file(name: &str, save: bool, threaded: bool) -> Func {
 
 // ---- mouse and keyboard ----
 
+/// The signed 16-bit number at bit `shift` of v.
+fn signed_word(f: &mut FnBuilder, v: V, shift: i64) -> V {
+    let (shift, low, sign) = (k(f, shift), k(f, 0xffff), k(f, 0x8000));
+    let v = bin(f, BinOp::Shr, v, shift);
+    let v = bin(f, BinOp::And, v, low);
+    let v = bin(f, BinOp::Xor, v, sign);
+    bin(f, BinOp::Sub, v, sign)
+}
+
 /// ui_mouse(cv, msg, wparam, lparam): WM_MOUSEMOVE, WM_LBUTTONDOWN or WM_LBUTTONUP on a canvas. The mouse is captured
 /// while the button is down, so on_drag also gets places outside. Windows sends moves without a movement: ignored.
 fn ui_mouse() -> Func {
     let mut f = FnBuilder::new("ui_mouse", 4);
     let (cv, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
-    let (h, place, one, c16) = (load(&mut f, cv, HWND), dword(&mut f, lp), k(&mut f, 1), k(&mut f, 16));
-    let (dpi, c96, low, sign) = (call(&mut f, "ui_canvas_dpi", vec![cv]), k(&mut f, 96), k(&mut f, 0xffff), k(&mut f, 0x8000));
-    let y = bin(&mut f, BinOp::Shr, place, c16);
-    let at = [place, y].map(|v| {
-        let v = bin(&mut f, BinOp::And, v, low); // a signed 16-bit number
-        let v = bin(&mut f, BinOp::Xor, v, sign);
-        let v = bin(&mut f, BinOp::Sub, v, sign);
+    let (h, place, one) = (load(&mut f, cv, HWND), dword(&mut f, lp), k(&mut f, 1));
+    let (dpi, c96) = (call(&mut f, "ui_canvas_dpi", vec![cv]), k(&mut f, 96));
+    let at = [0, 16].map(|shift| {
+        let v = signed_word(&mut f, place, shift);
         call(&mut f, "ui_scale", vec![v, c96, dpi])
     });
     let (down, moving) = (is(&mut f, Cond::E, msg, WM_LBUTTONDOWN), is(&mut f, Cond::E, msg, WM_MOUSEMOVE));
@@ -1015,23 +1054,19 @@ fn ui_mouse() -> Func {
     f.finish()
 }
 
-/// The names on_key gets, in the groups ui_key tells apart; the text after `=` is the key code (VK_*).
+/// The names on_key gets with their key codes (VK_*): the ones that arrive even in a text, then the others.
 const EVERYWHERE: &[(&str, u8)] = &[("Escape", 0x1b), ("F1", 0x70), ("F2", 0x71), ("F3", 0x72), ("F4", 0x73), ("F5", 0x74), ("F6", 0x75),
     ("F7", 0x76), ("F8", 0x77), ("F9", 0x78), ("F10", 0x79), ("F11", 0x7a), ("F12", 0x7b)];
 const NOT_IN_TEXT: &[(&str, u8)] = &[("Left", 0x25), ("Up", 0x26), ("Right", 0x27), ("Down", 0x28), ("Home", 0x24), ("End", 0x23),
     ("PageUp", 0x21), ("PageDown", 0x22), ("Enter", 0x0d), ("Backspace", 0x08), ("Delete", 0x2e)];
-/// Then the digits and letters, which only have a name with Ctrl.
-const WITH_CTRL: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 /// Bytes from one name (an immortal str object) to the next.
 const NAME_STRIDE: i64 = 40;
 
 /// `ui_key_names`: the str objects. `ui_key_index`: for each key code its place there + 1, or 0.
 fn key_tables() -> (Vec<u8>, Vec<u8>) {
-    let letters: Vec<(String, u8)> = WITH_CTRL.bytes().map(|b| ((b as char).to_string(), b)).collect();
-    let all = EVERYWHERE.iter().chain(NOT_IN_TEXT).map(|&(n, vk)| (n, vk)).chain(letters.iter().map(|(n, vk)| (n.as_str(), *vk)));
     let (mut names, mut index) = (vec![], vec![0u8; 256]);
-    for (i, (name, vk)) in all.enumerate() {
-        index[vk as usize] = i as u8 + 1;
+    for (i, (name, vk)) in EVERYWHERE.iter().chain(NOT_IN_TEXT).enumerate() {
+        index[*vk as usize] = i as u8 + 1;
         names.extend(str_object(name));
         names.resize((i + 1) * NAME_STRIDE as usize, 0);
     }
@@ -1043,11 +1078,23 @@ fn str_object(s: &str) -> Vec<u8> {
     [&(-1i64).to_le_bytes()[..], &[0; 8], &(s.len() as i64).to_le_bytes(), s.as_bytes()].concat()
 }
 
+/// New str of the character with these UTF-16 units (a second one in the upper half).
+fn one_char(f: &mut FnBuilder, units: V) -> V {
+    let (eight, one) = (k(f, 8), k(f, 1));
+    let buf = call(f, "rt_mem_alloc", vec![eight]);
+    f.push(Store(buf, 0, units));
+    let pair = is(f, Cond::G, units, 0xffff);
+    let n = bin(f, BinOp::Add, pair, one);
+    let s = call(f, "ui_utf8", vec![buf, n]);
+    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    s
+}
+
 /// ui_key(win, msg) -> 1 when the message of the loop was a key that is used up here (Tab, Enter on a button or input,
 /// Ctrl+A in a text, and what on_key gets), 0 to go on with it.
 /// on_key: characters come from WM_CHAR, so the keyboard layout, dead keys and AltGr (Ctrl+Alt) are Windows' work; keys
-/// with a name from WM_KEYDOWN. Keys for a text go to it, except the ones of EVERYWHERE and Ctrl with a letter that is
-/// not one of its own. A list and a drop-down also use the keys themselves.
+/// with a name from WM_KEYDOWN. Keys for a text go to it, except the ones of EVERYWHERE and Ctrl with a character it
+/// has no use for. A list and a drop-down also use the keys themselves.
 fn ui_key() -> Func {
     let mut f = FnBuilder::new("ui_key", 2);
     let (win, msg) = (f.param(0), f.param(1));
@@ -1075,7 +1122,7 @@ fn ui_key() -> Func {
         }
         r
     };
-    let (text, button, lists) = (one_of(&mut f, kind, &[TEXTBOX, INPUT]), one_of(&mut f, kind, &[BUTTON, CHECKBOX]), one_of(&mut f, kind, &[LISTBOX, DROPDOWN]));
+    let (text, button, lists) = (one_of(&mut f, kind, &[TEXTBOX, INPUT]), is(&mut f, Cond::E, kind, BUTTON), one_of(&mut f, kind, &[LISTBOX, DROPDOWN]));
     let key_down = |f: &mut FnBuilder, vk: i64| {
         let (vk, high) = (k(f, vk), k(f, 0x8000));
         let s = user(f, "GetKeyState", vec![vk]); // a SHORT
@@ -1123,10 +1170,9 @@ fn ui_key() -> Func {
         f.push(Ret(Some(used)));
     };
 
-    let (character, named) = (f.block(), f.block());
+    let (character, named, low16) = (f.block(), f.block(), k(&mut f, 0xffff));
     f.push(Branch(chr, character, named));
     f.switch_to(character);
-    let low16 = k(&mut f, 0xffff);
     let c = bin(&mut f, BinOp::And, wp, low16);
     let (control, delete, space) = (is(&mut f, Cond::L, c, 0x20), is(&mut f, Cond::E, c, 0x7f), is(&mut f, Cond::E, c, 0x20));
     let press = bin(&mut f, BinOp::And, space, button); // Space presses the button when it goes up
@@ -1141,18 +1187,14 @@ fn ui_key() -> Func {
     f.push(Store(high, 0, c));
     f.push(Ret(Some(one)));
     f.switch_to(whole);
-    let (second_half, eight, c16) = (is(&mut f, Cond::E, half, 0xdc00), k(&mut f, 8), k(&mut f, 16));
-    let (units, n) = (f.vreg(), bin(&mut f, BinOp::Add, second_half, one));
+    let (second_half, c16, units) = (is(&mut f, Cond::E, half, 0xdc00), k(&mut f, 16), f.vreg());
     f.push(Copy(units, c));
     when(&mut f, second_half, |f| {
         let first = load(f, high, 0);
         let second = bin(f, BinOp::Shl, c, c16);
         f.push(Bin(BinOp::Or, units, first, second));
     });
-    let buf = call(&mut f, "rt_mem_alloc", vec![eight]);
-    f.push(Store(buf, 0, units));
-    let s = call(&mut f, "ui_utf8", vec![buf, n]);
-    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    let s = one_char(&mut f, units);
     fire(&mut f, cb, &[s]);
     finish(&mut f);
 
@@ -1165,8 +1207,8 @@ fn ui_key() -> Func {
     let system = bin(&mut f, BinOp::And, sys, with_alt);
     ret_when(&mut f, system, Some(zero));
     let enter = is(&mut f, Cond::E, wp, 0x0d);
-    let on = |f: &mut FnBuilder, kind_is: i64| { let hit = is(f, Cond::E, kind, kind_is); bin(f, BinOp::And, enter, hit) };
-    let (press, go, open) = (on(&mut f, BUTTON), on(&mut f, INPUT), on(&mut f, LISTBOX));
+    let (input, list) = (is(&mut f, Cond::E, kind, INPUT), is(&mut f, Cond::E, kind, LISTBOX));
+    let [press, go, open] = [button, input, list].map(|focus| bin(&mut f, BinOp::And, enter, focus));
     let (pressed, not_pressed) = (f.block(), f.block());
     f.push(Branch(press, pressed, not_pressed));
     f.switch_to(pressed);
@@ -1210,25 +1252,37 @@ fn ui_key() -> Func {
     let vk = bin(&mut f, BinOp::And, wp, c255);
     let at = bin(&mut f, BinOp::Add, table, vk);
     f.push(Load8(i, at, 0));
-    let unnamed = is(&mut f, Cond::E, i, 0);
-    let (anywhere, letter) = (is(&mut f, Cond::Le, i, EVERYWHERE.len() as i64), is(&mut f, Cond::G, i, (EVERYWHERE.len() + NOT_IN_TEXT.len()) as i64));
-    let no_ctrl = bin(&mut f, BinOp::Xor, ctrl, one);
-    let plain_letter = bin(&mut f, BinOp::And, letter, no_ctrl); // comes again as WM_CHAR
-    let not_letter = bin(&mut f, BinOp::Xor, letter, one);
-    let texts_own = bin(&mut f, BinOp::Or, own, not_letter);
-    let not_anywhere = bin(&mut f, BinOp::Xor, anywhere, one);
-    let texts_own = bin(&mut f, BinOp::And, texts_own, not_anywhere);
-    let texts_own = bin(&mut f, BinOp::And, texts_own, text);
-    let skip = bin(&mut f, BinOp::Or, unnamed, plain_letter);
-    let skip = bin(&mut f, BinOp::Or, skip, texts_own);
-    ret_when(&mut f, skip, Some(zero));
+    let anywhere = is(&mut f, Cond::B, i, EVERYWHERE.len() as i64 + 1);
+    let (named, character, go) = (f.block(), f.block(), f.block());
+    let name = f.vreg();
+    f.push(Branch(i, named, character));
+    f.switch_to(named);
+    let texts_own = cmp(&mut f, Cond::G, text, anywhere);
+    ret_when(&mut f, texts_own, Some(zero));
     let (names, stride) = (data(&mut f, "ui_key_names"), k(&mut f, NAME_STRIDE));
     let i = bin(&mut f, BinOp::Sub, i, one);
     let off = bin(&mut f, BinOp::Mul, i, stride);
-    let name = bin(&mut f, BinOp::Add, names, off);
+    f.push(Bin(BinOp::Add, name, names, off));
+    f.push(Jump(go));
+    // Without Ctrl it comes again as WM_CHAR. With Ctrl: what the key types without Shift, letters in upper case.
+    f.switch_to(character);
+    let to_char = k(&mut f, 2); // MAPVK_VK_TO_CHAR
+    let c = user(&mut f, "MapVirtualKeyW", vec![wp, to_char]);
+    let c = bin(&mut f, BinOp::And, c, low16);
+    let texts_own = bin(&mut f, BinOp::And, text, own);
+    let (no_ctrl, no_char) = (bin(&mut f, BinOp::Xor, ctrl, one), is(&mut f, Cond::L, c, 0x20)); // Shift, Tab ..
+    let skip = bin(&mut f, BinOp::Or, no_ctrl, no_char);
+    let skip = bin(&mut f, BinOp::Or, skip, texts_own);
+    ret_when(&mut f, skip, Some(zero));
+    let s = one_char(&mut f, c);
+    f.push(Copy(name, s));
+    f.push(Jump(go));
+    f.switch_to(go);
     when(&mut f, ctrl, |f| {
-        let pre = data(f, "ui_key_ctrl");
-        f.push(Call(Some(name), "rt_str_concat".into(), vec![pre, name]));
+        let (pre, base) = (data(f, "ui_key_ctrl"), f.vreg());
+        f.push(Copy(base, name));
+        f.push(Call(Some(name), "rt_str_concat".into(), vec![pre, base]));
+        f.push(Call(None, "rt_dec".into(), vec![base]));
     });
     fire(&mut f, cb, &[name]);
     finish(&mut f);
@@ -1262,7 +1316,7 @@ fn rt_ui_circle(name: &str, fill: bool) -> Func {
 }
 
 pub(super) fn add_widgets(m: &mut Module, threaded: bool) {
-    m.funcs.extend([ui_px(), ui_measure(), ui_add(), ui_layout(), ui_widget(), ui_set_label(), ui_selection(), ui_command(), ui_notified(),
+    m.funcs.extend([ui_px(), ui_measure(), ui_add(), ui_layout(), ui_widget(), ui_set_label(), ui_selection(), ui_command(), ui_mouse_on_selection(), ui_notified(),
         ui_call(), ui_dialog_owner(), ui_mouse(), ui_key(),
         rt_ui_box("rt_ui_row", ROW), rt_ui_box("rt_ui_column", COLUMN),
         rt_ui_labelled("rt_ui_label", LABEL, "ui_static_class", SS_LEFTNOWORDWRAP | SS_NOPREFIX),
@@ -1322,10 +1376,10 @@ mod tests {
             let len = names[at + 16] as usize;
             Some(String::from_utf8(names[at + 24..at + 24 + len].to_vec()).unwrap())
         };
-        for (vk, want) in [(0x1b, "Escape"), (0x70, "F1"), (0x79, "F10"), (0x7b, "F12"), (0x25, "Left"), (0x2e, "Delete"), (0x22, "PageDown"), (b'0', "0"), (b'S', "S"), (b'Z', "Z")] {
+        for (vk, want) in [(0x1b, "Escape"), (0x70, "F1"), (0x79, "F10"), (0x7b, "F12"), (0x25, "Left"), (0x2e, "Delete"), (0x22, "PageDown"), ] {
             assert_eq!(name(vk).as_deref(), Some(want));
         }
-        assert_eq!((name(0x20), name(0x09), name(0x10)), (None, None, None)); // Space is a character, Tab and Shift nothing
+        assert_eq!((name(0x20), name(0x09), name(b'A')), (None, None, None)); // characters, and Tab that moves the focus
         assert_eq!(names.len(), index.iter().filter(|&&i| i > 0).count() * NAME_STRIDE as usize);
     }
 

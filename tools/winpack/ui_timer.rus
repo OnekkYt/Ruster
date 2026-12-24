@@ -1,0 +1,59 @@
+use ui
+use fs
+use time
+
+# GUI self-test, built with --leak-check: win.every. Two timers, the first call not before its time, no calls piling up
+# while a handler is slow, a handler that starts another timer and makes widgets, closing in a handler stops them all.
+# Result in ui_timer.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_timer.txt", msg):
+        ok: return
+        err e: return
+
+fn main():
+    let win = ui.window("ui_timer", 400, 300)
+    let label = win.label("0")
+    let start = time.ticks()
+    var fast = 0
+    var slow = 0
+    var third = 0
+    var bad = ""
+    var closed = false
+    win.every(20, fn():
+        fast += 1
+        if closed:
+            bad = bad + "a timer ran after close(); "
+        label.set_text(fast.to_str())
+        if fast == 1:
+            time.sleep(300)         # 15 calls are missed: at most one of them may come late
+    )
+    win.every(200, fn():
+        slow += 1
+        let passed = time.ticks() - start
+        if slow == 1 and passed < 180:
+            bad = bad + "first call of the 200 ms timer after " + passed.to_str() + " ms; "
+        if slow == 2:
+            let row = win.row()
+            let input = row.input()
+            input.set_text("made in a timer")
+            win.every(10, fn():
+                third += 1
+                if third == 5 and input.text() != "made in a timer":
+                    bad = bad + "the new input lost its text; "
+            )
+        if slow >= 2 and third >= 5 and fast >= 5 and not closed:
+            let most = (time.ticks() - start) / 20 - 13
+            if fast > most:
+                bad = bad + fast.to_str() + " calls of the 20 ms timer, not at most " + most.to_str() + "; "
+            if label.text() != fast.to_str():
+                bad = bad + "label is " + label.text() + ", not " + fast.to_str() + "; "
+            closed = true
+            win.close()
+    )
+    win.run()
+    if not closed:
+        bad = bad + "run() returned too early; "
+    if bad == "":
+        report("ok")
+    else:
+        report(bad)

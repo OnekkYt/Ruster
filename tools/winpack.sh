@@ -45,9 +45,9 @@ for src in tests/programs/*.rus tests/programs/*/main.rus tests/panics/*.rus tes
 done
 add prog 1 "$mine/win_files.rus"
 add panic 30 "$mine/threads_fail_together.rus"
-for n in ui_click ui_reentry ui_text ui_canvas; do add ui 1 "$mine/$n.rus"; done
+for n in ui_click ui_reentry ui_text ui_canvas ui_layout ui_widgets ui_timer; do add ui 1 "$mine/$n.rus"; done
 add ui 10 "$mine/ui_threads.rus"
-for n in ui_closed ui_draw_outside ui_panic_in_click ui_panic_in_draw; do add uipanic 1 "$mine/$n.rus"; done
+for n in ui_closed ui_draw_outside ui_panic_in_click ui_panic_in_draw ui_closed_row ui_panic_select ui_panic_timer; do add uipanic 1 "$mine/$n.rus"; done
 add uipanic 5 "$mine/ui_panic_in_worker.rus"
 
 # What run.ps1 needs for its own tests: ruster.exe, sources for it, 100,000 lines of output.

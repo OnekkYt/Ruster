@@ -53,6 +53,7 @@ const FLEX_W: i32 = 80; // 1: shares the free width of a row
 const FLEX_H: i32 = 88; // 1: shares the free height of a column
 const NAT_W: i32 = 96; // the size it needs otherwise
 const NAT_H: i32 = 104;
+const ONE_LINE: i32 = 232; // 1: a widget with one line of text (see ui_layout)
 const HMENU: i32 = NAT_W; // of a menu
 const SHOWN: i32 = 144; // 0: an empty box or a menu: takes no space
 // by kind; boxes, the window included: what the layout adds up (see ui_layout)
@@ -65,6 +66,7 @@ const MAX_H: i32 = 192;
 const CUR: i32 = 200;
 const LEFT: i32 = 208;
 const SHARES: i32 = 216;
+const LINE_H: i32 = 224;
 // canvas
 const DC: i32 = 152;
 const PEN: i32 = 160;
@@ -73,7 +75,7 @@ const COLOR: i32 = 176;
 const POINT: i32 = 184; // the last mouse position it was told
 const SEL: i32 = 152; // list box and drop-down: the selection the program knows
 const QUIET: i32 = 152; // edits: 1 while set_text runs
-const WIDGET_SIZE: i64 = 224;
+const WIDGET_SIZE: i64 = 240;
 const NO_SELECTION: i64 = 0xffff_ffff;
 // kinds; up to ROW: boxes
 const COLUMN: i64 = 1; // the window too
