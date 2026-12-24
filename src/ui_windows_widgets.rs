@@ -310,7 +310,11 @@ pub(super) fn ui_layout() -> Func {
             let (any_w, any_h) = (cmp(f, Cond::Ne, ws, zero), cmp(f, Cond::Ne, hs, zero));
             let flex_w = pick(f, row, any_w, one);
             let shown = cmp(f, Cond::Ne, count, zero);
-            for (off, v) in [(NAT_W, width), (NAT_H, height), (FLEX_W, flex_w), (FLEX_H, any_h), (SHOWN, shown)] {
+            let line_h = load(f, w, LINE_H);
+            let all_lines = cmp(f, Cond::E, line_h, max_h);
+            let one_line = cmp(f, Cond::G, all_lines, any_h);
+            let one_line = bin(f, BinOp::And, one_line, row); // such a row lines up with the widgets around it
+            for (off, v) in [(NAT_W, width), (NAT_H, height), (FLEX_W, flex_w), (FLEX_H, any_h), (SHOWN, shown), (ONE_LINE, one_line)] {
                 f.push(Store(w, off, v));
             }
         });
@@ -609,6 +613,9 @@ fn rt_ui_dropdown() -> Func {
     let (parent, items, loc) = (f.param(0), f.param(1), f.param(2));
     let w = widget(&mut f, parent, DROPDOWN, "ui_combobox_class", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, (1, 0), loc);
     let (h, size, c32) = (load(&mut f, w, HWND), k(&mut f, RECT_SIZE), k(&mut f, 32));
+    // any size: it then takes the height that fits the font set after it was made
+    let (zero, some, flags) = (k(&mut f, 0), px(&mut f, DROP_HEIGHT), k(&mut f, SWP_NOZORDER | SWP_NOACTIVATE));
+    f.push(CallImport(None, USER32, "SetWindowPos", vec![h, zero, zero, zero, some, some, flags]));
     let r = call(&mut f, "rt_mem_alloc", vec![size]);
     f.push(CallImport(None, USER32, "GetWindowRect", vec![h, r]));
     let (left_top, right_bottom) = (load(&mut f, r, 0), load(&mut f, r, RECT_RIGHT));
