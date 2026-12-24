@@ -1,5 +1,5 @@
-//! `time`, `random` and `os` std modules: the checker signatures and the parts of their runtime that need no
-//! system call; the rest is `add_std_os` in os_linux.rs and os_windows.rs. Every function gets a trailing `loc`.
+//! `time`, `random`, `os` and `math` std modules: the checker signatures and the parts of their runtime that need no
+//! system call (those of `math` are in math.rs); the rest is `add_std_os` in os_linux.rs and os_windows.rs. Every function gets a trailing `loc`.
 use crate::ast::Program;
 use crate::codegen::Target;
 use crate::fs::result;
@@ -9,10 +9,13 @@ use crate::types::Type;
 use crate::x86::Cond;
 
 /// Newer than programs with a file `time.rus`: such a file is what `use time` means then (see `is_std`).
-pub const MODULES: &[&str] = &["time", "random", "os"];
+pub const MODULES: &[&str] = &["time", "random", "os", "math"];
 
 /// Every name `signature` knows, for typo suggestions.
-pub const FNS: &[&str] = &["time.now", "time.ticks", "time.sleep", "random.int", "random.float", "random.seed", "os.args", "os.exit", "os.env"];
+pub const FNS: &[&str] = &[
+    "time.now", "time.ticks", "time.sleep", "random.int", "random.float", "random.seed", "os.args", "os.exit", "os.env",
+    "math.pi", "math.sqrt", "math.pow", "math.exp", "math.ln", "math.log10", "math.sin", "math.cos", "math.tan", "math.asin", "math.acos", "math.atan", "math.atan2", "math.floor", "math.ceil", "math.round",
+];
 
 /// Parameter and result types of std function `name` (`time.now`, ...), if it is one.
 pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
@@ -27,6 +30,9 @@ pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
         "os.args" => (vec![], Type::List(Box::new(Str))),
         "os.exit" => (vec![Int], Void),
         "os.env" => (vec![Str], Type::Option(Box::new(Str))),
+        "math.pi" => (vec![], Float),
+        "math.pow" | "math.atan2" => (vec![Float, Float], Float),
+        m if m.starts_with("math.") && FNS.contains(&m) => (vec![Float], Float),
         _ => return None,
     })
 }
@@ -264,6 +270,7 @@ pub fn add_sys_runtime(m: &mut Module, prog: &Program, target: Target, threaded:
         Target::Linux => crate::os_linux::add_std_os(m),
         Target::Windows => crate::os_windows::add_std_os(m),
     }
+    if used("math") { crate::math::add_math_runtime(m); }
     if used("random") {
         m.funcs.extend([rt_random_next(), rt_random_int(), rt_random_float(), rt_random_seed()]);
         m.data.extend([("random_state".into(), 8), ("random_ready".into(), 8)]);

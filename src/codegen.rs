@@ -514,6 +514,7 @@ impl Emit<'_> {
             Inst::AddO(d, x, y, o) => self.alu(BinOp::Add, *d, *x, *y, Some(*o)),
             Inst::SubO(d, x, y, o) => self.alu(BinOp::Sub, *d, *x, *y, Some(*o)),
             Inst::MulO(d, x, y, o) => self.alu(BinOp::Mul, *d, *x, *y, Some(*o)),
+            Inst::MulHi(d, x, y) => { self.ld(Rax, *x); let y = self.reg(*y, Rcx); self.a.mul_wide(y); self.st(*d, Rdx) }
             Inst::NegO(d, x, o) => {
                 let r = self.dst_checked(*d);
                 self.ld(r, *x);
@@ -569,6 +570,7 @@ impl Emit<'_> {
                 self.a.cvtsi2sd(r, x);
                 self.stf(*d, r);
             }
+            Inst::FSqrt(d, x) => { let (x, r) = (self.xmm(*x, 1), self.dstf(*d)); self.a.sqrtsd(r, x); self.stf(*d, r) }
             Inst::FToInt(d, x, bad) => {
                 self.ld(Rax, *x);
                 self.a.movq_xr(0, Rax);

@@ -10,6 +10,7 @@ pub mod ir;
 pub mod lexer;
 pub mod lower;
 pub mod map;
+pub mod math;
 pub mod modules;
 pub mod opt;
 pub mod os_linux;

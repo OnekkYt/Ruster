@@ -1167,7 +1167,7 @@ fn rt_int_to_str(threaded: bool) -> Func {
     f.finish()
 }
 
-fn kf(f: &mut FnBuilder, x: f64) -> V { k(f, x.to_bits() as i64) }
+pub(crate) fn kf(f: &mut FnBuilder, x: f64) -> V { k(f, x.to_bits() as i64) }
 
 pub(crate) fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
     let v = f.vreg();

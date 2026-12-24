@@ -131,6 +131,8 @@ impl Asm {
     pub fn sar_ri(&mut self, r: Reg, n: u8) { self.ext(0xC1, 7, r); self.code.push(n) }
     /// rdx:rax = rax * r, signed
     pub fn imul_wide(&mut self, r: Reg) { self.ext(0xF7, 5, r) }
+    /// rdx:rax = rax * r, unsigned
+    pub fn mul_wide(&mut self, r: Reg) { self.ext(0xF7, 4, r) }
     pub fn store_i32(&mut self, base: Reg, disp: i32, v: i32) { self.mem(&[0xC7], 0, base, disp); self.b(&v.to_le_bytes()) }
     pub fn store32_i32(&mut self, base: Reg, disp: i32, v: i32) { self.mem32(&[0xC7], 0, base, disp); self.b(&v.to_le_bytes()) }
     pub fn store8_i8(&mut self, base: Reg, disp: i32, v: u8) { self.mem(&[0xC6], 0, base, disp); self.code.push(v) }
@@ -163,6 +165,7 @@ impl Asm {
     pub fn mulsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x59, d, s) }
     pub fn subsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x5C, d, s) }
     pub fn divsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x5E, d, s) }
+    pub fn sqrtsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x51, d, s) }
     pub fn ucomisd(&mut self, a: u8, b: u8) { self.sse(0x66, 0x2E, a, b) }
     pub fn cvtsi2sd(&mut self, x: u8, r: Reg) { self.code.push(0xF2); self.rr(&[0x0F, 0x2A], x, r as u8) }
     pub fn cvttsd2si(&mut self, r: Reg, x: u8) { self.code.push(0xF2); self.rr(&[0x0F, 0x2C], r as u8, x) }
@@ -306,6 +309,10 @@ mod tests {
         assert_eq!(enc(|a| a.movq_xr(5, R13)), h(&[0x66,0x49,0x0f,0x6e,0xed])); // movq xmm5,r13
         assert_eq!(enc(|a| a.movq_rx(R9, 4)), h(&[0x66,0x49,0x0f,0x7e,0xe1])); // movq r9,xmm4
         assert_eq!(enc(|a| a.divsd(5, 2)), h(&[0xf2,0x0f,0x5e,0xea])); // divsd xmm5,xmm2
+        assert_eq!(enc(|a| a.sqrtsd(5, 2)), h(&[0xf2,0x0f,0x51,0xea])); // sqrtsd xmm5,xmm2
+        assert_eq!(enc(|a| a.sqrtsd(0, 1)), h(&[0xf2,0x0f,0x51,0xc1])); // sqrtsd xmm0,xmm1
+        assert_eq!(enc(|a| a.mul_wide(R13)), h(&[0x49,0xf7,0xe5])); // mul r13
+        assert_eq!(enc(|a| a.mul_wide(Rcx)), h(&[0x48,0xf7,0xe1])); // mul rcx
         assert_eq!(enc(|a| a.ucomisd(3, 5)), h(&[0x66,0x0f,0x2e,0xdd])); // ucomisd xmm3,xmm5
         assert_eq!(enc(|a| a.mov32_rr(Rax, R12)), h(&[0x44,0x89,0xe0])); // mov eax,r12d
         assert_eq!(enc(|a| a.mov32_rr(R9, Rbx)), h(&[0x41,0x89,0xd9])); // mov r9d,ebx

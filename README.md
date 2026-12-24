@@ -166,13 +166,18 @@ value, and `x.to_str()` gives the same text as a `str`:
 | `random.seed(n: int)` | from here on the same numbers for the same `n`, on Windows and Linux |
 | `os.args() -> list[str]` | the arguments of the program, without its name |
 | `os.env(name) -> str?` | an environment variable, `none` if it is not set. Windows ignores upper and lower case in the name |
+| `math.pi()`, `math.sqrt(x)`, `math.pow(x, y)`, `math.exp(x)`, `math.ln(x)`, `math.log10(x)` | all of `math` takes and gives `float`. `ln` is the natural logarithm |
+| `math.sin(x)`, `math.cos(x)`, `math.tan(x)`, `math.asin(x)`, `math.acos(x)`, `math.atan(x)`, `math.atan2(y, x)` | angles in radians; `atan2` is the angle of the point (x, y) |
+| `math.floor(x)`, `math.ceil(x)`, `math.round(x)` | down, up, to the nearest (halves away from 0); add `.to_int()` for an `int` |
 | `os.exit(code: int)` | ends the program at once, all threads too; only the low 8 bits of `code` count (0 to 255). There is no `--leak-check` report then |
 
 - Without `random.seed` every run gets other numbers. Threads share one sequence, so a seeded one repeats only if a
   single thread draws. Do not use `random` for passwords or keys.
+- `math` gives the same digits on every computer, Windows or Linux, and is at most 0.55 units off in the last of the 16 digits.
+  What has no result, like `math.sqrt(-1.0)`, gives `nan`; too large ones give `inf`.
 - The compiler does not know that `os.exit` never returns: a function with a result still needs its `return`.
-- Without `use`, `time`, `random` and `os` are ordinary names. If the program's folder has a file `time.rus`,
-  `random.rus` or `os.rus`, `use` of that name means the file, not the std module (only inside that file itself, when it
+- Without `use`, `time`, `random`, `os` and `math` are ordinary names. If the program's folder has a file `time.rus`,
+  `random.rus`, `os.rus` or `math.rus`, `use` of that name means the file, not the std module (only inside that file itself, when it
   is the program, it means the std module). `fs`, `io` and `ui` always are the std modules.
 
 ## UI (Windows and Linux)

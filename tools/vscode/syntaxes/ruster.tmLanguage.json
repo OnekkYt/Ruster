@@ -80,7 +80,7 @@
         { "name": "variable.language.wildcard.ruster", "match": "_(?![A-Za-z0-9_])" },
         {
           "comment": "fs.read( and ui.Window",
-          "match": "(?<![.])(fs|io|ui|time|random|os)(\\.)(?:([A-Z][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\())",
+          "match": "(?<![.])(fs|io|ui|time|random|os|math)(\\.)(?:([A-Z][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\())",
           "captures": {
             "1": { "name": "support.module.ruster entity.name.namespace.ruster" },
             "2": { "name": "punctuation.accessor.ruster" },

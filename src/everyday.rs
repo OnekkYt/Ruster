@@ -756,6 +756,9 @@ pub fn add_rodata(m: &mut Module) {
     add("rt_str_replace", "msg_replace_empty", || lp(b"cannot replace an empty str"));
     add("rt_show_open", "show_dots", || crate::fs::str_object("..."));
     add("rt_fs_list", "fs_msg_notdir", || crate::fs::str_object(": not a directory"));
+    if m.funcs.iter().any(|f| ["rt_math_sin", "rt_math_cos", "rt_math_tan"].contains(&f.name.as_str())) {
+        m.rodata.push(("math_two_over_pi".into(), crate::math::two_over_pi()));
+    }
 }
 
 #[cfg(test)]

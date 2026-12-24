@@ -1,0 +1,3 @@
+# error: 'math' is not imported (add 'use math')
+fn main():
+    print(math.sqrt(2.0))

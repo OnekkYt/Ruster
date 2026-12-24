@@ -405,7 +405,7 @@ mod ir_tests {
                     let off = 8 * r.n(8) as i32;
                     let other = r.of(&blocks);
                     let fc = r.of(&[FCond::Eq, FCond::Ne, FCond::Lt, FCond::Le, FCond::Gt, FCond::Ge]);
-                    let i: Inst = match r.n(31) {
+                    let i: Inst = match r.n(33) {
                         0 => Copy(d, x),
                         1 => Const(d, r.of(&INTS)),
                         2..=6 => Bin(r.of(&[BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::And, BinOp::Or, BinOp::Xor, BinOp::Shl, BinOp::Shr]), d, x, y),
@@ -431,6 +431,8 @@ mod ir_tests {
                         18 => IntToF(d, x),
                         19 => FToInt(d, x, other),
                         20 => FNeg(d, x),
+                        31 => FSqrt(d, x),
+                        32 => MulHi(d, x, y),
                         21 => if off > 40 { Load32(d, mem, off + 4) } else if off > 24 { Load8(d, mem, off + 3) } else { Load(d, mem, off) },
                         22 => if off > 40 { Store32(mem, off, x) } else if off > 24 { Store8(mem, off + 1, x) } else { Store(mem, off, x) },
                         23 => match r.n(4) {
@@ -4697,4 +4699,25 @@ fn examples_build_and_run() {
     assert_eq!(run("text.txt"), (Some(0), want.into(), String::new()));
     assert_eq!(run("none.txt"), (Some(1), "That did not work: none.txt: file not found\n".into(), String::new()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Functions of `math` that other languages have: `sinh` is no typo of `sin`. And a file math.rus is what `use math` means.
+#[test]
+fn math_names() {
+    for (body, want) in [
+        ("math.sinh(1.0)", "4:11: error: unknown function 'math.sinh' (did you mean 'math.sin'?)"),
+        ("math.sqr(2.0)", "4:11: error: unknown function 'math.sqr' (did you mean 'math.sqrt'?)"),
+        ("math.cot(2.0)", "4:11: error: unknown function 'math.cot' (did you mean 'math.cos'?)"),
+        ("math.log(2.0)", "4:11: error: unknown function 'math.log' (write 'math.ln(x)' or 'math.log10(x)')"),
+        ("math.abs(2.0)", "4:11: error: unknown function 'math.abs' (write 'abs(x)')"),
+        ("math.PI", "4:11: error: unknown name 'math.PI' (it is a function: write 'math.pi()')"),
+        ("math.sin", "4:11: error: unknown name 'math.sin' (it is a function: write 'math.sin(...)')"),
+        ("math.sin(1)", "4:20: error: expected float, found int"),
+    ] {
+        let src = format!("use autofix\nuse math\nfn main():\n    print({body})\n");
+        let (code, err, _) = build_files("math_names", &[("main.rus", &src)]);
+        assert!(code == 1 && err.ends_with(&format!("main.rus:{want}\n")), "{body}: {err}");
+    }
+    let own = ("math.rus", "fn sin(x: int) -> str:\n    return \"mine\"\n");
+    assert_eq!(project_output("ownmath", "main.rus", &[("main.rus", "use math\n\nfn main():\n    print(math.sin(1))\n"), own]).as_deref(), Ok("mine\n"));
 }

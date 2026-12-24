@@ -53,7 +53,7 @@ of a program that fails while running. A test of the compiler builds every one o
 28. If a child points to its parent, that field must be `weak parent: Node`, or the memory is never freed.
 29. `s.len()`, `slice` and `find` count bytes, not characters: `"ż".len()` is 2. `for c in s:` gives whole characters, `slice` can cut
     one in half.
-30. Tools must be imported: `use fs`, `use io`, `use time`, `use random`, `use os`, `use ui`. There is no `math`, `json`, `re`, `http` or package manager.
+30. Tools must be imported: `use fs`, `use io`, `use time`, `use random`, `use os`, `use math`, `use ui`. There is no `json`, `re`, `http` or package manager.
 
 ## 2. First programs
 
@@ -394,6 +394,7 @@ fn main():
 | `(a, b)` as a result, `a, b = b, a` | a `struct`; `let t = a`, `a = b`, `b = t` |
 | `{1, 2}` (set) | `map[int, bool]` |
 | `global x` | pass a struct that holds the state |
+| `math.sqrt(x)`, `x ** y`, `math.log(x)`, `round(x)`, `math.floor(x)` | with `use math`: the same, `math.pow(x, y)` (floats), `math.ln(x)`, `math.round(x).to_int()`, `math.floor(x).to_int()` |
 | `print(x, end="")` | collect parts in a `list[str]`, print the `join` |
 
 | Rust | Ruster |
@@ -444,37 +445,13 @@ fn money(cents: int) -> str:                     # 1005 -> 10.05
 
 fn mod(a: int, b: int) -> int: return (a % b + b) % b                            # like Python's % for b > 0
 
-fn power(x: float, n: int) -> float:             # n >= 0
-    var out = 1.0
-    for i in 0..n: out *= x
-    return out
-
-fn sin(x: float) -> float:                       # radians; cos(x) is sin(x + pi / 2.0)
-    let turn = 6.283185307179586
-    let a = x - (x / turn).to_int().to_float() * turn
-    var term = a
-    var out = a
-    for i in 1..20:
-        let k = (2 * i).to_float()
-        term *= -a * a / (k * (k + 1.0))
-        out += term
-    return out
-
-fn sqrt(x: float) -> float:
-    if x <= 0.0: return 0.0
-    var r = max(x, 1.0)
-    while true:
-        let next = (r + x / r) / 2.0
-        if next >= r: return r
-        r = next
-
 fn main():
     print(index_of(["a", "b"], "b").unwrap(), words(" two  words ").len(), repeat("-", 5), pad_left("42", 5))
     # -> 1 2 -----    42
-    print(letter_number("c").unwrap(), is_digit("7"), mod(-1, 5), sqrt(2.0))
-    # -> 2 true 4 1.4142135623731
-    print(power(1.5, 3), abs(sin(3.141592653589793 / 6.0) - 0.5) < 1e-9, letter_number("") == none, money(1005))
-    # -> 3.375 true true 10.05
+    print(letter_number("c").unwrap(), is_digit("7"), mod(-1, 5))
+    # -> 2 true 4
+    print(letter_number("") == none, money(1005))
+    # -> true 10.05
 ```
 
 Text that grows in a loop is faster as a `list[str]` with one `join` at the end than with `+=`.
@@ -984,8 +961,7 @@ stock["bag"] += 1                      # -> panic: key not found
 ```
 
 `int` also has `to_float()`, `float` has `to_int()`, optionals and results have `unwrap()`. No other methods.
-There is no `round`: `(x + 0.5).to_int()` for positive `x`; two decimals: `(x * 100.0 + 0.5).to_int().to_float() / 100.0`. No `sqrt`, `pow`, `sin`: copy the
-helpers of section 9.
+`round`, `sqrt`, `pow`, `sin` and the like are in `math` (section 13); two decimals: `math.round(x * 100.0) / 100.0`.
 
 ## 13. Modules of the standard library
 
@@ -1008,6 +984,14 @@ Each needs its `use` line at the top of the file.
 | `random.seed(n: int)` | from here on the same numbers in every run |
 | `os.args() -> list[str]` | arguments of the program, without its name |
 | `os.env(name: str) -> str?` | environment variable |
+| `math.pi() -> float` | 3.141592653589793 |
+| `math.sqrt(x: float) -> float`, `math.exp(x: float) -> float` | square root; e to the power of `x` |
+| `math.pow(x: float, y: float) -> float` | `x` to the power of `y`; a negative `x` needs a whole `y`, else `nan` |
+| `math.ln(x: float) -> float`, `math.log10(x: float) -> float` | natural and decimal logarithm; `-inf` for 0, `nan` below |
+| `math.sin(x: float) -> float`, `math.cos(x: float) -> float`, `math.tan(x: float) -> float` | angles are in radians: `degrees * math.pi() / 180.0` |
+| `math.asin(x: float) -> float`, `math.acos(x: float) -> float`, `math.atan(x: float) -> float` | the inverse functions; `asin` and `acos` give `nan` outside of -1 to 1 |
+| `math.atan2(y: float, x: float) -> float` | the angle of the point (x, y), from -pi to pi; **y comes first** |
+| `math.floor(x: float) -> float`, `math.ceil(x: float) -> float`, `math.round(x: float) -> float` | the whole number below, above, nearest (halves away from 0); still a `float`: `math.round(x).to_int()` |
 | `os.exit(code: int)` | ends the program at once with a code from 0 to 255; the compiler still wants a `return` after it |
 
 Folders cannot be made or removed; there is no network, no other programs, no dates. Paths are relative to the current folder; use `/`, which works on

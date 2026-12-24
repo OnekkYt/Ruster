@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Std modules: no file; the checker provides their functions. A file replaces those of `sys::MODULES`.
-pub const STD: &[&str] = &["fs", "io", "ui", "time", "random", "os"];
+pub const STD: &[&str] = &["fs", "io", "ui", "time", "random", "os", "math"];
 
 /// A failed `load`: the file names and fixes found so far, the index of the file with the error, and the error.
 pub type LoadError = (Vec<String>, Vec<Fix>, usize, CompileError);

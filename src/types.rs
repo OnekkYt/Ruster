@@ -631,6 +631,10 @@ impl<'a> C<'a> {
     /// and an enum if `base` is `Some(true)`.
     fn unknown_name<T>(&self, e: &Expr, n: &String, expect: Option<&Type>, base: Option<bool>) -> R<T> {
         let mut pool = vec![];
+        if let Some((ps, _)) = crate::sys::signature(&n.to_lowercase()).filter(|_| crate::sys::is_std(self.prog, &n.to_lowercase())) {
+            let args = if ps.is_empty() { "" } else { "..." };
+            return err(e.line, e.col, format!("unknown name '{n}' (it is a function: write '{}({args})')", n.to_lowercase()));
+        }
         if !n.contains('.') {
             pool = self.locals(|_, _| true);
             let want = expect.map(payload).map(payload);

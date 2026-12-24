@@ -25,6 +25,8 @@ pub enum Inst {
     AddO(V, V, V, BlockId),
     SubO(V, V, V, BlockId),
     MulO(V, V, V, BlockId),
+    /// dst = the high 64 bits of a * b, unsigned
+    MulHi(V, V, V),
     NegO(V, V, BlockId),
     /// raw idiv; lowering guarantees safe operands
     Div(V, V, V),
@@ -35,6 +37,8 @@ pub enum Inst {
     FBin(FOp, V, V, V),
     FCmp(FCond, V, V, V),
     IntToF(V, V),
+    /// dst = the square root of src
+    FSqrt(V, V),
     /// dst, src, block to jump to when src is NaN or outside [-2^63, 2^63)
     FToInt(V, V, BlockId),
     /// flips the sign bit
@@ -85,9 +89,9 @@ pub enum Inst {
 macro_rules! visit_uses { ($inst:expr, $f:expr, $iter:ident) => {
     match $inst {
         Const(..) | TlsFs0(_) | AddrFunc(..) | AddrData(..) | Jump(_) | Ret(None) | Trap => {}
-        Copy(_, x) | NegO(_, x, _) | IntToF(_, x) | FToInt(_, x, _) | FNeg(_, x) | Branch(x, ..) | Ret(Some(x)) => $f(x),
+        Copy(_, x) | NegO(_, x, _) | IntToF(_, x) | FSqrt(_, x) | FToInt(_, x, _) | FNeg(_, x) | Branch(x, ..) | Ret(Some(x)) => $f(x),
         Load(_, b, _) | Load32(_, b, _) | Load8(_, b, _) => $f(b),
-        Bin(_, _, x, y) | AddO(_, x, y, _) | SubO(_, x, y, _) | MulO(_, x, y, _) | Div(_, x, y) | Rem(_, x, y)
+        Bin(_, _, x, y) | AddO(_, x, y, _) | SubO(_, x, y, _) | MulO(_, x, y, _) | MulHi(_, x, y) | Div(_, x, y) | Rem(_, x, y)
         | Cmp(_, _, x, y) | FBin(_, _, x, y) | FCmp(_, _, x, y) | Store(x, _, y) | Store32(x, _, y) | Store8(x, _, y)
         | AtomicAdd64(_, x, y) | AtomicAdd32(_, x, y) | AtomicXchg32(_, x, y) => { $f(x); $f(y) }
         AtomicCas32(_, x, y, z) => { $f(x); $f(y); $f(z) }
@@ -99,8 +103,8 @@ macro_rules! visit_uses { ($inst:expr, $f:expr, $iter:ident) => {
 } }
 macro_rules! visit_def { ($inst:expr) => {
     match $inst {
-        Const(d, _) | Copy(d, _) | Bin(_, d, ..) | AddO(d, ..) | SubO(d, ..) | MulO(d, ..) | NegO(d, ..) | Div(d, ..)
-        | Rem(d, ..) | Cmp(_, d, ..) | FBin(_, d, ..) | FCmp(_, d, ..) | IntToF(d, _) | FToInt(d, ..) | FNeg(d, _)
+        Const(d, _) | Copy(d, _) | Bin(_, d, ..) | AddO(d, ..) | SubO(d, ..) | MulO(d, ..) | MulHi(d, ..) | NegO(d, ..) | Div(d, ..)
+        | Rem(d, ..) | Cmp(_, d, ..) | FBin(_, d, ..) | FCmp(_, d, ..) | IntToF(d, _) | FSqrt(d, _) | FToInt(d, ..) | FNeg(d, _)
         | Load(d, ..) | Load32(d, ..) | Load8(d, ..) | AtomicAdd64(d, ..) | AtomicAdd32(d, ..) | AtomicCas32(d, ..)
         | AtomicXchg32(d, ..) | TlsFs0(d) | LinuxClone(d, ..) | AddrFunc(d, _) | Syscall(d, _) | AddrData(d, _) => Some(d),
         Call(d, ..) | CallInd(d, ..) | CallImport(d, ..) | CallSysV(d, ..) => d.into(),

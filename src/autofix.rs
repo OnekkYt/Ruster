@@ -77,6 +77,13 @@ pub const CALL_HINTS: &[(&str, &str)] = &[
     ("float", "'x.to_float()'"),
     ("sorted", "'xs.sort()', which sorts the list itself"),
     ("reversed", "'xs.reverse()', which turns the list itself around"),
+    ("math.log", "'math.ln(x)' or 'math.log10(x)'"),
+    ("math.log2", "'math.ln(x) / math.ln(2.0)'"),
+    ("math.abs", "'abs(x)'"),
+    ("math.fabs", "'abs(x)'"),
+    ("math.min", "'min(a, b)'"),
+    ("math.max", "'max(a, b)'"),
+    ("math.trunc", "'x.to_int()'"),
 ];
 
 pub const TYPE_ALIASES: &[(&str, &str)] = &[
@@ -163,6 +170,7 @@ const OTHER_MEANING: &[&str] = &[
     "splice", "substr", "Substring", "top", "rfind", "clone", "cloned", "closed", "check", "weight", "right", "set", // methods
     "sorted", "reversed", "reserve", "lstrip", "rstrip", "ltrim", "rtrim", "triml", "trimr", "sorted_by", "sortedBy", "revert", "isupper", "islower", "is_upper", "is_lower", "isUpperCase", "isLowerCase",
     "eprint", "eprintln", "sprint", "sprintf", "perror", "paint", "point", "front", "prime", "min", "max", "abs", "sum", // functions
+    "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "sind", "cosd", "tand", "sec", "csc", "cot", "sign", "sqr", "cbrt", "log1p", "expm1", // of math
     "catch", "retry", // statements
 ];
 

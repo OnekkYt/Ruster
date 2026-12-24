@@ -227,7 +227,7 @@ fn assign(f: &mut Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], sav
             i.uses(|v| weight[v as usize] += w);
             if let Some(d) = i.def() { weight[d as usize] += w; }
             match i {
-                Inst::FBin(..) | Inst::FCmp(..) | Inst::IntToF(..) => {
+                Inst::FBin(..) | Inst::FCmp(..) | Inst::IntToF(..) | Inst::FSqrt(..) => {
                     if !matches!(i, Inst::IntToF(..)) { i.uses(|v| float[v as usize] = true); }
                     if !matches!(i, Inst::FCmp(..)) { float[i.def().unwrap() as usize] = true; }
                 }
@@ -464,7 +464,7 @@ fn fold(f: &mut Func) -> (Vec<Loc>, Vec<u32>) {
     for &b in live.iter().rev() {
         let mut kept = vec![];
         for i in std::mem::take(&mut f.blocks[b as usize]).into_iter().rev() {
-            let pure = matches!(i, Const(..) | Copy(..) | Bin(..) | Cmp(..) | FBin(..) | FCmp(..) | IntToF(..) | FNeg(..) | AddrFunc(..) | AddrData(..));
+            let pure = matches!(i, Const(..) | Copy(..) | Bin(..) | Cmp(..) | FBin(..) | FCmp(..) | IntToF(..) | FSqrt(..) | MulHi(..) | FNeg(..) | AddrFunc(..) | AddrData(..));
             match i.def() {
                 Some(d) if pure && (uses[d as usize] == 0 || matches!(loc[d as usize], Loc::Imm(_))) => i.uses(|v| uses[v as usize] -= 1),
                 _ => kept.push(i),
