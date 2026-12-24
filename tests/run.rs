@@ -2221,12 +2221,12 @@ mod pe_tests {
             for p in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "exe")) {
                 let name = p.file_stem().unwrap().to_str().unwrap();
                 println!("{name}"); // shown if the walk fails
-                let gui = name.starts_with("ui_") || name == "notes_window" || name == "canvas_demo";
+                let gui = name.starts_with("ui_") || ["notes_window", "canvas_demo", "widgets_demo"].contains(&name);
                 assert_eq!(parse(std::fs::read(&p).unwrap()).subsystem, if gui { 2 } else { 3 }, "{name}: subsystem");
                 exes += 1;
             }
         }
-        assert_eq!(exes, rows.len() + 5, "programs outside tests.csv: big_output, count_input and three by hand");
+        assert_eq!(exes, rows.len() + 6, "programs outside tests.csv: big_output, count_input and four by hand");
     }
 }
 
