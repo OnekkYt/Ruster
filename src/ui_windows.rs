@@ -667,8 +667,9 @@ fn rt_ui_click() -> Func {
     f.finish()
 }
 
-/// rt_ui_text / rt_ui_input_text / rt_ui_label_text(tb, loc) -> the control's text as UTF-8 with `\n` line endings.
-fn rt_ui_text(name: &str) -> Func {
+/// rt_ui_text / rt_ui_input_text / rt_ui_label_text(tb, loc) -> the control's text as UTF-8, of a text box (`crlf`) with
+/// `\n` line endings.
+fn rt_ui_text(name: &str, crlf: bool) -> Func {
     let mut f = FnBuilder::new(name, 2);
     let (tb, loc) = (f.param(0), f.param(1));
     f.push(Call(None, "ui_check_open".into(), vec![tb, loc]));
@@ -682,7 +683,9 @@ fn rt_ui_text(name: &str) -> Func {
     let got = dword(&mut f, got);
     let s = call(&mut f, "ui_utf8", vec![w, got]);
     f.push(Call(None, "rt_mem_free".into(), vec![w]));
-    f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
+    if crlf {
+        f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
+    }
     f.push(Ret(Some(s)));
     f.finish()
 }
@@ -1185,7 +1188,7 @@ fn ui_wndproc() -> Func {
 pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
     m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
         ui_drop_quit(), ui_wstr(), ui_utf8(), ui_panic_box(threaded), ui_final_box(), ui_oom_box(), ui_leak_box(threaded), ui_wndproc(),
-        ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text"), rt_ui_text("rt_ui_input_text"), rt_ui_text("rt_ui_label_text"),
+        ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text", true), rt_ui_text("rt_ui_input_text", false), rt_ui_text("rt_ui_label_text", false),
         rt_ui_set_text("rt_ui_set_text", 1), rt_ui_set_text("rt_ui_input_set_text", 0), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
         rt_ui_extent("rt_ui_width", 0), rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(),
         rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);

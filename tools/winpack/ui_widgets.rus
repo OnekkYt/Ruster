@@ -51,11 +51,11 @@ fn main():
     )
 
     bad = bad + same("label", label.text(), "first")
-    for t in ["Zażółć 😀", "", "two\nlines", "a_b & c"]:
+    for t in ["Zażółć 😀", "", "two\nlines", "a\r\nb", "a_b & c"]:
         label.set_text(t)
         bad = bad + same("label", label.text(), t)
     bad = bad + same("new input", input.text(), "")
-    for t in ["Zażółć 😀", "", "a_b & c", "same", "same"]:
+    for t in ["Zażółć 😀", "", "a\r\nb", "a_b & c", "same", "same"]:
         input.set_text(t)
         bad = bad + same("input", input.text(), t)
     bad = bad + same("new checkbox", check.checked().to_str(), "false")
