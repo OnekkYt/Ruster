@@ -26,6 +26,7 @@ const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: i64 = 600;
 const PANGO_ELLIPSIZE_END: i64 = 3;
 const G_TYPE_STRING: i64 = 16 << 2;
 const G_PRIORITY_DEFAULT_IDLE: i64 = 200;
+const G_PRIORITY_HIGH: i64 = -100;
 const GDK_BUTTON_PRESS: i64 = 4;
 const GDK_CONTROL_MASK: i64 = 1 << 2;
 const GDK_MOD1_MASK: i64 = 1 << 3; // Alt
@@ -76,7 +77,7 @@ fn add_quiet(f: &mut FnBuilder, step: i64) {
 }
 
 /// Runs `body`, which changes a widget, with its signals ignored.
-fn quietly(f: &mut FnBuilder, body: impl FnOnce(&mut FnBuilder)) {
+pub(crate) fn quietly(f: &mut FnBuilder, body: impl FnOnce(&mut FnBuilder)) {
     add_quiet(f, 1);
     body(f);
     add_quiet(f, -1);
@@ -513,6 +514,35 @@ fn ui_timer_cb() -> Func {
     callback(f, Some(one))
 }
 
+/// ui_text_changed_cb(buffer, w) (Abi::SysV): on_change of a text box runs from the main loop, before the next key:
+/// GTK goes on with the buffer after this signal, so the handler may not change it here. Typing over a selection sends two.
+fn ui_text_changed_cb() -> Func {
+    let (mut f, p) = func("ui_text_changed_cb", 2);
+    let (w, quiet) = (p[1], data(&mut f, "ui_quiet"));
+    let (quiet, pending, plan, done) = (load(&mut f, quiet, 0), load(&mut f, w, SOURCE), f.block(), f.block());
+    let (skip, closed) = (bin(&mut f, BinOp::Or, quiet, pending), load(&mut f, w, CLOSED));
+    let skip = bin(&mut f, BinOp::Or, skip, closed);
+    f.push(Branch(skip, done, plan));
+    f.switch_to(plan);
+    let (prio, cb, zero) = (k(&mut f, G_PRIORITY_HIGH), f.vreg(), k(&mut f, 0));
+    f.push(AddrFunc(cb, "ui_text_idle_cb".into()));
+    let id = sysv(&mut f, GLIB, "g_idle_add_full", vec![prio, cb, w, zero]);
+    let id = u32_mask(&mut f, id);
+    f.push(Store(w, SOURCE, id)); // ui_on_destroy removes it
+    f.push(Jump(done));
+    f.switch_to(done);
+    callback(f, None)
+}
+
+/// ui_text_idle_cb(w) -> FALSE (Abi::SysV). w may be gone after the handler.
+fn ui_text_idle_cb() -> Func {
+    let (mut f, p) = func("ui_text_idle_cb", 1);
+    let zero = k(&mut f, 0);
+    f.push(Store(p[0], SOURCE, zero));
+    f.push(Call(None, "ui_first_handler".into(), vec![p[0]]));
+    callback(f, Some(zero))
+}
+
 /// ui_dialog_parent(loc) -> GtkWindow* of the open window or 0; starts GTK if nothing did.
 fn ui_dialog_parent() -> Func {
     let (mut f, p) = func("ui_dialog_parent", 1);
@@ -876,7 +906,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_box("rt_ui_row", GTK_ORIENTATION_HORIZONTAL), rt_ui_box("rt_ui_column", GTK_ORIENTATION_VERTICAL),
         rt_ui_label(), text_getter("rt_ui_label_text", "gtk_label_get_text"), ui_label_height(), rt_ui_label_set_text(),
         rt_ui_input(), text_getter("rt_ui_input_text", "gtk_entry_get_text"), rt_ui_input_set_text(),
-        set_handler("rt_ui_input_on_change", HANDLER), set_handler("rt_ui_input_on_enter", HANDLER2),
+        set_handler("rt_ui_input_on_change", HANDLER), set_handler("rt_ui_textbox_on_change", HANDLER), set_handler("rt_ui_input_on_enter", HANDLER2),
         rt_ui_checkbox(), rt_ui_checked(), bool_setter("rt_ui_set_checked", "gtk_toggle_button_set_active"),
         set_handler("rt_ui_check_on_change", HANDLER),
         text_setter("rt_ui_button_set_text", "gtk_button_set_label"), bool_setter("rt_ui_set_enabled", "gtk_widget_set_sensitive"),
@@ -884,7 +914,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         set_handler("rt_ui_list_on_select", HANDLER), set_handler("rt_ui_list_on_open", HANDLER2),
         rt_ui_dropdown(), rt_ui_drop_set_items(), rt_ui_drop_selected(), rt_ui_drop_select(),
         set_handler("rt_ui_drop_on_select", HANDLER),
-        rt_ui_menu(), rt_ui_menu_item(), rt_ui_menu_separator(), rt_ui_every(), ui_timer_cb(),
+        rt_ui_menu(), rt_ui_menu_item(), rt_ui_menu_separator(), rt_ui_every(), ui_timer_cb(), ui_text_changed_cb(), ui_text_idle_cb(),
         ui_dialog_parent(), ui_message(),
         rt_ui_message("rt_ui_alert", threaded, GTK_MESSAGE_INFO, GTK_BUTTONS_OK),
         rt_ui_message("rt_ui_ask", threaded, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO),
@@ -893,7 +923,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         set_handler("rt_ui_on_drag", HANDLER3),
         ui_mouse_cb("ui_press_cb", HANDLER2, true), ui_mouse_cb("ui_drag_cb", HANDLER3, false),
         rt_ui_circle("rt_ui_circle", false), rt_ui_circle("rt_ui_fill_circle", true),
-        rt_ui_on_key(), ui_key_name(), ui_key_cb(),
+        rt_ui_on_key(), ui_key_name(), ui_key_cb(), set_handler("rt_ui_on_close", ON_CLOSE),
     ]);
     m.rodata.push(("msg_ui_timer".into(), lp(b"timer needs at least 1 ms")));
     for (n, s) in [
@@ -901,7 +931,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         ("ui_fmt_s", b"%s\0"), ("ui_empty", b"\0"), ("ui_css_list", b"* { -GtkComboBox-appears-as-list: 1; }\0"), ("ui_prop_text", b"text\0"), ("ui_prop_ellipsize", b"ellipsize\0"),
         ("ui_prop_one_line", b"truncate-multiline\0"), ("ui_sig_changed", b"changed\0"), ("ui_sig_activate", b"activate\0"),
         ("ui_sig_toggled", b"toggled\0"), ("ui_sig_row_activated", b"row-activated\0"), ("ui_sig_press", b"button-press-event\0"),
-        ("ui_sig_motion", b"motion-notify-event\0"), ("ui_sig_key", b"key-press-event\0"), ("ui_sig_grab_focus", b"grab-focus\0"),
+        ("ui_sig_motion", b"motion-notify-event\0"), ("ui_sig_key", b"key-press-event\0"), ("ui_sig_delete", b"delete-event\0"), ("ui_sig_grab_focus", b"grab-focus\0"),
     ] {
         m.rodata.push((n.into(), s.to_vec()));
     }

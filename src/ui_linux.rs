@@ -3,10 +3,11 @@
 //! milestone 9 are in `ui_linux_widgets.rs`.
 //! Window object (`ui_window_drop`): [16] GtkWindow*, [24] closed, [32] children list (owned),
 //! [40] GtkBox*, [48] the widget that gets the first focus (non-owning), [56] close_pending, [64] GtkBox* around the menu bar and [40],
-//! [72] GtkMenuBar* or 0, [80] on_key closure (owned).
+//! [72] GtkMenuBar* or 0, [80] on_key closure (owned), [88] on_close closure (owned), [96] 1 while that runs.
 //! Widget object (`ui_widget_drop`; also a box, a menu, a menu item and a timer; all are in the window's children list):
 //! [16] GObject*, [24] closed, [32] handler closure (owned), [40] by kind: cairo_t* of a canvas while draw runs, GtkBox*
-//! of a box, last selected index of a list box; [48], [56] more handler closures (owned), [64] GSource id of a timer.
+//! of a box, last selected index of a list box; [48], [56] more handler closures (owned), [64] GSource id of a timer or of a
+//! text box that is about to run its on_change.
 //! Layout: every box is a GtkBox; the children that share its free space have the same size through a GtkSizeGroup
 //! (GtkBox alone would share only what is left over beyond their natural sizes), and are expanded by GTK's
 //! hexpand/vexpand, which spreads from a widget to the boxes around it.
@@ -31,7 +32,9 @@ const CLOSE_PENDING: i32 = 56;
 pub(crate) const OUTER: i32 = 64;
 pub(crate) const MENU_BAR: i32 = 72;
 pub(crate) const ON_KEY: i32 = 80;
-const WINDOW_SIZE: i64 = 88;
+pub(crate) const ON_CLOSE: i32 = 88;
+const CLOSING: i32 = 96;
+const WINDOW_SIZE: i64 = 104;
 
 // Widget object fields (GTK_WIDGET and CLOSED match Window; BOX of a box too)
 pub(crate) const HANDLER: i32 = 32;
@@ -247,6 +250,8 @@ fn rt_ui_window(threaded: bool) -> Func {
         (OUTER, outer),
         (MENU_BAR, zero),
         (ON_KEY, zero),
+        (ON_CLOSE, zero),
+        (CLOSING, zero),
     ] {
         f.push(Store(win, off, v));
     }
@@ -254,6 +259,7 @@ fn rt_ui_window(threaded: bool) -> Func {
     f.push(Store(cur, 0, win));
 
     connect(&mut f, gw, "ui_sig_destroy", "ui_on_destroy", win);
+    connect(&mut f, gw, "ui_sig_delete", "ui_delete_cb", win);
     f.push(Ret(Some(win)));
     f.finish()
 }
@@ -317,9 +323,11 @@ fn ui_on_destroy() -> Func {
         f.push(Jump(next));
         f.switch_to(next);
     });
-    let key = load(&mut f, win, ON_KEY);
-    f.push(Store(win, ON_KEY, zero));
-    f.push(Call(None, "rt_dec".into(), vec![key]));
+    for slot in [ON_KEY, ON_CLOSE] {
+        let cb = load(&mut f, win, slot);
+        f.push(Store(win, slot, zero));
+        f.push(Call(None, "rt_dec".into(), vec![cb]));
+    }
     f.push(Call(None, "rt_dec".into(), vec![kids]));
 
     // A message dialog goes with its window by itself, a file dialog does not.
@@ -435,10 +443,28 @@ fn rt_ui_run() -> Func {
     f.finish()
 }
 
-/// ui_destroy_window(win): takes back an open menu first, GTK complains when it loses its window.
-fn ui_destroy_window() -> Func {
-    let mut f = FnBuilder::new("ui_destroy_window", 1);
-    let win = f.param(0);
+/// ui_try_close(win): destroys the (open) window unless on_close says no or is running already. Takes back an open menu
+/// first, GTK complains when it loses its window.
+fn ui_try_close() -> Func {
+    let mut f = FnBuilder::new("ui_try_close", 1);
+    let (win, zero, one) = (f.param(0), k(&mut f, 0), k(&mut f, 1));
+    let (idle, ask, close, done) = (f.block(), f.block(), f.block(), f.block());
+    let running = load(&mut f, win, CLOSING);
+    f.push(Branch(running, done, idle));
+    f.switch_to(idle);
+    f.push(Call(None, "rt_inc".into(), vec![win]));
+    let (cb, keep) = (load(&mut f, win, ON_CLOSE), f.block());
+    f.push(Branch(cb, ask, close));
+    f.switch_to(ask);
+    f.push(Store(win, CLOSING, one));
+    f.push(Call(None, "rt_inc".into(), vec![cb]));
+    let (code, yes) = (load(&mut f, cb, 16), f.vreg());
+    f.push(CallInd(Some(yes), code, vec![cb]));
+    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    f.push(Store(win, CLOSING, zero));
+    let yes = bin(&mut f, BinOp::And, yes, one);
+    f.push(Branch(yes, close, keep));
+    f.switch_to(close);
     let (gw, bar, shut, destroy) = (load(&mut f, win, GTK_WIDGET), load(&mut f, win, MENU_BAR), f.block(), f.block());
     f.push(Branch(bar, shut, destroy));
     f.switch_to(shut);
@@ -446,11 +472,27 @@ fn ui_destroy_window() -> Func {
     f.push(Jump(destroy));
     f.switch_to(destroy);
     sysv_void(&mut f, GTK, "gtk_widget_destroy", vec![gw]);
+    f.push(Jump(keep));
+    f.switch_to(keep);
+    f.push(Call(None, "rt_dec".into(), vec![win]));
+    f.push(Jump(done));
+    f.switch_to(done);
     f.push(Ret(None));
     f.finish()
 }
 
-/// ui_close_idle_cb(win) (Abi::SysV): runs on the next idle tick after on_draw finishes to destroy the window.
+/// ui_delete_cb(gw, event, win) -> TRUE (Abi::SysV): the user closes the window; GTK itself does nothing more.
+fn ui_delete_cb() -> Func {
+    let mut f = FnBuilder::new("ui_delete_cb", 3);
+    let (win, one) = (f.param(2), k(&mut f, 1));
+    f.push(Call(None, "ui_try_close".into(), vec![win]));
+    f.push(Ret(Some(one)));
+    let mut f = f.finish();
+    f.abi = Abi::SysV;
+    f
+}
+
+/// ui_close_idle_cb(win) (Abi::SysV): runs on the next idle tick after on_draw finishes to close the window.
 fn ui_close_idle_cb() -> Func {
     let mut f = FnBuilder::new("ui_close_idle_cb", 1);
     let win = f.param(0);
@@ -460,7 +502,7 @@ fn ui_close_idle_cb() -> Func {
     let closed = load(&mut f, win, CLOSED);
     f.push(Branch(closed, after, open));
     f.switch_to(open);
-    f.push(Call(None, "ui_destroy_window".into(), vec![win]));
+    f.push(Call(None, "ui_try_close".into(), vec![win]));
     f.push(Jump(after));
     f.switch_to(after);
     f.push(Call(None, "rt_dec".into(), vec![win]));
@@ -470,7 +512,7 @@ fn ui_close_idle_cb() -> Func {
     f
 }
 
-/// rt_ui_close(win, loc): destroys the GtkWindow (deferred via idle callback if inside on_draw); no-op once closed.
+/// rt_ui_close(win, loc): closes the window if on_close allows it (deferred via idle callback if inside on_draw); no-op once closed.
 fn rt_ui_close() -> Func {
     let mut f = FnBuilder::new("rt_ui_close", 2);
     let win = f.param(0);
@@ -482,7 +524,7 @@ fn rt_ui_close() -> Func {
     let painting = load(&mut f, painting, 0);
     f.push(Branch(painting, later, now));
     f.switch_to(now);
-    f.push(Call(None, "ui_destroy_window".into(), vec![win]));
+    f.push(Call(None, "ui_try_close".into(), vec![win]));
     f.push(Jump(done));
     f.switch_to(later);
     let pending = load(&mut f, win, CLOSE_PENDING);
@@ -674,6 +716,8 @@ fn rt_ui_textbox() -> Func {
     sysv_void(&mut f, GTK, "gtk_container_add", vec![sw, tv]);
     let w = call(&mut f, "ui_attach_widget", vec![win, tv, sw, share]);
     f.push(Call(None, "ui_first_text".into(), vec![tv]));
+    let buf = sysv(&mut f, GTK, "gtk_text_view_get_buffer", vec![tv]);
+    connect(&mut f, buf, "ui_sig_changed", "ui_text_changed_cb", w);
     f.push(Ret(Some(w)));
     f.finish()
 }
@@ -707,7 +751,7 @@ fn rt_ui_set_text() -> Func {
     let buf = sysv(&mut f, GTK, "gtk_text_view_get_buffer", vec![tv]);
     let ct = call(&mut f, "ui_utf8_cstr", vec![s]);
     let m1 = k(&mut f, -1);
-    sysv_void(&mut f, GTK, "gtk_text_buffer_set_text", vec![buf, ct, m1]);
+    crate::ui_linux_widgets::quietly(&mut f, |f| sysv_void(f, GTK, "gtk_text_buffer_set_text", vec![buf, ct, m1]));
     sysv_void(&mut f, GLIB, "g_free", vec![ct]);
     let size = k(&mut f, TEXT_ITER_SIZE); // the cursor goes to the start, as on Windows
     let iter = call(&mut f, "rt_mem_alloc", vec![size]);
@@ -969,7 +1013,7 @@ fn rt_ui_draw_text() -> Func {
 pub fn add_ui_linux(m: &mut Module, threaded: bool) {
     m.funcs.extend([
         ui_gtk_init(), ui_utf8_cstr(), ui_str(), ui_check_open(),
-        rt_ui_window(threaded), ui_box_new(), ui_on_destroy(), ui_destroy_window(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
+        rt_ui_window(threaded), ui_box_new(), ui_on_destroy(), ui_try_close(), ui_delete_cb(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
         rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
         ui_new_widget(), ui_pack(), ui_attach_widget(), ui_first_text(), ui_grab_focus(), rt_ui_focus(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
         rt_ui_button(), signal_cb("ui_on_click_cb", 2, HANDLER), set_handler("rt_ui_on_click", HANDLER), rt_ui_click(),
@@ -1060,6 +1104,7 @@ mod tests {
             ("ui_on_click_cb", 2),
             ("ui_canvas_draw_cb", 3),
             ("ui_close_idle_cb", 1),
+            ("ui_delete_cb", 3),
         ] {
             let f = m.funcs.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name} missing"));
             assert_eq!((f.abi, f.params.len()), (Abi::SysV, np), "{name}");

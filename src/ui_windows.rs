@@ -4,7 +4,8 @@
 //! Window object (rt_alloc, drop fn `ui_window_drop`): HWND, CLOSED (set on WM_NCDESTROY, never cleared), WIDGETS: list of
 //! all its widget, box and menu objects (owned), depth first; FONT of the widgets and its LINE height; FOCUS: the
 //! control that gets the keyboard when the window is activated (0 for none), first the first text field; ON_KEY
-//! handler; CALLS: list of the handlers of menu items and timers (owned); MENU_BAR; and the fields of a column.
+//! handler; ON_CLOSE handler, CLOSING: 1 while that runs; CALLS: list of the handlers of menu items and timers (owned);
+//! MENU_BAR; and the fields of a column.
 //! Widget object (drop fn `ui_widget_drop`): HWND (0 for a box or menu), CLOSED (set with the window's), up to three
 //! handler closures (owned, 0 for none): click/change/select/draw, enter/open/canvas click, drag; and what the layout
 //! needs (see `ui_layout`). A canvas also has DC, the device context while on_draw runs (else 0), its PEN and BRUSH
@@ -44,6 +45,8 @@ const ON_KEY: i32 = 64;
 const CALLS: i32 = 80;
 const LINE: i32 = 88;
 const MENU_BAR: i32 = 96;
+const ON_CLOSE: i32 = 104;
+const CLOSING: i32 = 144;
 // widgets only
 const HANDLER: i32 = 32;
 const HANDLER2: i32 = 40;
@@ -366,8 +369,35 @@ fn rt_ui_run() -> Func {
     f.finish()
 }
 
-/// rt_ui_close(win, loc): destroys the window; nothing once it is closed. During a paint (on_draw) it only posts
-/// WM_CLOSE, so the window is destroyed by the message loop once the paint is over.
+/// ui_try_close(win): destroys the (open) window unless on_close says no or is running already.
+fn ui_try_close() -> Func {
+    let mut f = FnBuilder::new("ui_try_close", 1);
+    let (win, zero, one) = (f.param(0), k(&mut f, 0), k(&mut f, 1));
+    let running = load(&mut f, win, CLOSING);
+    widgets::ret_when(&mut f, running, None);
+    f.push(Call(None, "rt_inc".into(), vec![win]));
+    let (cb, yes) = (load(&mut f, win, ON_CLOSE), f.vreg());
+    f.push(Copy(yes, one));
+    when(&mut f, cb, |f| {
+        f.push(Store(win, CLOSING, one));
+        f.push(Call(None, "rt_inc".into(), vec![cb]));
+        let (code, r) = (load(f, cb, 16), f.vreg());
+        f.push(CallInd(Some(r), code, vec![cb]));
+        f.push(Call(None, "rt_dec".into(), vec![cb]));
+        f.push(Store(win, CLOSING, zero));
+        f.push(Bin(BinOp::And, yes, r, one));
+    });
+    when(&mut f, yes, |f| {
+        let hwnd = load(f, win, HWND);
+        f.push(CallImport(None, USER32, "DestroyWindow", vec![hwnd]));
+    });
+    f.push(Call(None, "rt_dec".into(), vec![win]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_close(win, loc): closes the window if on_close allows it; nothing once it is closed. During a paint (on_draw) it only posts
+/// WM_CLOSE, so the message loop closes the window once the paint is over.
 fn rt_ui_close() -> Func {
     let mut f = FnBuilder::new("rt_ui_close", 2);
     let win = f.param(0);
@@ -379,7 +409,7 @@ fn rt_ui_close() -> Func {
     let painting = load(&mut f, painting, 0);
     f.push(Branch(painting, later, now));
     f.switch_to(now);
-    f.push(CallImport(None, USER32, "DestroyWindow", vec![hwnd]));
+    f.push(Call(None, "ui_try_close".into(), vec![win]));
     f.push(Jump(done));
     f.switch_to(later);
     let (close, zero) = (k(&mut f, WM_CLOSE), k(&mut f, 0));
@@ -1086,7 +1116,7 @@ fn ui_wndproc() -> Func {
     let mut f = FnBuilder::new("ui_wndproc", 4);
     let (hwnd, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
     let (size, command, destroy, ncdestroy, ret0, def) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
-    let (activate, timer, posted) = (f.block(), f.block(), f.block());
+    let (activate, timer, posted, close) = (f.block(), f.block(), f.block(), f.block());
     let (zero, one, idx) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, GWLP_USERDATA));
     let (panicking, live) = (data(&mut f, "ui_panicking"), f.block());
     let p = load(&mut f, panicking, 0);
@@ -1094,7 +1124,7 @@ fn ui_wndproc() -> Func {
     f.switch_to(live);
     let m = dword(&mut f, msg); // a UINT: rdx's upper half is undefined
     for (code, b) in [(WM_SIZE, size), (WM_COMMAND, command), (WM_DESTROY, destroy), (WM_NCDESTROY, ncdestroy),
-        (WM_ACTIVATE, activate), (WM_TIMER, timer), (WM_APP, posted)] {
+        (WM_ACTIVATE, activate), (WM_TIMER, timer), (WM_APP, posted), (WM_CLOSE, close)] {
         let (next, c) = (f.block(), k(&mut f, code));
         let hit = cmp(&mut f, Cond::E, m, c);
         f.push(Branch(hit, b, next));
@@ -1160,6 +1190,13 @@ fn ui_wndproc() -> Func {
     let done = call(&mut f, "ui_focus", vec![win]);
     f.push(Branch(done, ret0, def));
 
+    f.switch_to(close); // the user closes the window
+    let (win, has_win) = (user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]), f.block());
+    f.push(Branch(win, has_win, ret0));
+    f.switch_to(has_win);
+    f.push(Call(None, "ui_try_close".into(), vec![win]));
+    f.push(Jump(ret0));
+
     f.switch_to(destroy);
     f.push(CallImport(None, USER32, "PostQuitMessage", vec![zero]));
     f.push(Jump(ret0));
@@ -1172,8 +1209,8 @@ fn ui_wndproc() -> Func {
     f.switch_to(mark);
     f.push(Store(win, CLOSED, one));
     let (font, list) = (load(&mut f, win, FONT), load(&mut f, win, WIDGETS));
-    let own = [CALLS, ON_KEY].map(|off| load(&mut f, win, off)); // read before a release can free the window
-    for off in [CALLS, ON_KEY] {
+    let own = [CALLS, ON_KEY, ON_CLOSE].map(|off| load(&mut f, win, off)); // read before a release can free the window
+    for off in [CALLS, ON_KEY, ON_CLOSE] {
         f.push(Store(win, off, zero));
     }
     f.push(Call(None, "rt_inc".into(), vec![list])); // the releases could free the window and its list
@@ -1210,7 +1247,7 @@ fn ui_wndproc() -> Func {
 }
 
 pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
-    m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus(), rt_ui_focus(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
+    m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus(), rt_ui_focus(), rt_ui_run(), ui_try_close(), rt_ui_close(), rt_ui_set_title(),
         ui_drop_quit(), ui_wstr(), ui_utf8(), ui_panic_box(threaded), ui_final_box(), ui_oom_box(), ui_leak_box(threaded), ui_wndproc(),
         ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text", true), rt_ui_text("rt_ui_input_text", false), rt_ui_text("rt_ui_label_text", false),
         rt_ui_set_text("rt_ui_set_text", true), rt_ui_set_text("rt_ui_input_set_text", false), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
@@ -1344,6 +1381,10 @@ mod tests {
                 assert!(matches!(ins[at + 1], Call(None, n, a) if n == "rt_dec" && a[..] == args[..1]), "{name}: {:?}", ins[at + 1]);
             }
         }
+        // on_close, whose result decides
+        let ins3 = ins("ui_try_close");
+        let at = ins3.iter().position(|i| matches!(i, CallInd(Some(_), ..))).unwrap();
+        assert!(matches!(ins3[at - 2], Call(None, n, _) if n == "rt_inc") && matches!(ins3[at + 1], Call(None, n, _) if n == "rt_dec"));
         // a menu item's or timer's: taken out of the (held) list while it runs, then put back
         let ins2 = ins("ui_call");
         let at = ins2.iter().position(|i| matches!(i, CallInd(..))).unwrap();

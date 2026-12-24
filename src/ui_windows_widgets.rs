@@ -758,7 +758,7 @@ pub(super) fn ui_command() -> Func {
         let what = k(f, what);
         f.push(CallImport(None, USER32, "PostMessageW", vec![hwnd, app, what, h]));
     });
-    let typed = test(&mut f, &[INPUT], EN_CHANGE);
+    let typed = test(&mut f, &[INPUT, TEXTBOX], EN_CHANGE);
     when(&mut f, typed, |f| {
         let quiet = load(f, w, QUIET); // set_text: not the user
         let user_did = is(f, Cond::E, quiet, 0);
@@ -808,9 +808,10 @@ pub(super) fn ui_notified() -> Func {
     let (what, h, idx) = (f.param(0), f.param(1), k(&mut f, GWLP_USERDATA));
     let w = user(&mut f, "GetWindowLongPtrW", vec![h, idx]);
     let kind = load(&mut f, w, KIND);
-    let input = is(&mut f, Cond::E, kind, INPUT);
+    let (input, text) = (is(&mut f, Cond::E, kind, INPUT), is(&mut f, Cond::E, kind, TEXTBOX));
+    let edit = bin(&mut f, BinOp::Or, input, text);
     let (typed, list) = (f.block(), f.block());
-    f.push(Branch(input, typed, list));
+    f.push(Branch(edit, typed, list));
     f.switch_to(typed);
     let cb = load(&mut f, w, HANDLER);
     fire(&mut f, cb, &[]);
@@ -1386,10 +1387,10 @@ pub(super) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_message("rt_ui_alert", 0, false, threaded), rt_ui_message("rt_ui_ask", 4, true, threaded), // MB_OK, MB_YESNO
         rt_ui_file("rt_ui_open_file", false, threaded), rt_ui_file("rt_ui_save_file", true, threaded),
         rt_ui_circle("rt_ui_circle", false), rt_ui_circle("rt_ui_fill_circle", true)]);
-    m.funcs.extend([("rt_ui_on_click", HANDLER), ("rt_ui_input_on_change", HANDLER), ("rt_ui_input_on_enter", HANDLER2),
+    m.funcs.extend([("rt_ui_on_click", HANDLER), ("rt_ui_input_on_change", HANDLER), ("rt_ui_textbox_on_change", HANDLER), ("rt_ui_input_on_enter", HANDLER2),
         ("rt_ui_check_on_change", HANDLER), ("rt_ui_list_on_select", HANDLER), ("rt_ui_list_on_open", HANDLER2),
         ("rt_ui_drop_on_select", HANDLER), ("rt_ui_canvas_on_click", HANDLER2), ("rt_ui_on_drag", HANDLER3),
-        ("rt_ui_on_key", ON_KEY)].map(|(name, off)| set_handler(name, off)));
+        ("rt_ui_on_key", ON_KEY), ("rt_ui_on_close", ON_CLOSE)].map(|(name, off)| set_handler(name, off)));
     m.rodata.push(("msg_ui_timer".into(), lp(b"timer needs at least 1 ms")));
     for (n, s) in [("ui_static_class", "STATIC"), ("ui_listbox_class", "LISTBOX"), ("ui_combobox_class", "COMBOBOX")] {
         m.rodata.push((n.into(), wide(s)));
