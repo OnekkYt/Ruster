@@ -389,9 +389,40 @@ fn fold(f: &mut Func) -> (Vec<Loc>, Vec<u32>) {
     (loc, uses)
 }
 
+/// (m, s) such that for every i64 x, x / d is the high 64 bits of x * m, shifted right by s, plus 1 if negative
+/// (after adding or subtracting x if m does not fit; see `div_by` in codegen). |d| >= 2.
+/// Hacker's Delight, 10-1: the smallest p >= 64 with 2^p > nc * (|d| - 2^p mod |d|), nc being the largest x with x mod |d| = |d| - 1.
+pub fn magic(d: i64) -> (i64, u8) {
+    let ad = d.unsigned_abs() as u128;
+    let t = (1u128 << 63) + (d < 0) as u128;
+    let nc = t - 1 - t % ad;
+    let p = (64..128).find(|&p| (1u128 << p) > nc * (ad - (1u128 << p) % ad)).expect("p <= 126 for 64-bit divisors");
+    let m = ((1u128 << p) + ad - (1u128 << p) % ad) / ad;
+    ((if d < 0 { (m as i64).wrapping_neg() } else { m as i64 }), (p - 64) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn magic_divides() {
+        let mut seed = 1u64;
+        let mut rnd = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 1) as i64 ^ (seed >> 40) as i64 };
+        assert_eq!([magic(7), magic(3), magic(-5), magic(10)], [(0x4924924924924925, 1), (0x5555555555555556, 0), (-0x6666666666666667, 1), (0x6666666666666667, 2)]);
+        let ds = (2..300).chain([625, 1000, 641, 65536, 1 << 30, i32::MAX as i64, i32::MIN as i64]).flat_map(|d| [d, -d]);
+        for d in ds.filter(|d| i32::try_from(*d).is_ok()) {
+            let (m, s) = magic(d);
+            let near = [0, 1, d, d - 1, d + 1, i64::MAX / d * d, i64::MIN / d * d].into_iter().flat_map(|x: i64| [x, x.wrapping_neg(), x.wrapping_add(1), x.wrapping_sub(1)]);
+            for x in near.chain([i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1]).chain((0..200).map(|i| rnd() >> (i % 64))).collect::<Vec<_>>() {
+                let mut h = ((x as i128 * m as i128) >> 64) as i64;
+                if d > 0 && m < 0 { h = h.wrapping_add(x) }
+                if d < 0 && m > 0 { h = h.wrapping_sub(x) }
+                h >>= s;
+                assert_eq!(h + (h < 0) as i64, x / d, "{x} / {d}");
+            }
+        }
+    }
 
     /// Follow every path through the plan's blocks, tracking which vreg's value each register holds, and complain when
     /// an instruction reads a vreg whose register holds something else. Shares nothing with `Liveness` and `assign`.

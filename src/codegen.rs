@@ -388,6 +388,26 @@ impl Emit<'_> {
         self.st(d, r);
     }
 
+    /// d = x / k or x % k without a division, which takes 15 to 90 cycles: the high half of x * m, shifted, is the quotient.
+    fn div_by(&mut self, k: i32, div: bool, d: V, x: V) {
+        let (m, shift) = opt::magic(k as i64);
+        let n = self.reg(x, Rcx);
+        self.a.mov_ri(Rax, m);
+        self.a.imul_wide(n);
+        // m stands for m + 2^64 (or m - 2^64) when its sign is not k's
+        if k > 0 && m < 0 { self.a.add_rr(Rdx, n); }
+        if k < 0 && m > 0 { self.a.sub_rr(Rdx, n); }
+        if shift > 0 { self.a.sar_ri(Rdx, shift); }
+        self.a.mov_rr(Rax, Rdx);
+        self.a.shr_ri(Rax, 63);
+        self.a.add_rr(Rax, Rdx); // round toward zero: + 1 if negative
+        if div { return self.st(d, Rax) }
+        self.a.imul_rri32(Rax, Rax, k);
+        if n != Rcx { self.a.mov_rr(Rcx, n); }
+        self.a.sub_rr(Rcx, Rax);
+        self.st(d, Rcx);
+    }
+
     fn alu_op(&mut self, op: Alu, r: Reg, y: Opnd) {
         match y {
             Opnd::R(y) => self.a.alu_rr(op, r, y),
@@ -417,11 +437,15 @@ impl Emit<'_> {
                 self.st(*d, r);
             }
             Inst::Div(d, x, y) | Inst::Rem(d, x, y) => {
+                let div = matches!(inst, Inst::Div(..));
+                if let Some(k) = self.imm32(*y).filter(|k| k.unsigned_abs() >= 2) {
+                    return self.div_by(k, div, *d, *x);
+                }
                 self.ld(Rax, *x);
                 let y = self.reg(*y, Rcx);
                 self.a.cqo();
                 self.a.idiv(y);
-                self.st(*d, if matches!(inst, Inst::Div(..)) { Rax } else { Rdx });
+                self.st(*d, if div { Rax } else { Rdx });
             }
             Inst::Cmp(c, d, x, y) => {
                 let (c, r) = (self.cmp(*c, *x, *y), self.dst(*d));

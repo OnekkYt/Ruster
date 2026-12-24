@@ -128,6 +128,9 @@ impl Asm {
     pub fn imul_rri32(&mut self, dst: Reg, src: Reg, v: i32) { self.rm_imm(0x69, dst as u8, src as u8, v) }
     pub fn shl_ri(&mut self, r: Reg, n: u8) { self.ext(0xC1, 4, r); self.code.push(n) }
     pub fn shr_ri(&mut self, r: Reg, n: u8) { self.ext(0xC1, 5, r); self.code.push(n) }
+    pub fn sar_ri(&mut self, r: Reg, n: u8) { self.ext(0xC1, 7, r); self.code.push(n) }
+    /// rdx:rax = rax * r, signed
+    pub fn imul_wide(&mut self, r: Reg) { self.ext(0xF7, 5, r) }
     pub fn store_i32(&mut self, base: Reg, disp: i32, v: i32) { self.mem(&[0xC7], 0, base, disp); self.b(&v.to_le_bytes()) }
     pub fn store32_i32(&mut self, base: Reg, disp: i32, v: i32) { self.mem32(&[0xC7], 0, base, disp); self.b(&v.to_le_bytes()) }
     pub fn store8_i8(&mut self, base: Reg, disp: i32, v: u8) { self.mem(&[0xC6], 0, base, disp); self.code.push(v) }
@@ -252,6 +255,10 @@ mod tests {
         assert_eq!(enc(|a| a.imul_rri32(Rax, R13, 1000)), h(&[0x49,0x69,0xc5,0xe8,0x03,0x00,0x00])); // imul rax,r13,0x3e8
         assert_eq!(enc(|a| a.imul_rri32(R9, Rcx, -7)), h(&[0x4c,0x6b,0xc9,0xf9])); // imul r9,rcx,0xfffffffffffffff9
         assert_eq!(enc(|a| a.shl_ri(R12, 3)), h(&[0x49,0xc1,0xe4,0x03])); // shl r12,0x3
+        assert_eq!(enc(|a| a.sar_ri(Rdx, 1)), h(&[0x48,0xc1,0xfa,0x01])); // sar rdx,0x1
+        assert_eq!(enc(|a| a.sar_ri(R12, 63)), h(&[0x49,0xc1,0xfc,0x3f])); // sar r12,0x3f
+        assert_eq!(enc(|a| a.imul_wide(R13)), h(&[0x49,0xf7,0xed])); // imul r13
+        assert_eq!(enc(|a| a.imul_wide(Rcx)), h(&[0x48,0xf7,0xe9])); // imul rcx
         assert_eq!(enc(|a| a.shr_ri(Rax, 63)), h(&[0x48,0xc1,0xe8,0x3f])); // shr rax,0x3f
         assert_eq!(enc(|a| a.store_i32(R12, 8, -1)), h(&[0x49,0xc7,0x44,0x24,0x08,0xff,0xff,0xff,0xff])); // mov QWORD PTR [r12+0x8],0xffffffffffffffff
         assert_eq!(enc(|a| a.store_i32(Rcx, 256, 5)), h(&[0x48,0xc7,0x81,0x00,0x01,0x00,0x00,0x05,0x00,0x00,0x00])); // mov QWORD PTR [rcx+0x100],0x5
