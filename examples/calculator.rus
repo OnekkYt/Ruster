@@ -44,7 +44,9 @@ fn number(r: Reader) -> float!:
         if not take(r, ")"): return error("A closing bracket ) is missing")
         return value
     let start = r.at
-    while peek(r) != "" and peek(r) in "0123456789.": r.at += 1
+    while peek(r) != "" and peek(r) in "0123456789.e":
+        if take(r, "e"): take(r, "-")    # very big and very small results look like 1e20 and 1e-9
+        else: r.at += 1
     let digits = r.text.slice(start, r.at)
     if digits == "":
         if peek(r) == "": return error("Something is missing at the end")
@@ -78,12 +80,12 @@ fn main():
     let input = win.input()
     let info = win.label("Type or click, then press Enter")
     let done: list[str] = []
-    var last = "0"                       # the last result
+    var last = "0"                       # the last result: "*2" goes on with it
 
     let equals = fn():
         var text = input.text().trim()
         if text == "": return
-        if text.slice(0, 1) in "+*/": text = last + text             # "*2" goes on with the last result
+        if text.slice(0, 1) in "+-*/": text = last + text
         match calculate(text):
             ok value:
                 last = show(value)
@@ -93,14 +95,18 @@ fn main():
                 info.set_text("= " + last)
             err e: info.set_text(e.message)
 
+    let clear = fn():
+        input.set_text("")
+        last = "0"
+
     # What a button or a key does.
     let press = fn(key: str):
         info.set_text("")
         match key:
             "=": equals()
             "Enter": equals()
-            "C": input.set_text("")
-            "Escape": input.set_text("")
+            "C": clear()
+            "Escape": clear()
             "Del": input.set_text(shorter(input.text()))
             "Backspace": input.set_text(shorter(input.text()))
             _:
@@ -123,11 +129,13 @@ fn main():
         for i in 0..done.len(): paper.text(6, 3 + i * line, done[i])
         if done.len() == 0:
             paper.color(150, 150, 150)
-            paper.text(6, 3, "Results stand here. Click one to get it back.")
+            paper.text(6, 3, "Results stand here. Click one to go on with it.")
     )
     paper.on_click(fn(x: int, y: int):
-        if y / line < done.len(): input.set_text(done[y / line].split(" = ")[0])
-        info.set_text("")
+        if y / line < done.len():
+            last = done[y / line].split(" = ")[1]
+            input.set_text("")
+            info.set_text("= " + last)
     )
     input.on_enter(equals)               # when you type into the input
     input.on_change(fn(): info.set_text(""))

@@ -122,7 +122,10 @@ fn main():
             "Down": turn(g, 0, 1)
             "Left": turn(g, -1, 0)
             "Right": turn(g, 1, 0)
-            " ": g = new_game(g.best)
+            " ":
+                match g.state:
+                    Over(_): g = new_game(g.best)
+                    _: return
             _: return
         show()
     )

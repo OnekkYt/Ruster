@@ -63,7 +63,7 @@ fn to_line(stroke: Stroke) -> str:
 fn from_line(line: str) -> Stroke!:
     let numbers: list[int] = []
     for part in line.split(" "):
-        if let n = part.to_int(): numbers.push(n)
+        if let n = part.to_int(): numbers.push(max(-9999, min(9999, n)))       # nothing is that far away
         else: return error("This is not a drawing: \"" + part + "\" is not a number.")
     if numbers.len() < 4 or numbers.len() % 2 != 0: return error("This is not a drawing: a line has the wrong length.")
     if numbers[0] < 0 or numbers[0] >= colours().len(): return error("This drawing has an unknown colour.")
