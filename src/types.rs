@@ -1423,6 +1423,10 @@ impl<'a> C<'a> {
                         if matches!(tr, Type::List(_)) && autofix::distance(m, "remove") > 2 {
                             self.edit.borrow_mut().take_if(|e| e.to == "remove");
                         }
+                        // Every value has `to_str`, so `xs.to_set()`, `to_iter` or `to_a` must not become it.
+                        if !["to_s", "str"].contains(&m) && autofix::distance(m, "to_str") > 1 && autofix::distance(m, "to_string") > 2 {
+                            self.edit.borrow_mut().take_if(|e| e.to == "to_str");
+                        }
                         return r;
                     }
                 }

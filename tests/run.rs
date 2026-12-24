@@ -3923,11 +3923,11 @@ fn beginner_hints() {
         ("print(\"n = \" + 5)", "3:20: error: expected str, found int (use '.to_str()' to make it text)"),
         ("print(\"n = \" + 5.5 + \"!\")", "3:20: error: expected str, found float (use '.to_str()' to make it text)"),
         ("print(\"n = \" + true)", "3:20: error: expected str, found bool (use '.to_str()' to make it text)"),
-        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int] (use '.to_str()' to make it text)"),
         ("var s = \"n\"\n    s += 5", "4:10: error: expected str, found int (use '.to_str()' to make it text)"),
         ("[\"b\"].sort_by(fn(a: str, b: str): return a < b)", "3:19: error: sort_by needs a function with a bool result (write 'fn(a: str, b: str) -> bool: ...')"),
         ("match 5:\n        1: print(1)\n        else: print(2)", "5:9: error: expected a name, found `else` (write '_:' for all other values)"),
-        // no hint: another operator
+        // no hint: nothing to convert, or another operator
+        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int] (use '.to_str()' to make it text)"),
         ("print(\"5\" == 5)", "3:18: error: expected str, found int"),
         ("print(5 + \"a\")", "3:15: error: expected int, found str"),
         // the usual suggestion stays
@@ -4222,7 +4222,25 @@ fn is_does_not_become_in() {
     let src = "use autofix\nfn main():\n    let x = [1]\n    if 1 is x: print(1)\n";
     let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
     assert_eq!((code, err.as_str()), (1, "main.rus:4:10: error: expected `:`, found `is`\n"));
+    let src = "use autofix\nfn main():\n    for i in [1]: print(i is 1)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert!(code == 1 && !err.contains("fixed"), "{err}");
     let src = "use autofix\nfn main():\n    for i is [1]:\n        if i im [1]: print(i)\n";
     let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
     assert_eq!((code, err.as_str()), (0, "main.rus:3:11: fixed 'is' -> 'in'\nmain.rus:4:14: fixed 'im' -> 'in'\n"));
+}
+
+/// `to_str` is on every value now: methods that make something else must not become it.
+#[test]
+fn other_conversions_do_not_become_to_str() {
+    for m in ["to_set", "to_seq", "to_arr", "to_iter", "to_a"] {
+        let src = format!("use autofix\nfn main():\n    print([1].{m}())\n");
+        let (code, err, _) = build_files("to_str", &[("main.rus", &src)]);
+        assert_eq!((code, err), (1, format!("main.rus:3:11: error: no method '{m}' on list[int] (did you mean 'to_str'?)\n")));
+    }
+    for m in ["to_s", "str", "to_srt", "tostr", "to_string", "toString", "to_strign"] {
+        let src = format!("use autofix\nfn main():\n    print([1].{m}())\n");
+        let (code, err, _) = build_files("to_str", &[("main.rus", &src)]);
+        assert_eq!((code, err), (0, format!("main.rus:3:15: fixed '{m}' -> 'to_str'\n")));
+    }
 }

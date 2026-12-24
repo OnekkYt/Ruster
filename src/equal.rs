@@ -128,8 +128,10 @@ fn eq_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
         f.push(Branch(c, yes, next));
         f.switch_to(next);
     };
-    let same = cmp(&mut f, Cond::E, a, b);
-    end_if(&mut f, same);
+    if !matches!(t, Type::Option(_)) { // `some` of a NaN differs from itself, like the NaN
+        let same = cmp(&mut f, Cond::E, a, b);
+        end_if(&mut f, same);
+    }
     if cyclic(prog, t) {
         let seen = call(&mut f, "rt_eq_seen", vec![ctx, a, b]);
         end_if(&mut f, seen);

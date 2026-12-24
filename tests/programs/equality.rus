@@ -83,6 +83,9 @@ fn main():
     let nan = 0.0 / 0.0
     let ns = [nan]
     print(ns == ns, ns == [nan], [0.0] == [-0.0])
+    let q: float? = nan
+    let p: float? = 1.5
+    print(q == q, [q] == [q], q in [q], p == p, p in [q, p])
 
     # a map with removed entries
     let m = {1: "a", 2: "b"}

@@ -317,6 +317,8 @@ a mix-up matters. A file with thousands of typos in one function compiles slowly
 
 ## Limits
 
+- `print` and `to_str` write a part as often as it is reached: a few values that all list each other, or 60 levels that each
+  hold the one below twice, make a text too long for the memory. Print the parts, or make such fields `weak`.
 - Calls work only on names: `fs[1]()` and `b.on_click(3)` are not supported; put the function in a local first (`let f = fs[1]` then `f()`).
 - A closure argument that spans several lines needs the call's closing `)` on its own line.
 - A thread waiting in `recv()` on a channel that nobody closes keeps the program alive after `main` returns, so close your channels.
