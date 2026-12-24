@@ -312,6 +312,15 @@ fn ui_on_destroy() -> Func {
     f.push(Call(None, "rt_dec".into(), vec![key]));
     f.push(Call(None, "rt_dec".into(), vec![kids]));
 
+    // A message dialog goes with its window by itself, a file dialog does not.
+    let (file, hide, no_file) = (data(&mut f, "ui_file_dialog"), f.block(), f.block());
+    let file = load(&mut f, file, 0);
+    f.push(Branch(file, hide, no_file));
+    f.switch_to(hide);
+    sysv_void(&mut f, GTK, "gtk_native_dialog_hide", vec![file]);
+    f.push(Jump(no_file));
+    f.switch_to(no_file);
+
     let (cancel_idle, after_idle) = (f.block(), f.block());
     f.push(Branch(sid, cancel_idle, after_idle));
     f.switch_to(cancel_idle);
@@ -415,6 +424,21 @@ fn rt_ui_run() -> Func {
     f.finish()
 }
 
+/// ui_destroy_window(win): takes back an open menu first, GTK complains when it loses its window.
+fn ui_destroy_window() -> Func {
+    let mut f = FnBuilder::new("ui_destroy_window", 1);
+    let win = f.param(0);
+    let (gw, bar, shut, destroy) = (load(&mut f, win, GTK_WIDGET), load(&mut f, win, MENU_BAR), f.block(), f.block());
+    f.push(Branch(bar, shut, destroy));
+    f.switch_to(shut);
+    sysv_void(&mut f, GTK, "gtk_menu_shell_deactivate", vec![bar]);
+    f.push(Jump(destroy));
+    f.switch_to(destroy);
+    sysv_void(&mut f, GTK, "gtk_widget_destroy", vec![gw]);
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// ui_close_idle_cb(win) (Abi::SysV): runs on the next idle tick after on_draw finishes to destroy the window.
 fn ui_close_idle_cb() -> Func {
     let mut f = FnBuilder::new("ui_close_idle_cb", 1);
@@ -425,8 +449,7 @@ fn ui_close_idle_cb() -> Func {
     let closed = load(&mut f, win, CLOSED);
     f.push(Branch(closed, after, open));
     f.switch_to(open);
-    let gw = load(&mut f, win, GTK_WIDGET);
-    sysv_void(&mut f, GTK, "gtk_widget_destroy", vec![gw]);
+    f.push(Call(None, "ui_destroy_window".into(), vec![win]));
     f.push(Jump(after));
     f.switch_to(after);
     f.push(Call(None, "rt_dec".into(), vec![win]));
@@ -448,8 +471,7 @@ fn rt_ui_close() -> Func {
     let painting = load(&mut f, painting, 0);
     f.push(Branch(painting, later, now));
     f.switch_to(now);
-    let gw = load(&mut f, win, GTK_WIDGET);
-    sysv_void(&mut f, GTK, "gtk_widget_destroy", vec![gw]);
+    f.push(Call(None, "ui_destroy_window".into(), vec![win]));
     f.push(Jump(done));
     f.switch_to(later);
     let pending = load(&mut f, win, CLOSE_PENDING);
@@ -885,7 +907,7 @@ fn rt_ui_draw_text() -> Func {
 pub fn add_ui_linux(m: &mut Module, threaded: bool) {
     m.funcs.extend([
         ui_gtk_init(), ui_utf8_cstr(), ui_str(), ui_check_open(),
-        rt_ui_window(threaded), ui_box_new(), ui_on_destroy(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
+        rt_ui_window(threaded), ui_box_new(), ui_on_destroy(), ui_destroy_window(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
         rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
         ui_new_widget(), ui_attach_widget(), ui_first_text(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
         rt_ui_button(), signal_cb("ui_on_click_cb", 2, HANDLER), set_handler("rt_ui_on_click", HANDLER), rt_ui_click(),
@@ -914,7 +936,7 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
     ] {
         m.rodata.push((n.into(), s.to_vec()));
     }
-    for n in ["ui_gtk_inited", "ui_window_made", "ui_window", "ui_in_main", "ui_painting", "ui_quiet"] {
+    for n in ["ui_gtk_inited", "ui_window_made", "ui_window", "ui_in_main", "ui_painting", "ui_quiet", "ui_file_dialog"] {
         m.data.push((n.into(), 8));
     }
     crate::ui_linux_widgets::add_widgets(m, threaded);

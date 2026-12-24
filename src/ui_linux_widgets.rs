@@ -191,6 +191,9 @@ fn rt_ui_listbox() -> Func {
     sysv_void(&mut f, GTK, "gtk_tree_view_set_fixed_height_mode", vec![tv, one]);
     sysv_void(&mut f, GTK, "gtk_tree_view_set_headers_visible", vec![tv, zero]);
     sysv_void(&mut f, GTK, "gtk_tree_view_set_enable_search", vec![tv, zero]); // its popup would take the keys from on_key
+    let (class, space) = (load(&mut f, tv, 0), k(&mut f, ' ' as i64));
+    let keys = sysv(&mut f, GTK, "gtk_binding_set_by_class", vec![class]);
+    sysv_void(&mut f, GTK, "gtk_binding_entry_remove", vec![keys, space, zero]); // it would "open" the row like Enter
     let sel = sysv(&mut f, GTK, "gtk_tree_view_get_selection", vec![tv]);
     sysv_void(&mut f, GTK, "gtk_tree_selection_set_mode", vec![sel, browse]);
     sysv_void(&mut f, GTK, "gtk_container_add", vec![sw, tv]);
@@ -521,7 +524,11 @@ fn rt_ui_file(name: &str, threaded: bool, save: bool) -> Func {
         sysv_void(&mut f, GTK, "gtk_file_chooser_set_do_overwrite_confirmation", vec![dlg, one]);
         with_cstr(&mut f, p[0], |f, c| sysv_void(f, GTK, "gtk_file_chooser_set_current_name", vec![dlg, c]));
     }
+    let shown = data(&mut f, "ui_file_dialog"); // for ui_on_destroy: a timer may close the window meanwhile
+    let before = load(&mut f, shown, 0);
+    f.push(Store(shown, 0, dlg));
     let r = sysv(&mut f, GTK, "gtk_native_dialog_run", vec![dlg]);
+    f.push(Store(shown, 0, before));
     let (path, accept, pick, out) = (f.vreg(), k(&mut f, GTK_RESPONSE_ACCEPT & 0xffff_ffff), f.block(), f.block());
     f.push(Copy(path, zero));
     let r = u32_mask(&mut f, r);
