@@ -329,14 +329,14 @@ impl Emit<'_> {
         if !self.p.frameless {
             self.a.push(Rbp);
             self.a.mov_rr(Rbp, Rsp);
-            if frame > 4096 {
-                // Probe each page top-down so a stack overflow faults in the guard page instead of skipping it.
-                self.a.xor_rr(Rax, Rax);
-                while frame > 4096 {
-                    self.a.sub_ri32(Rsp, 4096);
-                    self.a.store(Rsp, 0, Rax);
-                    frame -= 4096;
-                }
+            // Probe each page top-down so a stack overflow faults in the guard page instead of skipping it. What stays
+            // unprobed leaves room for the args of a call: the next push must land less than a page below the last touch.
+            if frame > 3840 { self.a.xor_rr(Rax, Rax); }
+            while frame > 3840 {
+                let n = frame.min(4096);
+                self.a.sub_ri32(Rsp, n);
+                self.a.store(Rsp, 0, Rax);
+                frame -= n;
             }
             if frame > 0 { self.a.sub_ri32(Rsp, frame); }
         }

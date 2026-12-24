@@ -1808,6 +1808,74 @@ mod pe_tests {
         n
     }
 
+    /// Every function of every Windows test program, window procedures and the exception handler among them: a register
+    /// the caller counts on is saved before it is first written and restored right before each `ret`, nothing touches
+    /// xmm6 and up, and only a function with a frame moves rsp for an import call.
+    #[test]
+    fn callee_saved_registers_survive() {
+        use ruster::{ir::Abi, lower, modules, types};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = ["tools/winpack", "tests/ui", "tests/programs"].iter().flat_map(|d| std::fs::read_dir(root.join(d)).unwrap());
+        let (mut win64, mut with_saves) = (std::collections::HashSet::new(), 0);
+        for path in files.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "rus")) {
+            let Ok((mut prog, names, mut fixes, autofix)) = modules::load(&path) else { panic!("{}", path.display()) };
+            types::check_with_autofix(&mut prog, &autofix, &mut fixes).unwrap_or_else(|(_, e)| panic!("{}: {}", path.display(), e.msg));
+            let m = lower::lower(&prog, &names, true, Target::Windows);
+            let c = codegen::generate(&m, codegen::Mode::Opt);
+            let raw = tmp_exe(&format!("{}.bin", path.file_stem().unwrap().to_string_lossy()), &c.code);
+            let r = Command::new("objdump").args(["-D", "-b", "binary", "-mi386:x86-64"]).arg(&raw).output().unwrap();
+            let _ = std::fs::remove_file(&raw);
+            let text = String::from_utf8(r.stdout).unwrap();
+            let ins: Vec<(usize, &str)> = text.lines().filter_map(|l| {
+                let mut f = l.split('\t');
+                let at = usize::from_str_radix(f.next()?.trim().strip_suffix(':')?, 16).ok()?;
+                f.nth(1).map(|i| (at, i))
+            }).collect();
+            for (k, f) in m.funcs.iter().enumerate() {
+                let start = c.func_off[&f.name];
+                let end = m.funcs.get(k + 1).map_or(c.code.len(), |n| c.func_off[&n.name]);
+                let body: Vec<&str> = ins.iter().filter(|(at, _)| (start..end).contains(at)).map(|(_, i)| *i).collect();
+                let has = |s: &str| body.iter().any(|i| i.contains(s));
+                assert!((6..16).all(|x| !has(&format!("%xmm{x}"))), "{}: xmm6 or up", f.name);
+                let imports = body.iter().any(|i| i.starts_with("call   *") && i.contains("(%rip)"));
+                assert!(!imports || body[..2] == ["push   %rbp", "mov    %rsp,%rbp"], "{}: import call without a frame", f.name);
+                let mut kept = vec![["%rbx", "%ebx", "%bl"], ["%r12", "%r12d", "%r12b"], ["%r13", "%r13d", "%r13b"], ["%r14", "%r14d", "%r14b"], ["%r15", "%r15d", "%r15b"]];
+                if f.abi == Abi::Win64 {
+                    win64.insert(f.name.clone());
+                    kept.extend([["%rsi", "%esi", "%sil"], ["%rdi", "%edi", "%dil"]]);
+                }
+                for [r, d, b] in kept {
+                    let writes = |i: &str| match i.split(' ').next().unwrap() {
+                        "cmp" | "test" | "push" | "idiv" | "call" => false,
+                        "imul" if !i.contains(',') => false,
+                        _ => [r, d, b].contains(&i.rsplit([',', ' ']).next().unwrap()),
+                    };
+                    let Some(first) = body.iter().position(|i| writes(i)) else {
+                        // a Win64 function calls internal ones, which may write rsi and rdi
+                        assert!(!["%rsi", "%rdi"].contains(&r) || !has("call "), "{}: {r} not saved", f.name);
+                        continue;
+                    };
+                    let save = body.iter().position(|i| i.starts_with(&format!("mov    {r},-0x")) && i.ends_with("(%rbp)"));
+                    assert!(save.is_some_and(|s| s < first), "{}: {r} is written but not saved: {body:?}", f.name);
+                    let slot = body[save.unwrap()].split(',').nth(1).unwrap();
+                    let restore = format!("mov    {slot},{r}");
+                    for ret in (0..body.len()).filter(|&i| body[i].starts_with("ret")) {
+                        assert_eq!(body[ret - 1].trim(), "leave", "{}", f.name);
+                        let restores = body[..ret - 1].iter().rev().take_while(|i| i.starts_with("mov    -0x") && i.contains("(%rbp),%r"));
+                        assert!(restores.into_iter().any(|i| *i == restore), "{}: {r} not restored", f.name);
+                    }
+                    // nothing else is stored where the register is kept
+                    assert_eq!(body.iter().filter(|i| i.ends_with(&format!(",{slot}"))).count(), 1, "{}: {slot}", f.name);
+                    with_saves += 1;
+                }
+            }
+        }
+        for name in ["ui_wndproc", "os_overflow_handler", "os_win_trampoline"] {
+            assert!(win64.contains(name), "{name} not checked: {win64:?}");
+        }
+        assert!(with_saves > 1000, "only {with_saves}");
+    }
+
     fn build_windows(p: &std::path::Path) -> Vec<u8> { build_windows_with(p, &[]) }
 
     fn build_windows_with(p: &std::path::Path, flags: &[&str]) -> Vec<u8> {

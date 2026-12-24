@@ -23,7 +23,8 @@ their own PC. Read this whole file before changing anything.
 | `src/map.rs`, `src/fs.rs` | Map runtime; files + stdin runtime. |
 | `src/os_linux.rs`, `src/os_windows.rs` | The `os_*` layer (write/read/exit/alloc/free/open/close/exists/init). Errors are **negative Linux errno numbers on both targets**. |
 | `src/ui_windows.rs` | Win32 UI runtime: window, message loop, EDIT/BUTTON, canvas + GDI, window procedures (Win64-entered IR functions). |
-| `src/x86.rs`, `src/codegen.rs` | Own instruction encoder (every encoding has an objdump-verified byte test) and IR → machine code (every vreg is a stack slot). |
+| `src/x86.rs`, `src/codegen.rs` | Own instruction encoder (every encoding has an objdump-verified byte test) and IR → machine code. |
+| `src/opt.rs` | Per function, before codegen: constant folding, dropping `rt_inc`/`rt_dec` pairs that cancel out, block order, liveness, and a register or stack slot for every vreg. The IR is not SSA and nothing can take a vreg's address; keep it that way. |
 | `src/elf.rs`, `src/pe.rs` | Executable writers. PE image base is **0x400000** (must stay below 4 GiB, see below). `.rsrc` manifest for GUI builds. |
 | `src/main.rs` | CLI: `ruster build|run <file.rus> [-o out] [--leak-check] [--target windows|linux]`. |
 | `tests/run.rs` | Integration harness (see Testing). |
@@ -50,6 +51,7 @@ cargo build --release --target x86_64-unknown-linux-musl  # portable Linux compi
 - Programs run with cwd = a temp dir, so file tests use relative paths.
 - **Windows cannot be run here** (Wine crashes in this container). Windows code is verified by: unit/IR tests, byte-layout tests (`offset_of!` mirrors of Win32 structs), structural PE checks (`objdump -x/-d`, the strict PE walker in tests/run.rs), and then the owner running the pack on their Windows 11 PC. Never claim Windows behaviour works until the owner's run says so.
 - The pack (`tools/winpack.sh`): `run-tests.bat` (console programs, `results.txt`), `run-compiler-test.bat` (ruster.exe itself), `echo-test.bat` (typed non-ASCII input), `ui-tests.bat` (GUI self-tests that report via exit code + a result file; `ui-results.txt`), `ui-manual-test.txt` (steps the owner clicks through). Send the zip, ask for the results file contents.
+- `RUSTER_CODEGEN=slots` (every vreg in memory, no optimisation) and `=poison` (calls destroy every register they may change) in the environment select other codegen modes. They exist for tests only: a program must behave the same in all three. `RUSTER_FUZZ=<seed>,<count> cargo test random_ir` runs more random IR than `cargo test` does; do that after touching `opt.rs` or `codegen.rs`.
 - After any change: console programs must stay **byte-identical** unless the change is meant to alter them — build `tests/programs` for both targets from `git archive <base>` in a scratch dir and compare.
 
 ## Rules that are easy to break
@@ -58,7 +60,7 @@ cargo build --release --target x86_64-unknown-linux-musl  # portable Linux compi
 2. **Freeing is iterative** (pending list in `rt_dec`); drop functions only dec, never recurse. Never add recursion over user data structures (`copy` is the one documented exception: ~35k deep limit, must become a worklist before threads).
 3. **Header word `[8]` packs the drop-function address (low 32 bits) with the weak count (high 32).** All code must stay below 4 GiB — that is why the PE image base is 0x400000; codegen asserts it. Read the drop address only through `drop_addr`.
 4. **rc sentinels:** `i64::MIN` = freed (poison), `i64::MIN+1` = zombie (weak target gone), `-1` = immortal (rodata). Check freed/zombie before the immortal test.
-5. **Microsoft x64 calls (`CallImport`):** 16-byte aligned rsp at the call, 32-byte shadow space, args 5+ at `[rsp+32]…`. Mask every 32-bit return (BOOL/DWORD/UINT/int; ATOM = 16-bit) before using it; HANDLE/HWND/pointers/LRESULT are 64-bit. Win64-entered IR functions (window procedures, the exception handler) save rsi/rdi; codegen never writes rbx/r12–r15/xmm2+ — keep it that way or save them.
+5. **Microsoft x64 calls (`CallImport`):** 16-byte aligned rsp at the call, 32-byte shadow space, args 5+ at `[rsp+32]…`. Mask every 32-bit return (BOOL/DWORD/UINT/int; ATOM = 16-bit) before using it; HANDLE/HWND/pointers/LRESULT are 64-bit. Win64-entered IR functions (window procedures, the exception handler) save rsi/rdi, because any internal function may write them; every function, of any `Abi`, saves the ones of rbx/r12–r15 it writes; nothing ever writes xmm6+ (`opt::XMM`). `callee_saved_registers_survive` and the random IR test check this.
 6. **Re-entrancy:** no global scratch slot may be read after a call that can re-enter Ruster code (SendMessageW, SetWindowTextW, MessageBoxW, DispatchMessageW, CreateWindowExW, DestroyWindow, MoveWindow, InvalidateRect…). Use per-call buffers (`rt_mem_alloc`) or vregs.
 7. **Generated symbol names** use `#` separators (`enum#E#V`, `drop#S`, `clo#f`, `u_f#clo`) so they can never collide with user names; codegen asserts uniqueness.
 8. **Panic and error texts are exact** and tested; the lists are in the plans' Global Constraints. Keep `file:line:col: error: msg` (exit 1) and `panic at file:line: msg` (exit 101); `--leak-check` leaks exit 102.
