@@ -63,6 +63,7 @@
     "keywords": {
       "patterns": [
         { "name": "keyword.control.ruster", "match": "(?:if|elif|else|while|for|in|return|break|continue|match|try|some|ok|err|use)(?![A-Za-z0-9_])" },
+        { "name": "keyword.operator.wordlike.ruster", "match": "not[ ]+in(?![A-Za-z0-9_])" },
         { "name": "keyword.operator.wordlike.ruster", "match": "(?:and|or|not)(?![A-Za-z0-9_])" },
         { "name": "storage.type.ruster", "match": "(?:fn|struct|enum|let|var)(?![A-Za-z0-9_])" },
         { "name": "storage.modifier.ruster", "match": "weak(?![A-Za-z0-9_])" },
