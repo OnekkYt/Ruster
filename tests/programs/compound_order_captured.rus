@@ -1,0 +1,62 @@
+# `x op= e` reads x before evaluating e, also when a closure that changes x runs in e
+fn call(f: fn() -> int) -> int:
+    return f()
+
+fn fail() -> int!:
+    return error("no")
+
+fn early(log: list[str]) -> !:
+    var s = "a" + "b"
+    let f = fn(): log.push(s)
+    s += (try fail()).to_str()
+    f()
+
+fn main():
+    var x = 1
+    let f = fn() -> int:
+        x = 100
+        return 1
+    x += f()
+    print(x)
+    x = 7
+    x -= f()
+    print(x)
+    x = 7
+    x *= f() + 1
+    print(x)
+    x = 7
+    x /= f() + 1
+    print(x)
+    x = 7
+    x %= f() + 3
+    print(x)
+    x = 1
+    x += call(fn() -> int:
+        x += f()
+        return x
+    )
+    print(x)
+    var d = 1.5
+    let g = fn() -> float:
+        d = 100.0
+        return 2.0
+    d *= g()
+    print(d)
+    var s = "a" + "b"
+    let h = fn() -> str:
+        s = "zz" + "z"
+        return "c" + "d"
+    s += h()
+    print(s)
+    s += s
+    print(s)
+    # inside a closure too
+    let k = fn(): s += h()
+    s = "k" + "k"
+    k()
+    print(s)
+    let log = ["log"]
+    match early(log):
+        ok: print("ok")
+        err e: print(e.message)
+    print(log.len())

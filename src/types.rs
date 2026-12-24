@@ -382,6 +382,9 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program, done: &mut usize) -> R<()> {
         if matches!(short, "print" | "error" | "copy" | "channel" | "spawn") {
             return err(f.line, f.col, format!("'{}' is a built-in function", short));
         }
+        if short == "_" {
+            return err(f.line, f.col, "'_' cannot be a function name");
+        }
         if c.fns.contains_key(f.name.as_str()) {
             return err(f.line, f.col, format!("duplicate function '{}'", f.name));
         }
@@ -487,7 +490,7 @@ pub fn pattern_parts(p: &Pattern) -> (&str, &[String]) {
 }
 
 fn dup_param(ps: &[(String, TypeExpr)]) -> Option<&str> {
-    (1..ps.len()).find(|&k| ps[..k].iter().any(|(n, _)| *n == ps[k].0)).map(|k| ps[k].0.as_str())
+    (1..ps.len()).find(|&k| ps[..k].iter().any(|(n, _)| n != "_" && *n == ps[k].0)).map(|k| ps[k].0.as_str())
 }
 
 /// The type of a `-> !` function's result.
@@ -509,6 +512,18 @@ fn terminates(b: &[Stmt]) -> bool {
         // The checker makes every match exhaustive.
         StmtKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| terminates(&a.body)),
         StmtKind::IfLet { then, els: Some(e), .. } => terminates(then) && terminates(e),
+        StmtKind::While { cond: Expr { kind: ExprKind::Bool(true), .. }, body } => !breaks(body),
+        _ => false,
+    })
+}
+
+/// Whether `b`, a loop's body, has a `break` of that loop.
+fn breaks(b: &[Stmt]) -> bool {
+    b.iter().any(|s| match &s.kind {
+        StmtKind::Break => true,
+        StmtKind::If { branches, els } => branches.iter().any(|(_, b)| breaks(b)) || els.as_ref().is_some_and(|b| breaks(b)),
+        StmtKind::Match { arms, .. } => arms.iter().any(|a| breaks(&a.body)),
+        StmtKind::IfLet { then, els, .. } => breaks(then) || els.as_ref().is_some_and(|b| breaks(b)),
         _ => false,
     })
 }
@@ -703,7 +718,7 @@ impl<'a> C<'a> {
     }
 
     /// Check `e` where a `want` is expected; a `T` given for a wrapper of `T` (`T?`, `T!`) and an `error`
-    /// given for a `T!` (err) are marked for wrapping.
+    /// given for a `T!` (err) are marked for wrapping; a `T` given for `T?!` is wrapped twice.
     fn coerce(&self, want: &Type, e: &Expr) -> R<()> {
         let t = self.expr(e, Some(want))?;
         let kind = match want {
@@ -711,10 +726,18 @@ impl<'a> C<'a> {
             Type::Option(inner) if **inner == t => Some(WrapKind::Some),
             Type::Result(inner) if **inner == t => Some(WrapKind::Ok),
             Type::Result(_) if t == Type::Error => Some(WrapKind::Err),
+            Type::Result(inner) if matches!(&**inner, Type::Option(i) if **i == t) => Some(WrapKind::OkSome),
             _ => None,
         };
         *e.wrap.borrow_mut() = kind.map(|k| (k, want.clone()));
         if kind.is_some() { Ok(()) } else { self.want(want, &t, e.line, e.col) }
+    }
+
+    /// Type of `e`, a literal's first element, which decides the type of the others: not wrapped, and checked only
+    /// here (twice per level would double the work with every level of nesting).
+    fn first(&self, e: &Expr) -> R<Type> {
+        *e.wrap.borrow_mut() = None;
+        self.expr(e, None)
     }
 
     fn func(&mut self, f: &FnDecl) -> R<()> {
@@ -757,7 +780,7 @@ impl<'a> C<'a> {
     }
 
     fn lookup(&self, n: &str) -> Option<&(Type, bool, bool)> {
-        self.scopes.iter().rev().find_map(|s| s.get(n))
+        self.scopes.iter().rev().find_map(|s| s.get(n)).filter(|_| n != "_") // `_` throws the value away
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
@@ -1001,25 +1024,26 @@ impl<'a> C<'a> {
             ExprKind::List(items) => {
                 // The expected type passes through a wrap: `[]` where `list[int]?` is expected.
                 let want_elem = match expect.map(payload).map(payload) { Some(Type::List(t)) => Some((**t).clone()), _ => None };
+                let checked = want_elem.is_none() as usize;
                 let elem = match (items.first(), want_elem) {
-                    (None, Some(t)) => t,
+                    (_, Some(t)) => t,
                     (None, None) => return err(l, c, "cannot infer type of empty list"),
-                    (Some(f), w) => match w { Some(t) => t, None => self.expr(f, None)? },
+                    (Some(f), None) => self.first(f)?,
                 };
                 if let (Type::Void, Some(f)) = (&elem, items.first()) {
                     return err(f.line, f.col, "cannot use a void value");
                 }
-                for it in items {
+                for it in items.iter().skip(checked) {
                     self.coerce(&elem, it)?;
                 }
                 Type::List(Box::new(elem))
             }
             ExprKind::MapLit(items) => {
                 // Like a list literal: the expected type (through a wrap) or the first entry decides.
-                let (kt, vt) = match (items.first(), expect.map(payload).map(payload)) {
-                    (_, Some(Type::Map(k, v))) => ((**k).clone(), (**v).clone()),
+                let (kt, vt, checked) = match (items.first(), expect.map(payload).map(payload)) {
+                    (_, Some(Type::Map(k, v))) => ((**k).clone(), (**v).clone(), 0),
                     (None, _) => return err(l, c, "cannot infer type of empty map"),
-                    (Some((k, v)), _) => (self.expr(k, None)?, self.expr(v, None)?),
+                    (Some((k, v)), _) => (self.first(k)?, self.first(v)?, 1),
                 };
                 if !matches!(kt, Type::Int | Type::Str) {
                     return err(l, c, "map key must be int or str");
@@ -1027,7 +1051,7 @@ impl<'a> C<'a> {
                 if let (Type::Void, Some((_, v))) = (&vt, items.first()) {
                     return err(v.line, v.col, "cannot use a void value");
                 }
-                for (k, v) in items {
+                for (k, v) in items.iter().skip(checked) {
                     self.coerce(&kt, k)?;
                     self.coerce(&vt, v)?;
                 }
@@ -1050,6 +1074,9 @@ impl<'a> C<'a> {
                         BinOp::Rem => "take the remainder of", BinOp::And | BinOp::Or => "combine", _ => "compare",
                     };
                     return err(l, c, format!("cannot {} {} and {}", verb, self.show(&ta), self.show(&tb)));
+                }
+                if (op, &ta) == (&BinOp::Add, &Type::Str) && matches!(tb, Type::Int | Type::Float | Type::Bool) {
+                    return err(b.line, b.col, format!("expected str, found {} (use '.to_str()' to make it text)", self.show(&tb)));
                 }
                 self.want(&ta, &tb, b.line, b.col)?;
                 match op {
@@ -1077,7 +1104,13 @@ impl<'a> C<'a> {
                 }
             }
             ExprKind::Call { name, args } => {
-                if name == "print" {
+                if let Some((t, ..)) = self.lookup(name) { // hides a built-in of that name
+                    let Type::Fn(ps, ret) = t.clone() else {
+                        return err(l, c, format!("'{}' is not a function", name));
+                    };
+                    self.args(&ps, args, l, c)?;
+                    *ret
+                } else if name == "print" {
                     if args.len() != 1 {
                         return err(l, c, arg_count(1, args.len()));
                     }
@@ -1146,14 +1179,12 @@ impl<'a> C<'a> {
                 } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name)) {
                     self.args(&ps, args, l, c)?;
                     ret
-                } else if let Some((t, ..)) = self.lookup(name) {
-                    let Type::Fn(ps, ret) = t.clone() else {
-                        return err(l, c, format!("'{}' is not a function", name));
-                    };
-                    self.args(&ps, args, l, c)?;
-                    *ret
                 } else {
                     let Some((ps, ret)) = self.fns.get(name.as_str()) else {
+                        // `m.Point()`: the parser cannot tell it from a call
+                        if let Some(i) = self.prog.structs.iter().position(|s| args.is_empty() && &s.name == name) {
+                            self.named_fields(&self.structs[i], &[], &format!("struct '{}'", name), l, c)?;
+                        }
                         let mut pool = self.fn_pool(name, |_| true);
                         if name.contains('.') {
                             pool.extend(self.declared(name, crate::fs::FNS.iter().chain(crate::ui::FNS).copied()));
@@ -1161,7 +1192,9 @@ impl<'a> C<'a> {
                             pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
-                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name));
+                        let hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));
+                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name))
+                            .map_err(|e| CompileError { msg: e.msg + &hint, ..e });
                     };
                     self.args(ps, args, l, c)?;
                     ret.clone()

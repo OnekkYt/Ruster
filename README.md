@@ -147,6 +147,7 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 - A closure argument that spans several lines needs the call's closing `)` on its own line.
 - A thread waiting in `recv()` on a channel that nobody closes keeps the program alive after `main` returns, so close your channels.
 - A finished thread keeps its resources (such as its stack) while you hold its handle without calling `join()`; join it or let go of the handle.
+- Brackets, blocks and chains like `a + b + c` may nest at most 6000 levels deep in one function; deeper source is an error.
 
 ## Measured (hello world)
 

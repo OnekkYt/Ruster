@@ -1,0 +1,32 @@
+# `while true:` without a break of its own never falls through: no return is needed after it
+fn first_square_over(n: int) -> int:
+    var i = 0
+    while true:
+        i += 1
+        for k in 0..10:
+            if k == 2:
+                break
+        let f = fn():
+            while true:
+                break
+        f()
+        if i * i > n:
+            return i
+
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd")
+    else:
+        while true:
+            return n / 2
+
+fn main():
+    print(first_square_over(50))
+    print(half(8).unwrap())
+    let g = fn(s: str) -> str:
+        var t = s
+        while true:
+            t += s
+            if t.len() > 5:
+                return t
+    print(g("ab"))

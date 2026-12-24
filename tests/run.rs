@@ -3378,3 +3378,73 @@ fn print_into_a_full_non_blocking_pipe_loses_nothing() {
         assert!(got == want.as_bytes(), "{tag}: {} of {} bytes", got.len(), want.len());
     }
 }
+
+/// Nested literals without a declared type are checked once per level, not twice.
+#[test]
+fn nested_literals_check_fast() {
+    let n = 200;
+    let lists = format!("{}1{}", "[".repeat(n), "]".repeat(n));
+    let maps = format!("{}1{}", "{1: ".repeat(n), "}".repeat(n));
+    let index = format!("{}1{}", "[".repeat(n), "][0]".repeat(n));
+    let src = format!("fn main():\n    let a = {lists}\n    let b = {maps}\n    print({index})\n");
+    let (code, err, _) = build_files("nested_literals", &[("main.rus", &src)]);
+    assert_eq!((code, err.as_str()), (0, ""));
+}
+
+/// Source nested deeper than the compiler's stack allows is an ordinary error, and what is just below the limit builds.
+#[test]
+fn too_deep_nesting_is_an_error() {
+    let shape = |n: usize, open: &str, mid: &str, close: &str| format!("{}{mid}{}", open.repeat(n), close.repeat(n));
+    let print = |e: String| format!("fn main():\n    print({e})\n");
+    for (name, make) in [
+        ("brackets", &(|n| print(shape(n, "(", "1", ")"))) as &dyn Fn(usize) -> String),
+        ("calls", &|n| format!("fn f(x: int) -> int:\n    return x\n{}", print(shape(n, "f(", "1", ")")))),
+        ("minus", &|n| print(shape(n, "-", "1", ""))),
+        ("not", &|n| print(shape(n, "not ", "true", ""))),
+        ("sum", &|n| print(shape(n, "", "1", " + 1"))),
+        ("methods", &|n| print(shape(n, "", "\"a\"", ".slice(0, 1)"))),
+        ("type", &|n| format!("fn f(x: {}):\n    print(1)\nfn main():\n    print(1)\n", shape(n, "list[", "int", "]"))),
+        ("blocks", &|n| format!("fn main():\n{}{}print(1)\n", (1..=n).map(|k| format!("{}if true:\n", " ".repeat(k))).collect::<String>(), " ".repeat(n + 1))),
+    ] {
+        let (code, err, _) = build_files("deep", &[("main.rus", &make(5900))]);
+        assert_eq!((code, err.as_str()), (0, ""), "{name}");
+        if name == "blocks" { continue } // 100000 lines, each longer than the one before
+        for head in ["", "use autofix\n"] {
+            let (code, err, _) = build_files("deep", &[("main.rus", &(head.to_string() + &make(100_000)))]);
+            assert_eq!(code, 1, "{name}: {err}");
+            assert!(err.starts_with("main.rus:") && err.ends_with(": error: nested too deeply (more than 6000 levels)\n"), "{name}: {err}");
+        }
+    }
+}
+
+/// Calls of other languages' built-ins, and `+` of text and another type, name the Ruster way after the usual error.
+#[test]
+fn beginner_hints() {
+    for (body, want) in [
+        ("print(len([1]))", "3:11: error: unknown function 'len' (write 'x.len()')"),
+        ("print(str(1))", "3:11: error: unknown function 'str' (write 'x.to_str()')"),
+        ("print(int(\"1\"))", "3:11: error: unknown function 'int' (write 'x.to_int()')"),
+        ("let s = input()", "3:13: error: unknown function 'input' (write 'io.read_line()', with 'use io' at the top)"),
+        ("for i in range(3):\n        print(i)", "3:14: error: unknown function 'range' (write 'for i in 0..n')"),
+        ("for i in range(1, 3):\n        print(i)", "3:14: error: unknown function 'range' (write 'for i in 0..n')"),
+        ("print(\"n = \" + 5)", "3:20: error: expected str, found int (use '.to_str()' to make it text)"),
+        ("print(\"n = \" + 5.5 + \"!\")", "3:20: error: expected str, found float (use '.to_str()' to make it text)"),
+        ("print(\"n = \" + true)", "3:20: error: expected str, found bool (use '.to_str()' to make it text)"),
+        // no hint: nothing to convert, or another operator
+        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int]"),
+        ("print(\"5\" == 5)", "3:18: error: expected str, found int"),
+        ("print(5 + \"a\")", "3:15: error: expected int, found str"),
+        // the usual suggestion stays
+        ("let lens = fn(): print(1)\n    len()", "4:5: error: unknown function 'len' (did you mean 'lens'?) (write 'x.len()')"),
+    ] {
+        for head in ["use fs", "use autofix"] {
+            if want.contains("did you mean") && head == "use autofix" { continue } // fixed
+            let src = format!("{head}\nfn main():\n    {body}\n");
+            let (code, err, _) = build_files("hints", &[("main.rus", &src)]);
+            assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{src}");
+        }
+    }
+    // a declared `len` is just a function
+    let (code, err, _) = build_files("hints", &[("main.rus", "fn len(x: int) -> int:\n    return x\nfn main():\n    print(len(1))\n")]);
+    assert_eq!((code, err.as_str()), (0, ""));
+}

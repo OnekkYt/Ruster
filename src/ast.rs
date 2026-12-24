@@ -126,9 +126,9 @@ pub struct Expr {
     pub wrap: RefCell<Option<(WrapKind, Type)>>,
 }
 
-/// `T` into `T?` (some) or `T!` (ok); an `error` into `T!` (err).
+/// `T` into `T?` (some), `T!` (ok) or `T?!` (ok of some); an `error` into `T!` (err).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum WrapKind { Some, Ok, Err }
+pub enum WrapKind { Some, Ok, OkSome, Err }
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {

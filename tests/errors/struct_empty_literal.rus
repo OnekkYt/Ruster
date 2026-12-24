@@ -1,0 +1,5 @@
+# error: missing field 'x'
+struct point:
+    x: int
+fn main():
+    let p = point()

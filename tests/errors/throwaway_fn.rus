@@ -1,0 +1,5 @@
+# error: '_' cannot be a function name
+fn _():
+    print(1)
+fn main():
+    print(2)

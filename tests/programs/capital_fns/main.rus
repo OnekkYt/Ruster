@@ -1,0 +1,33 @@
+# the case of a name does not decide what `name(...)` is
+use capitals
+
+fn Foo() -> int:
+    return 1
+
+fn Bar(n: int) -> int:
+    return n
+
+struct point:
+    x: int
+    y: int
+
+struct Pt:
+    p: point
+
+fn call(F: fn() -> int) -> int:
+    return F()
+
+fn main():
+    print(Foo())
+    print(Bar(2))
+    let F = fn() -> int: return Foo() + 2
+    print(F())
+    print(call(F) + call(Foo))
+    let g = fn() -> int: return F()
+    print(g())
+    let p = Pt(p: point(x: 5, y: 6))
+    print(p.p.x)
+    let point = point(x: 7, y: 8)
+    print(point.x)
+    print(capitals.Make().x)
+    print(capitals.spot(x: 10).x)

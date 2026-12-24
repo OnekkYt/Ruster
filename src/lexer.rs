@@ -49,13 +49,8 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
     while i < c.len() {
         let col = (i - ls + 1) as u32;
         if bol && depth == 0 {
-            let mut n = 0;
-            while i + n < c.len() && (c[i + n] == ' ' || c[i + n] == '\t') {
-                if c[i + n] == '\t' {
-                    return err(line, (i + n - ls + 1) as u32, "tabs are not allowed for indentation");
-                }
-                n += 1;
-            }
+            let n = c[i..].iter().take_while(|&&ch| ch == ' ' || ch == '\t').count();
+            let tab = c[i..i + n].iter().position(|&ch| ch == '\t');
             i += n;
             if i >= c.len() {
                 break;
@@ -70,6 +65,9 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
                     ls = i;
                 }
                 continue;
+            }
+            if let Some(t) = tab {
+                return err(line, col + t as u32, "tabs are not allowed for indentation");
             }
             let top = *indents.last().unwrap();
             if n > top {
@@ -313,6 +311,10 @@ mod tests {
     #[test]
     fn tab_error() {
         assert!(lex("if a:\n\tb\n").unwrap_err().msg.contains("tabs are not allowed"));
+        let e = lex("if a:\n  \t b\n").unwrap_err();
+        assert_eq!((e.line, e.col), (2, 3));
+        // blank and comment-only lines may hold anything
+        assert_eq!(toks("if a:\n\t\n    b\n \t # c\n\t\r\n    c\n\t"), toks("if a:\n    b\n    c\n"));
     }
 
     #[test]

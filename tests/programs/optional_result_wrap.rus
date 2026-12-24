@@ -1,0 +1,51 @@
+# a plain value where `T?!` is expected is wrapped twice: ok(some(value))
+struct P:
+    v: int?!
+
+fn find(n: int) -> int?!:
+    if n == 0:
+        return none
+    if n < 0:
+        return error("neg")
+    let half: int? = n / 2
+    if n > 100:
+        return half
+    return n
+
+fn name(n: int) -> str?!:
+    if n == 0:
+        return error("zero")
+    return "n" + n.to_str()
+
+fn names() -> list[str]?!:
+    return ["a" + "b"]
+
+fn err_value(plain: bool) -> error?!:
+    if plain:
+        return error("an err")
+    let e: error? = error("a value")
+    return e
+
+fn show(r: int?!):
+    match r:
+        ok v:
+            match v:
+                some n: print(n)
+                none: print("none")
+        err e: print(e.message)
+
+fn main():
+    show(find(5))
+    show(find(0))
+    show(find(-1))
+    show(find(200))
+    show(7)
+    print(name(3).unwrap().unwrap())
+    print(names().unwrap().unwrap()[0])
+    let xs: list[str?!] = ["x" + "y", none, error("bad")]
+    print(xs[0].unwrap().unwrap())
+    show(P(v: 8).v)
+    match err_value(true):
+        ok v: print("ok")
+        err e: print(e.message)
+    print(err_value(false).unwrap().unwrap().message)

@@ -61,7 +61,8 @@ fn stmt_threads(s: &Stmt) -> bool {
 
 fn expr_threads(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Call { name, args } => name == "spawn" || name == "channel" || args.iter().any(expr_threads),
+        // By type, as a local may be named `spawn`; a fn of this type has it in its signature.
+        ExprKind::Call { args, .. } => matches!(ty(e), Type::Thread | Type::Channel(_)) || args.iter().any(expr_threads),
         ExprKind::Closure { params, ret, body } => {
             params.iter().any(|(_, t)| te_threads(t))
                 || ret.as_ref().is_some_and(te_threads)
@@ -778,6 +779,13 @@ impl<'a> Cx<'a> {
 
     fn lookup(&self, n: &str) -> V { self.local(n).expect("checker resolved name") }
 
+    /// The value in box `slot`, borrowed.
+    fn read_box(&mut self, slot: V) -> V {
+        let v = self.f.vreg();
+        self.push(Load(v, slot, 16));
+        v
+    }
+
     /// The variable in `slot`'s value: owned (inc'd) if it is a ref.
     fn read_var(&mut self, slot: V, is_ref: bool) -> V {
         let boxed = self.boxes.contains(&slot);
@@ -822,15 +830,17 @@ impl<'a> Cx<'a> {
                 match &target.kind {
                     ExprKind::Name(n) => {
                         let dst = self.lookup(n);
-                        let v = self.val(value);
-                        let cur = if self.boxes.contains(&dst) {
-                            let cur = self.f.vreg();
-                            self.push(Load(cur, dst, 16));
-                            cur
+                        // Unlike the 1 of `x += 1`, most values may run a closure that changes a boxed variable: read it first.
+                        let plain = matches!(value.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Name(_));
+                        let early = self.boxes.contains(&dst) && op.is_some() && !plain;
+                        let v = if early {
+                            let cur = self.read_box(dst);
+                            self.compound(op.unwrap(), cur, value, &t, s.line)
                         } else {
-                            dst
+                            let v = self.val(value);
+                            let cur = if self.boxes.contains(&dst) { self.read_box(dst) } else { dst };
+                            self.combine(*op, cur, v, &t, s.line) // the variable is borrowed as is
                         };
-                        let v = self.combine(*op, cur, v, &t, s.line); // the variable is borrowed as is
                         self.store(dst, v, t.is_ref());
                     }
                     ExprKind::Field(x, f) if is_weak(self.prog, x, f) => {
@@ -1182,10 +1192,12 @@ impl<'a> Cx<'a> {
     fn expr(&mut self, e: &Expr) -> Option<V> {
         let v = self.expr_unwrapped(e);
         let Some((kind, _)) = *e.wrap.borrow() else { return v };
-        let v = v.expect("only values are wrapped");
+        let mut v = v.expect("only values are wrapped");
+        if kind == WrapKind::OkSome { v = self.wrapper(1, v, ty(e).is_ref()); }
         let (tag, payload_ref) = match kind {
             WrapKind::Some => (1, ty(e).is_ref()),
             WrapKind::Ok => (0, ty(e).is_ref()),
+            WrapKind::OkSome => (0, true),
             WrapKind::Err => (1, true), // the payload is the error
         };
         Some(self.wrapper(tag, v, payload_ref))
@@ -1482,6 +1494,21 @@ impl<'a> Cx<'a> {
                     B::And | B::Or => unreachable!(),
                 }
             }
+            ExprKind::Call { name, args } if self.local(name).is_some() => {
+                let slot = self.lookup(name);
+                let mark = self.mark();
+                let c = self.read_var(slot, true); // held for the call: the body may reassign the variable
+                self.hold(c);
+                let mut vs = self.vals(&args.iter().collect::<Vec<_>>());
+                self.unhold(mark);
+                let code = self.f.vreg();
+                self.push(Load(code, c, 16));
+                vs.insert(0, c); // borrowed by the call; the args move in
+                let dst = (ty(e) != Type::Void).then(|| self.f.vreg());
+                self.push(CallInd(dst, code, vs));
+                self.dec(c);
+                return dst;
+            }
             ExprKind::Call { name, args } if name == "print" => {
                 let rt = match ty(&args[0]) {
                     Type::Int => "rt_print_int",
@@ -1547,21 +1574,6 @@ impl<'a> Cx<'a> {
                 let r = self.call(&rt, vs.clone());
                 for v in vs { self.dec(v); } // string args are borrowed by the runtime
                 return Some(r);
-            }
-            ExprKind::Call { name, args } if self.local(name).is_some() => {
-                let slot = self.lookup(name);
-                let mark = self.mark();
-                let c = self.read_var(slot, true); // held for the call: the body may reassign the variable
-                self.hold(c);
-                let mut vs = self.vals(&args.iter().collect::<Vec<_>>());
-                self.unhold(mark);
-                let code = self.f.vreg();
-                self.push(Load(code, c, 16));
-                vs.insert(0, c); // borrowed by the call; the args move in
-                let dst = (ty(e) != Type::Void).then(|| self.f.vreg());
-                self.push(CallInd(dst, code, vs));
-                self.dec(c);
-                return dst;
             }
             ExprKind::Closure { params, ret, body } => self.closure(params, ret, body),
             ExprKind::Call { name, args } => {

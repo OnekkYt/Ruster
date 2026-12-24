@@ -43,8 +43,8 @@ fn signal_of(s: &std::process::ExitStatus) -> i32 {
 fn signal_of(_: &std::process::ExitStatus) -> i32 { 0 }
 
 fn main() {
-    // Deeply nested sources recurse deeply in the parser and checker.
-    std::thread::Builder::new().stack_size(256 << 20).spawn(real_main).unwrap().join().unwrap();
+    // Deeply nested sources recurse deeply in the parser, the checker and lowering (see `MAX_DEPTH` in parser.rs).
+    std::thread::Builder::new().stack_size(512 << 20).spawn(real_main).unwrap().join().unwrap();
 }
 
 fn real_main() {
