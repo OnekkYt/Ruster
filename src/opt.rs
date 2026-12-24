@@ -268,8 +268,8 @@ fn assign(f: &Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: 
         }
         let free = |r: Reg| taken[r as usize].range(..=e).next_back().is_none_or(|(_, &end)| end < s);
         let usable = |r: &Reg| {
-            // Another callee-saved register costs a store and a load.
-            free(*r) && if CALLEE_SAVED.contains(r) { saved.contains(r) || weight[v as usize] > 2.0 } else { !across }
+            // Another callee-saved register costs a store and a load in every call, also in those that leave early.
+            free(*r) && if CALLEE_SAVED.contains(r) { saved.contains(r) || weight[v as usize] > 4.0 } else { !across }
         };
         let hinted = loc.get(hint[v as usize] as usize).and_then(|l| match l { Loc::Reg(r) => Some(*r), _ => None });
         let Some(r) = hinted.into_iter().chain(arg[v as usize]).chain(CALLER_SAVED).chain(CALLEE_SAVED).find(usable) else { continue };

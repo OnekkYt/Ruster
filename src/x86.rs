@@ -187,6 +187,12 @@ impl Asm {
     pub fn ud2(&mut self) { self.b(&[0x0F, 0x0B]) }
     pub fn jmp_rel32(&mut self) -> usize { self.rel32(&[0xE9]) }
     pub fn jcc_rel32(&mut self, c: Cond) -> usize { self.rel32(&[0x0F, 0x80 + c as u8]) }
+    /// The one-byte forms return the offset of the byte for `patch_rel8`.
+    pub fn jmp_rel8(&mut self) -> usize { self.b(&[0xEB, 0]); self.code.len() - 1 }
+    pub fn jcc_rel8(&mut self, c: Cond) -> usize { self.b(&[0x70 + c as u8, 0]); self.code.len() - 1 }
+    pub fn patch_rel8(&mut self, at: usize, target: usize) {
+        self.code[at] = i8::try_from(target as i64 - (at as i64 + 1)).expect("rel8 out of range") as u8;
+    }
     pub fn call_rel32(&mut self) -> usize { self.rel32(&[0xE8]) }
     /// `call qword [rip + disp32]`; returns the disp32 offset (patched like a rel32).
     pub fn call_rip_mem(&mut self) -> usize { self.rel32(&[0xFF, 0x15]) }
@@ -233,6 +239,25 @@ mod tests {
         assert_eq!(enc(|a| a.idiv(Rcx)), [0x48, 0xf7, 0xf9]);
         assert_eq!(enc(|a| a.cqo()), [0x48, 0x99]);
         assert_eq!(enc(|a| a.imul_rr(Rax, Rcx)), [0x48, 0x0f, 0xaf, 0xc1]);
+    }
+
+    #[test]
+    fn patching_short_jumps() {
+        let mut a = Asm::new();
+        let (fwd, start) = (a.jcc_rel8(Cond::L), a.code.len());
+        a.ud2();
+        let back = a.jmp_rel8();
+        a.patch_rel8(back, start);
+        a.patch_rel8(fwd, a.code.len());
+        assert_eq!(a.code, [0x7c, 4, 0x0f, 0x0b, 0xeb, 0xfc]); // jl +4; ud2; jmp to the ud2
+    }
+
+    #[test]
+    #[should_panic(expected = "rel8 out of range")]
+    fn rel8_out_of_range_panics() {
+        let mut a = Asm::new();
+        let at = a.jmp_rel8();
+        a.patch_rel8(at, at + 1 + 128);
     }
 
     #[test]

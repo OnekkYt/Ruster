@@ -191,7 +191,29 @@ const SYSV_ARGS: [Reg; 6] = [Rdi, Rsi, Rdx, Rcx, R8, R9];
 
 fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups, mode: Mode) {
     let p = &if mode == Mode::Slots { opt::all_slots(f) } else { opt::plan(f) };
-    let mut e = Emit { a, fx, p, frame: (p.frame + 15) & !15, abi: f.abi, mode, jumps: vec![], next: None };
+    let start = (a.code.len(), fx.funcs.len(), fx.data.len(), fx.imports.len(), fx.sysv_imports.len());
+    let (off, jumps) = emit_blocks(a, p, fx, mode, vec![]);
+    if mode == Mode::Slots {
+        for (at, b) in jumps { a.patch_rel32(at, off[b as usize]); }
+        return;
+    }
+    // Again, now that the distances are known: a jump that reaches its block with one byte gets the short form.
+    // That only brings blocks closer to each other, so what fits stays fitting.
+    let short: Vec<bool> = jumps.iter().map(|&(at, b)| i8::try_from(off[b as usize] as i64 - (at as i64 + 4)).is_ok()).collect();
+    a.code.truncate(start.0);
+    fx.funcs.truncate(start.1);
+    fx.data.truncate(start.2);
+    fx.imports.truncate(start.3);
+    fx.sysv_imports.truncate(start.4);
+    let (off, jumps) = emit_blocks(a, p, fx, mode, short.clone());
+    for ((at, b), short) in jumps.into_iter().zip(short) {
+        if short { a.patch_rel8(at, off[b as usize]) } else { a.patch_rel32(at, off[b as usize]) }
+    }
+}
+
+/// Emit the function with unpatched jumps; returns the blocks' offsets and the jumps (offset to patch, target).
+fn emit_blocks(a: &mut Asm, p: &Plan, fx: &mut Fixups, mode: Mode, short: Vec<bool>) -> (Vec<usize>, Vec<(usize, BlockId)>) {
+    let mut e = Emit { a, fx, p, frame: (p.frame + 15) & !15, abi: p.f.abi, mode, jumps: vec![], short, next: None };
     e.prologue();
     let mut block_off = vec![0usize; p.f.blocks.len()];
     for (k, &b) in p.order.iter().enumerate() {
@@ -209,9 +231,7 @@ fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups, mode: Mode) {
             e.inst(inst);
         }
     }
-    for (at, b) in std::mem::take(&mut e.jumps) {
-        e.a.patch_rel32(at, block_off[b as usize]);
-    }
+    (block_off, e.jumps)
 }
 
 /// The second operand of a two-operand instruction.
@@ -225,8 +245,10 @@ struct Emit<'a> {
     frame: i32,
     abi: Abi,
     mode: Mode,
-    /// rel32 sites awaiting a block's address
+    /// rel32 (or rel8) sites awaiting a block's address
     jumps: Vec<(usize, BlockId)>,
+    /// per jump: known to reach with a rel8 (empty: nothing is known yet)
+    short: Vec<bool>,
     /// the block emitted after this one
     next: Option<BlockId>,
 }
@@ -394,11 +416,16 @@ impl Emit<'_> {
         true
     }
 
-    fn jcc(&mut self, c: Cond, b: BlockId) { let at = self.a.jcc_rel32(c); self.jumps.push((at, b)); }
+    fn is_short(&self) -> bool { self.short.get(self.jumps.len()) == Some(&true) }
+
+    fn jcc(&mut self, c: Cond, b: BlockId) {
+        let at = if self.is_short() { self.a.jcc_rel8(c) } else { self.a.jcc_rel32(c) };
+        self.jumps.push((at, b));
+    }
 
     fn jmp(&mut self, b: BlockId) {
         if self.mode != Mode::Slots && self.next == Some(b) { return }
-        let at = self.a.jmp_rel32();
+        let at = if self.is_short() { self.a.jmp_rel8() } else { self.a.jmp_rel32() };
         self.jumps.push((at, b));
     }
 
