@@ -64,15 +64,42 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
         print(clean.len(), "names:", clean.join(" "))    # 3 names: ADA ZOE ŁUKASZ
         print(max(3, 7), abs(-2.5), 1e3)                 # 7 2.5 1000.0
 
-`print(a, b, ...)` writes its values (`int`, `float`, `bool`, `str`) on one line with a space between them; `print()` writes
-an empty line. Lists, maps, structs and optionals cannot be printed: use `xs.join(" ")` or print their parts.
+`print(a, b, ...)` writes its values on one line with a space between them; `print()` writes an empty line. It takes every
+value, and `x.to_str()` gives the same text as a `str`:
+
+    struct Point:
+        x: int
+        y: int
+
+    fn main():
+        let p = Point(x: 1, y: 2)
+        print([1, 2], ["a", "b"], {"k": 1.5})            # [1, 2] ["a", "b"] {"k": 1.5}
+        print(p, "4".to_int(), "four".to_int())          # Point(x: 1, y: 2) 4 none
+        print("points: " + [p, p].to_str())              # points: [Point(x: 1, y: 2), Point(x: 1, y: 2)]
+
+| Value | Text |
+|---|---|
+| list, map | `[1, 2, 3]`, `{"a": 1, "b": 2}`, `[]`, `{}` |
+| struct, enum | `Point(x: 1, y: 2)`, `Shape.Circle(r: 2.0)`, `Shape.Empty`; types of a module without the module's name |
+| `T?` | the value itself, or `none` |
+| `T!` | the value itself, or `error("message")`; a `-> !` function that went well gives `ok` |
+| `error` | `error("message")` |
+| `weak` field | `weak Node` or `none`, never what is in it |
+| function, thread, channel, window parts | `fn`, `thread`, `channel`, `ui.Button`, ... |
+
+- A `str` on its own prints as it is. Inside a list, map, struct, enum or error it is in quotes, with `\n`, `\t`, `\r`, `\"` and `\\`
+  for those characters.
+- Where a value turns up again inside itself, the text has `...`. The same value twice side by side is printed twice.
+- Values print up to 1000 deep inside each other, then `...` stands for the rest (a chain of 200,000 nodes shows its first
+  1000). A list may be as long as you like.
 
 | On | Methods |
 |---|---|
+| every value | `to_str()`, the text that `print` writes |
 | `str` | `len()`, `slice(a, b)`, `split(sep)`, `find(s) -> int?`, `contains(s)`, `starts_with(s)`, `ends_with(s)`, `replace(old, new)`, `trim()`, `upper()`, `lower()`, `to_int() -> int?`, `to_float() -> float?` |
 | `list[T]` | `len()`, `push(v)`, `pop()`, `insert(i, v)`, `remove(i) -> T`, `reverse()`, `sort()`, `sort_by(f)`, `slice(a, b)`, `contains(v)`, `join(sep)` (`list[str]`) |
 | `map[K, V]` | `len()`, `keys()`, `contains(k)`, `get(k) -> V?`, `remove(k) -> bool` |
-| `int`, `float`, `bool` | `to_str()`; `int.to_float()`, `float.to_int()` |
+| `int`, `float` | `int.to_float()`, `float.to_int()` |
 | `int`, `float` | functions `min(a, b)`, `max(a, b)`, `abs(x)`; a function or variable of yours with such a name is used instead |
 
 - `upper` and `lower` change ASCII letters and the letters from `À` to `ž` (U+00C0 to U+017F: Polish, Czech, German, French,
