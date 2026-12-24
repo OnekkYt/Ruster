@@ -273,7 +273,8 @@ pub fn add_sys_runtime(m: &mut Module, prog: &Program, target: Target, threaded:
         m.funcs.push(rt_os_exit(threaded));
         if target == Target::Linux {
             // `_start` becomes a function that saves argv and goes on with the old one.
-            m.funcs.iter_mut().find(|f| f.name == "_start").unwrap().name = "rt_start".into();
+            let start = m.funcs.iter_mut().find(|f| f.name == "_start").unwrap();
+            (start.name, start.abi) = ("rt_start".into(), Abi::Internal);
             m.funcs.extend([start_with_args(), rt_os_args(), rt_os_env(), rt_cstr_to_str()]);
             m.data.push(("os_argv".into(), 8));
         }

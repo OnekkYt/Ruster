@@ -1683,6 +1683,8 @@ mod pe_tests {
             ("os", "print(os.args().len())", &["kernel32.dll!GetCommandLineW", "kernel32.dll!LocalFree", "kernel32.dll!WideCharToMultiByte", "shell32.dll!CommandLineToArgvW"]),
             ("os", "print(os.env(\"A\").unwrap().len())", &["kernel32.dll!GetEnvironmentVariableW", "kernel32.dll!WideCharToMultiByte"]),
             ("os", "os.exit(1)", &[]),
+            ("fs", "fs.append(\"a\", \"b\").unwrap()", &["kernel32.dll!CloseHandle", "kernel32.dll!CreateFileW", "kernel32.dll!GetFileAttributesW"]),
+            ("fs", "fs.delete(\"a\").unwrap()", &["kernel32.dll!DeleteFileW", "kernel32.dll!GetFileAttributesW"]),
         ] {
             let imports = |src: String| -> std::collections::BTreeSet<String> {
                 std::fs::write(dir.join("main.rus"), src).unwrap();
@@ -2595,6 +2597,23 @@ mod linux_ui_tests {
     }
 
     /// A worker panics while the main thread paints in run(): one message, exit code 101.
+    /// `time`, `random` and `os` in a window program with a thread; `os.exit` from a handler is no leak.
+    #[test]
+    fn linux_ui_std_modules() {
+        let dir = temp_dir("std");
+        let app = dir.join("app");
+        std::fs::write(&app, build_linux_ui(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/std.rus"), true)).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (args, want, code) in [("'a b' ''", "a b|\ntrue\nżółw\ntrue\n", "0"), ("x exit", "x|exit\ntrue\nżółw\nexit\n", "5")] {
+            let _guard = XVFB_LOCK.lock().unwrap();
+            let out = Command::new("xvfb-run").args(["-a", "sh", "-c", &format!("./app {args} 2>err.txt; echo $? >code.txt")])
+                .current_dir(&dir).env("RUSTER_TEST", "żółw").stdin(Stdio::null()).output().unwrap();
+            let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+            assert_eq!((String::from_utf8_lossy(&out.stdout).as_ref(), read("err.txt").as_str(), read("code.txt").trim()), (want, "", code), "{args}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn linux_ui_panic_in_worker() {
         let (out, _) = run_winpack_self_test("ui_panic_in_worker");

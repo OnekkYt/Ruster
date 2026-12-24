@@ -604,7 +604,9 @@ pub fn add_os_linux(m: &mut Module, gui: bool, threaded: bool) {
         os_alloc(),
         wrap("os_free", 2, 11, &[]),
         wrap("os_open_read", 1, 2, &[0, 0]),
-        wrap("os_open_write", 1, 2, &[0x241, 0o644]),
+        wrap("os_open_write", 1, 2, &[0x241, 0o644]),  // O_WRONLY | O_CREAT | O_TRUNC
+        wrap("os_open_append", 1, 2, &[0x441, 0o644]), // O_WRONLY | O_CREAT | O_APPEND
+        wrap("os_delete", 1, 87, &[]),                 // unlink
         wrap("os_close", 1, 3, &[]),
         os_exists(),
         os_init(gui, threaded),

@@ -305,28 +305,52 @@ fn os_free() -> Func {
     f.finish()
 }
 
-/// `name`(cpath) -> HANDLE or -errno: CreateFileW(path16, access, share all, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL).
-/// CreateFileW on a directory fails with ERROR_ACCESS_DENIED, so directories are caught first, as Linux's EISDIR.
-fn os_open(name: &str, access: i64, disposition: i64) -> Func {
-    let mut f = FnBuilder::new(name, 1);
+/// (`cpath` as UTF-16, 0): the start of `os_open` and `os_delete`, which return -errno for invalid UTF-8 and for a
+/// directory: CreateFileW and DeleteFileW on one fail with ERROR_ACCESS_DENIED, Linux says EISDIR.
+fn file_path(f: &mut FnBuilder) -> (V, V) {
     let path = f.param(0);
-    let p = call(&mut f, "rt_utf8_to_utf16", vec![path]);
-    let (zero, einval) = (k(&mut f, 0), k(&mut f, -22));
-    ret_if(&mut f, Cond::E, p, zero, einval);
-    let a = imp(&mut f, "GetFileAttributesW", vec![p]);
-    let a = dword(&mut f, a);
-    let (dir_bit, none) = (k(&mut f, 0x10), k(&mut f, 0xffff_ffff));
-    let isdir = bin(&mut f, BinOp::And, a, dir_bit);
-    let (exists, dir, create) = (f.block(), f.block(), f.block());
-    let found = cmp(&mut f, Cond::Ne, a, none);
-    f.push(Branch(found, exists, create));
+    let p = call(f, "rt_utf8_to_utf16", vec![path]);
+    let (zero, einval) = (k(f, 0), k(f, -22));
+    ret_if(f, Cond::E, p, zero, einval);
+    let a = imp(f, "GetFileAttributesW", vec![p]);
+    let a = dword(f, a);
+    let (dir_bit, none) = (k(f, 0x10), k(f, 0xffff_ffff));
+    let isdir = bin(f, BinOp::And, a, dir_bit);
+    let (exists, dir, file) = (f.block(), f.block(), f.block());
+    let found = cmp(f, Cond::Ne, a, none);
+    f.push(Branch(found, exists, file));
     f.switch_to(exists);
-    f.push(Branch(isdir, dir, create));
+    f.push(Branch(isdir, dir, file));
     f.switch_to(dir);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
-    let eisdir = k(&mut f, -21);
+    let eisdir = k(f, -21);
     f.push(Ret(Some(eisdir)));
-    f.switch_to(create);
+    f.switch_to(file);
+    (p, zero)
+}
+
+/// os_delete(cpath) -> 0 or -errno.
+fn os_delete() -> Func {
+    let mut f = FnBuilder::new("os_delete", 1);
+    let (p, zero) = file_path(&mut f);
+    let r = imp(&mut f, "DeleteFileW", vec![p]);
+    let r = dword(&mut f, r);
+    let (bad, ok) = (f.block(), f.block());
+    f.push(Branch(r, ok, bad));
+    f.switch_to(bad);
+    let e = call(&mut f, "os_win_error", vec![]); // before rt_mem_free, which may call VirtualFree
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Ret(Some(e)));
+    f.switch_to(ok);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Ret(Some(zero)));
+    f.finish()
+}
+
+/// `name`(cpath) -> HANDLE or -errno: CreateFileW(path16, access, share all, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL).
+fn os_open(name: &str, access: i64, disposition: i64) -> Func {
+    let mut f = FnBuilder::new(name, 1);
+    let (p, zero) = file_path(&mut f);
     // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: files other processes hold open still open, as on Linux
     let (acc, share, disp, normal) = (k(&mut f, access), k(&mut f, 7), k(&mut f, disposition), k(&mut f, 0x80));
     let h = imp(&mut f, "CreateFileW", vec![p, acc, share, zero, disp, normal, zero]);
@@ -863,6 +887,8 @@ pub fn add_os_windows(m: &mut Module, threaded: bool) {
         os_free(),
         os_open("os_open_read", 0x8000_0000, 3),   // GENERIC_READ, OPEN_EXISTING
         os_open("os_open_write", 0x4000_0000, 2),  // GENERIC_WRITE, CREATE_ALWAYS
+        os_open("os_open_append", 4, 4),           // FILE_APPEND_DATA alone: every write goes to the end; OPEN_ALWAYS
+        os_delete(),
         os_close(),
         os_exists(),
         os_init(threaded),
