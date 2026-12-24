@@ -754,6 +754,7 @@ pub fn add_rodata(m: &mut Module) {
     add("rt_str_upper", "case_upper", || case_table(true));
     add("rt_str_lower", "case_lower", || case_table(false));
     add("rt_str_replace", "msg_replace_empty", || lp(b"cannot replace an empty str"));
+    add("rt_show_open", "show_dots", || crate::fs::str_object("..."));
     add("rt_fs_list", "fs_msg_notdir", || crate::fs::str_object(": not a directory"));
 }
 

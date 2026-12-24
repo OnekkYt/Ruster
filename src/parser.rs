@@ -280,6 +280,7 @@ impl<'a> P<'a> {
                 tries.extend(KEYWORDS.iter().filter(|k| match **k {
                     "let" | "var" => self.op_at(w + 2, &["=", ":"]),
                     "not" => w != self.stmt,
+                    "in" => word != "is" || self.t[self.stmt].tok == Tok::Kw("for"), // `x is y` means `==`
                     _ => true,
                 }).map(|k| (w, k.to_string())));
             }
@@ -845,15 +846,23 @@ impl<'a> P<'a> {
             Tok::Op("<=") => BinOp::Le,
             Tok::Op(">") => BinOp::Gt,
             Tok::Op(">=") => BinOp::Ge,
+            Tok::Kw("in") => BinOp::In,
             _ => return None,
         })
     }
 
     fn cmp(&mut self) -> R<Expr> {
         let l = self.add()?;
+        let not_in = *self.peek() == Tok::Kw("not") && self.t.get(self.i + 1).is_some_and(|t| t.tok == Tok::Kw("in"));
+        if not_in { self.i += 1; }
         let Some(op) = self.cmp_op() else { return Ok(l) };
         self.i += 1;
-        let e = self.bin(op, l, Self::add)?;
+        let mut e = self.bin(op, l, Self::add)?;
+        if not_in {
+            let (line, col) = (e.line, e.col);
+            self.wrap()?;
+            e = mk(ExprKind::Unary(UnOp::Not, Box::new(e)), line, col);
+        }
         if self.cmp_op().is_some() {
             let (line, col) = self.pos();
             return err(line, col, "comparisons cannot be chained");

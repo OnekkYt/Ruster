@@ -1,5 +1,0 @@
-# error: cannot print Shape
-enum Shape:
-    Empty
-fn main():
-    print(Shape.Empty)

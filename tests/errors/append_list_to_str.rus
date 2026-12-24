@@ -1,0 +1,4 @@
+# error: 4:10: error: expected str, found list[int] (use '.to_str()' to make it text)
+fn main():
+    var s = "xs: "
+    s += [1, 2]

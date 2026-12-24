@@ -162,6 +162,8 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     let threaded = uses_threads(prog);
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
     crate::everyday::add_everyday_runtime(&mut m);
+    crate::show::add_show_runtime(&mut m);
+    crate::equal::add_eq_runtime(&mut m);
     crate::sys::add_sys_runtime(&mut m, prog, target, threaded);
     crate::fs::add_fs_list(&mut m, target);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
@@ -285,15 +287,29 @@ impl Scan {
 
 /// What lowering the functions adds to the module besides them.
 #[derive(Default)]
-struct Out {
+pub(crate) struct Out {
     /// Distinct string literals of the module; index i is rodata `strlit_<i>`.
     lits: Vec<String>,
-    /// Closure bodies and their drop fns.
-    funcs: Vec<Func>,
+    /// Closure bodies, their drop fns and the helpers made per type.
+    pub(crate) funcs: Vec<Func>,
     /// Closures made so far; closure k is `closure#<k>`.
     closures: usize,
-    /// `copy#<type>` fns generated so far (their bodies are in `funcs`).
-    copies: HashSet<String>,
+    /// Names of the helpers made per type so far, such as `copy#<type>` (their bodies are in `funcs`).
+    pub(crate) made: HashSet<String>,
+}
+
+impl Out {
+    /// The immortal string object for literal `t`: owning it needs no inc.
+    pub(crate) fn lit(&mut self, f: &mut FnBuilder, t: &str) -> V {
+        // shortcut: linear dedup; use a HashMap if programs grow thousands of literals.
+        let i = self.lits.iter().position(|l| l == t).unwrap_or_else(|| {
+            self.lits.push(t.to_string());
+            self.lits.len() - 1
+        });
+        let v = f.vreg();
+        f.push(AddrData(v, format!("strlit_{i}")));
+        v
+    }
 }
 
 /// Struct objects: header, then 8 bytes per field in declaration order.
@@ -317,7 +333,7 @@ fn is_weak(prog: &Program, x: &Expr, name: &str) -> bool {
 }
 
 /// Enum objects: header, `[16]` tag (variant index), then payload field i at `[24 + 8i]`.
-fn payload_off(i: usize) -> i32 { 24 + 8 * i as i32 }
+pub(crate) fn payload_off(i: usize) -> i32 { 24 + 8 * i as i32 }
 
 /// Offsets of the ref payload fields of variant `vi` of enum `ei`.
 fn variant_ref_fields(prog: &Program, ei: usize, vi: usize) -> Vec<i32> {
@@ -372,7 +388,7 @@ fn push_fill(f: &mut FnBuilder, ctx: V, orig: V, copy: V, fill_name: &str) {
 /// pushes `copy_fill#<t>` onto the worklist in `ctx` so arbitrary-depth graphs copy with O(1) stack.
 fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     let name = format!("copy#{t:?}");
-    if !out.copies.insert(name.clone()) { return name; }
+    if !out.made.insert(name.clone()) { return name; }
     let fill_name = format!("copy_fill#{t:?}");
     let mut f = FnBuilder::new(&name, 2);
     let (x, ctx) = (f.param(0), f.param(1));
@@ -1331,6 +1347,34 @@ impl<'a> Cx<'a> {
         slot
     }
 
+    /// Whether `x` is in the list, the str or the keys of map `c`, a value of type `t`; both are released.
+    fn contains(&mut self, t: &Type, c: V, x: V) -> V {
+        if let Type::List(et) = t {
+            let kind = match **et { Type::Str => Some(1), Type::Float => Some(2), Type::Int | Type::Bool => Some(0), _ => None };
+            let r = if let Some(kind) = kind {
+                let kind = self.konst(kind);
+                self.call("rt_list_contains", vec![c, x, kind])
+            } else {
+                let has = crate::equal::has_fn(self.prog, self.out, et);
+                self.call(&has, vec![c, x])
+            };
+            if et.is_ref() { self.dec(x); }
+            self.dec(c);
+            return r;
+        }
+        let (r, is_ref) = if let Type::Map(kt, _) = t {
+            let (slot, zero) = (self.call("rt_map_slot", vec![c, x]), self.konst(0));
+            (self.cmp(Cond::Ne, slot, zero), kt.is_ref())
+        } else {
+            let (from, zero) = (self.konst(0), self.konst(0));
+            let i = self.call("rt_str_find_from", vec![c, x, from]);
+            (self.cmp(Cond::Ge, i, zero), true)
+        };
+        self.dec(c);
+        if is_ref { self.dec(x); }
+        r
+    }
+
     /// `m[k] = v` on map `m` (borrowed, of type `mt`) with `k` and `v` owned: overwrite in place,
     /// releasing the old value and the spare key, or insert (both move in).
     fn map_store(&mut self, m: V, k: V, v: V, mt: &Type) {
@@ -1385,15 +1429,7 @@ impl<'a> Cx<'a> {
 
     /// The immortal string object for literal `t`.
     fn strlit(&mut self, t: &str) -> V {
-        // shortcut: linear dedup; use a HashMap if programs grow thousands of literals.
-        let lits = &mut self.out.lits;
-        let i = lits.iter().position(|l| l == t).unwrap_or_else(|| {
-            lits.push(t.to_string());
-            lits.len() - 1
-        });
-        let v = self.f.vreg(); // immortal: owning it needs no inc
-        self.push(AddrData(v, format!("strlit_{i}")));
-        v
+        self.out.lit(&mut self.f, t)
     }
 
     /// New block that panics `called unwrap on an error: <message>` for the err object `o` at `line`.
@@ -1413,7 +1449,7 @@ impl<'a> Cx<'a> {
         b
     }
 
-    /// The int, float, bool or str `e` as a str.
+    /// The value of `e` as a str.
     fn text(&mut self, e: &Expr) -> V {
         match ty(e) {
             Type::Float => {
@@ -1437,7 +1473,10 @@ impl<'a> Cx<'a> {
                 r
             }
             Type::Str => self.val(e),
-            t => unreachable!("checker rejects {t:?} as text"),
+            t => {
+                let (v, text) = (self.val(e), crate::show::text_fn(self.prog, self.out, &t));
+                self.call_rt(&text, vec![v])
+            }
         }
     }
 
@@ -1485,6 +1524,27 @@ impl<'a> Cx<'a> {
                 self.goto(end);
                 r
             }
+            ExprKind::Binary(B::In, x, c) => {
+                let v = self.vals(&[x, c]);
+                self.contains(&ty(c), v[1], v[0])
+            }
+            ExprKind::Binary(op @ (B::Eq | B::Ne), a, b) if ty(a).is_ref() && ty(a) != Type::Str => {
+                let is = |e: &Expr| matches!(e.kind, ExprKind::None);
+                let r = if is(a) || is(b) { // only the tag counts, whatever is in the optional
+                    let (o, tag, zero) = (self.val(if is(a) { b } else { a }), self.f.vreg(), self.konst(0));
+                    self.push(Load(tag, o, 16));
+                    self.dec(o);
+                    self.cmp(Cond::E, tag, zero)
+                } else {
+                    let v = self.vals(&[a, b]);
+                    let r = crate::equal::equal(&mut self.f, self.prog, self.out, &ty(a), v[0], v[1]);
+                    for x in v { self.dec(x); }
+                    r
+                };
+                if *op == B::Eq { return Some(r); }
+                let zero = self.konst(0);
+                self.cmp(Cond::E, r, zero)
+            }
             ExprKind::Binary(op, a, b) if ty(a) == Type::Str => {
                 let v = self.vals(&[a, b]);
                 let (x, y) = (v[0], v[1]);
@@ -1525,7 +1585,7 @@ impl<'a> Cx<'a> {
                     B::Le => self.cmp(Cond::Le, x, y),
                     B::Gt => self.cmp(Cond::G, x, y),
                     B::Ge => self.cmp(Cond::Ge, x, y),
-                    B::And | B::Or => unreachable!(),
+                    B::In | B::And | B::Or => unreachable!(),
                 }
             }
             ExprKind::Call { name, args } if self.local(name).is_some() => {
@@ -1564,10 +1624,9 @@ impl<'a> Cx<'a> {
                     Type::Int => "rt_print_int",
                     Type::Float => "rt_print_float",
                     Type::Bool => "rt_print_bool",
-                    Type::Str => "rt_print_str",
-                    _ => unreachable!("checker rejects printing lists and structs"),
+                    _ => "rt_print_str",
                 };
-                let a = self.val(&args[0]);
+                let a = if rt == "rt_print_str" { self.text(&args[0]) } else { self.val(&args[0]) };
                 self.push(Call(None, rt.into(), vec![a]));
                 if rt == "rt_print_str" { self.dec(a); }
                 return None;
@@ -1611,6 +1670,7 @@ impl<'a> Cx<'a> {
                 let rt = format!("rt_{}", name.replace('.', "_"));
                 return self.ui_call(&rt, &args.iter().collect::<Vec<_>>(), e);
             }
+            ExprKind::Method { recv, name, .. } if name == "to_str" => self.text(recv),
             ExprKind::Method { recv, name, args } if matches!(ty(recv), Type::Ui(_)) => {
                 let Type::Ui(k) = ty(recv) else { unreachable!() };
                 let rt = crate::ui::method(k, name).expect("checker resolved ui method").2;
@@ -1680,7 +1740,6 @@ impl<'a> Cx<'a> {
                 self.push(FToInt(r, x, bad));
                 r
             }
-            ExprKind::Method { recv, name, .. } if name == "to_str" => self.text(recv),
             ExprKind::Method { recv, name, .. } if name == "unwrap" => {
                 let (o, ok, tag) = (self.val(recv), self.f.block(), self.f.vreg());
                 self.push(Load(tag, o, 16));
@@ -1703,6 +1762,10 @@ impl<'a> Cx<'a> {
                 self.goto(ok);
                 return self.take_payload(r, &ty(e));
             }
+            ExprKind::Method { recv, name, args } if name == "contains" => {
+                let v = self.vals(&[&**recv, &args[0]]);
+                self.contains(&ty(recv), v[0], v[1])
+            }
             ExprKind::Method { recv, name, args } if matches!(ty(recv), Type::Map(..)) => {
                 let Type::Map(_, vt) = ty(recv) else { unreachable!() };
                 let mut parts = vec![&**recv];
@@ -1713,10 +1776,6 @@ impl<'a> Cx<'a> {
                     "len" => self.call("rt_map_len", vec![m]),
                     "keys" => self.call("rt_map_keys", vec![m]),
                     "remove" => self.call("rt_map_remove", vec![m, vs[1]]),
-                    "contains" => {
-                        let (slot, zero) = (self.call("rt_map_slot", vec![m, vs[1]]), self.konst(0));
-                        self.cmp(Cond::Ne, slot, zero)
-                    }
                     "get" => {
                         let slot = self.call("rt_map_slot", vec![m, vs[1]]);
                         let (r, hit, miss, end) = (self.f.vreg(), self.f.block(), self.f.block(), self.f.block());
@@ -1764,11 +1823,6 @@ impl<'a> Cx<'a> {
                         let (ls, lt) = (self.call("rt_str_len", vec![vs[0]]), self.call("rt_str_len", vec![vs[1]]));
                         let from = self.bin(BinOp::Sub, ls, lt);
                         self.call("rt_str_has_at", vec![vs[0], vs[1], from])
-                    }
-                    "contains" => {
-                        let (from, zero) = (self.konst(0), self.konst(0));
-                        let i = self.call("rt_str_find_from", vec![vs[0], vs[1], from]);
-                        self.cmp(Cond::Ge, i, zero)
                     }
                     _ => unreachable!("checker rejects other str methods"),
                 };
@@ -1836,13 +1890,6 @@ impl<'a> Cx<'a> {
                     "slice" => {
                         let line = self.loc(e.line);
                         Some(self.call("rt_list_slice", vec![l, vs[1], vs[2], line]))
-                    }
-                    "contains" => {
-                        let Type::List(et) = ty(recv) else { unreachable!() };
-                        let kind = self.konst(match *et { Type::Str => 1, Type::Float => 2, _ => 0 });
-                        let r = self.call("rt_list_contains", vec![l, vs[1], kind]);
-                        if et.is_ref() { self.dec(vs[1]); }
-                        Some(r)
                     }
                     "len" => Some(self.call("rt_list_len", vec![l])),
                     "pop" => {

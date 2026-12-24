@@ -1,0 +1,4 @@
+# error: 4:11: error: cannot add str and int? (use '.to_str()' to make it text)
+fn main():
+    let n = "5".to_int()
+    print("n: " + n)
