@@ -155,6 +155,13 @@ async function prepare(uri) {
     vscode.window.showErrorMessage('Open a .rus file first.');
     return;
   }
+  if (!vscode.workspace.workspaceFolders?.length) {
+    // Without a folder VS Code starts no terminal outside the home folder, and has nothing to trust.
+    const open = 'Open Folder';
+    const answer = await vscode.window.showErrorMessage('To run or build a program, its folder must be open in VS Code. Open it, then press Run again.', open);
+    if (answer === open) vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(path.dirname(doc.fileName)), { forceReuseWindow: true, filesToOpen: [doc.uri] });
+    return;
+  }
   if (!vscode.workspace.isTrusted) {
     const manage = 'Manage Workspace Trust';
     const answer = await vscode.window.showErrorMessage('This folder is in Restricted Mode, so its programs are not run or built. Trust the folder first.', manage);

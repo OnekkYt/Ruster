@@ -30,6 +30,10 @@ extension tells you that it did not find it: press **Choose ruster.exe** and pic
 
 - **"... is too old to look for errors while you write"**: your `ruster.exe` does not know the command `check` yet. Get a
   newer one. Run and Build work with the old one too.
-- **"This folder is in Restricted Mode"**: VS Code asked if you trust the folder and you said no. Press **Manage Workspace
-  Trust** and then **Trust**. Until then programs are not run, and a compiler inside the folder is not used.
+- **"its folder must be open in VS Code"**: you opened only the file, for example with a double click. Press **Open Folder**.
+- **"This folder is in Restricted Mode"**: VS Code does not trust a folder until you say so. Press **Manage Workspace
+  Trust** and then **Trust**, once for each folder. Until then programs are not run, and a compiler inside the folder is
+  not used.
+- **"The terminal process ... failed to launch (exit code: 1)"**: that is how VS Code says that a program ended early with
+  an error. The lines above it say what was wrong.
 - **To choose another compiler**: open the settings with `Ctrl+,` and search for `ruster.path`.

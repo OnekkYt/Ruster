@@ -14,7 +14,7 @@ fs.mkdirSync(path.join(dir, 'windows'), { recursive: true });
 const file = (name, text) => { fs.writeFileSync(path.join(dir, name), text); return path.join(dir, name); };
 
 const marks = new Map();
-const state = { trusted: true, path: compiler, shown: [], tasks: [], editor: undefined, picked: undefined, answer: undefined };
+const state = { trusted: true, folder: true, path: compiler, shown: [], tasks: [], editor: undefined, picked: undefined, answer: undefined };
 const on = {};
 const event = name => f => { on[name] = f; return { dispose() {} }; };
 const commands = {};
@@ -27,7 +27,7 @@ const vscode = {
   ProcessExecution: class { constructor(process, args, options) { Object.assign(this, { process, args, options }); } },
   Task: class { constructor(definition, scope, name, source, execution) { Object.assign(this, { definition, scope, name, source, execution }); } },
   languages: { createDiagnosticCollection: () => ({ set: (u, d) => marks.set(u.fsPath, d), delete: u => marks.delete(u.fsPath), dispose() {} }) },
-  commands: { registerCommand: (n, f) => { commands[n] = f; return { dispose() {} }; }, executeCommand() {} },
+  commands: { registerCommand: (n, f) => { commands[n] = f; return { dispose() {} }; }, executeCommand: (...a) => { state.commands = a; } },
   tasks: { taskExecutions: [], onDidEndTask: event('end'), executeTask: async t => { state.tasks.push(t); } },
   window: {
     get activeTextEditor() { return state.editor; },
@@ -38,7 +38,7 @@ const vscode = {
   },
   workspace: {
     get isTrusted() { return state.trusted; },
-    workspaceFolders: [{ uri: Uri.file(dir) }],
+    get workspaceFolders() { return state.folder && [{ uri: Uri.file(dir) }]; },
     getWorkspaceFolder: u => u.fsPath.startsWith(dir + path.sep) ? { uri: Uri.file(dir) } : undefined,
     getConfiguration: () => ({ get: () => state.path, update: async (_, v) => { state.path = v; } }),
     onDidSaveTextDocument: event('save'), onDidGrantWorkspaceTrust: event('trust'), onDidDeleteFiles: event('delete'),
@@ -105,8 +105,13 @@ async function main() {
   state.path = compiler; // from the user's own settings: errors work, running does not
   assert.strictEqual((await save(a)).length, 1);
 
+  // Only a file is open, no folder
+  Object.assign(state, { trusted: true, folder: false, answer: 'Open Folder' });
+  await command('ruster.run', a);
+  assert.deepStrictEqual([state.tasks.length, state.commands[0], state.commands[1].fsPath, state.commands[2].filesToOpen[0].fsPath], [0, 'vscode.openFolder', dir, a]);
+
   // Not found, then chosen
-  state.trusted = true;
+  state.folder = true;
   state.path = path.join(dir, 'nothing', exe);
   Object.assign(state, { answer: `Choose ${exe}`, picked: compiler });
   await command('ruster.run', a);
