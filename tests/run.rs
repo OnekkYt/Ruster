@@ -2544,3 +2544,209 @@ fn main():
     assert_eq!(err, "");
     assert_eq!(out, "empty\n60\n61\nhi thread\ntop\n");
 }
+
+/// Semantic autofix in the type checker, without the `use autofix` line: `flags[i]` turns it on for file i.
+mod semantic_autofix {
+    use super::{exec_retry, temp_project, unique_out};
+    use ruster::codegen::{self, Target};
+
+    /// Check the project `files` (first = entry); returns the fixes as `file:line:col: from -> to`, and the
+    /// (exit code, stdout, stderr) of the program run with leak check, or the error as `file:line:col: msg`.
+    fn fix(files: &[(&str, &str)], flags: &[bool]) -> (Vec<String>, Result<(i32, String, String), String>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = temp_project(&format!("semfix{}", N.fetch_add(1, Ordering::SeqCst)), files);
+        let (mut prog, names) = ruster::modules::load(&dir.join(files[0].0)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut fixes = vec![];
+        let r = ruster::types::check_with_autofix(&mut prog, flags, &mut fixes);
+        let fixes = fixes.iter().map(|f| format!("{}:{}:{}: {} -> {}", f.file, f.line, f.col, f.from, f.to)).collect();
+        if let Err((i, e)) = r {
+            return (fixes, Err(format!("{}:{}:{}: {}", i, e.line, e.col, e.msg)));
+        }
+        let out = unique_out(std::path::Path::new("semfix"));
+        std::fs::write(&out, codegen::compile(&ruster::lower::lower(&prog, &names, true, Target::Linux), "_start", Target::Linux)).unwrap();
+        std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let r = exec_retry(&out, None);
+        let _ = std::fs::remove_file(&out);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (fixes, Ok((r.status.code().unwrap_or(-1), text(&r.stdout), text(&r.stderr))))
+    }
+
+    /// `src` fixed with autofix makes `fixes` and prints `out`.
+    #[track_caller]
+    fn runs(src: &str, fixes: &[&str], out: &str) {
+        let (f, r) = fix(&[("main.rus", src)], &[true]);
+        assert_eq!(r, Ok((0, out.to_string(), String::new())), "fixes {f:?}");
+        assert_eq!(f, fixes);
+    }
+
+    /// With and without autofix, `src` fails with an error ending in `want.0` / `want.1`.
+    #[track_caller]
+    fn fails(src: &str, plain: &str, fixed: &str) {
+        for (on, want) in [(false, plain), (true, fixed)] {
+            let (f, r) = fix(&[("main.rus", src)], &[on]);
+            let e = r.unwrap_err();
+            assert!(e.ends_with(want), "autofix {on}: {e:?} lacks {want:?}");
+            assert!(on || f.is_empty(), "{f:?}");
+        }
+    }
+
+    /// Declarations the snippets below use; `$` is the body of main.
+    fn in_main(body: &str) -> String {
+        let decls = "struct User:\n    name: str\n    age: int\n\nenum Shape:\n    Circle(radius: int)\n    Empty\n\nfn greet(n: str):\n    print(n)\n\nfn boom() -> !:\n    return error(\"b\")\n";
+        let body: String = body.lines().map(|l| format!("    {l}\n")).collect();
+        format!("{decls}fn main():\n    let u = User(name: \"Ada\", age: 3)\n    let count = 5\n{body}")
+    }
+
+    /// One wrong word per case: the plain error with its suggestion, the fix, and what the fixed program prints.
+    #[test]
+    fn every_kind_of_name() {
+        for (body, error, fixed, out) in [
+            ("print(cuont)", "17:11: unknown name 'cuont' (did you mean 'count'?)", "17:11: cuont -> count", "5\n"),
+            ("print(True)", "17:11: unknown name 'True' (did you mean 'true'?)", "17:11: True -> true", "true\n"),
+            ("print(flase)", "17:11: unknown name 'flase' (did you mean 'false'?)", "17:11: flase -> false", "false\n"),
+            ("let o: int? = nil\nmatch o:\n    some x: print(x)\n    none: print(0)", "17:19: unknown name 'nil' (did you mean 'none'?)", "17:19: nil -> none", "0\n"),
+            ("println(1)", "17:5: unknown function 'println' (did you mean 'print'?)", "17:5: println -> print", "1\n"),
+            ("pritn(1)", "17:5: unknown function 'pritn' (did you mean 'print'?)", "17:5: pritn -> print", "1\n"),
+            ("greeet(\"x\")", "17:5: unknown function 'greeet' (did you mean 'greet'?)", "17:5: greeet -> greet", "x\n"),
+            ("let hello = fn(): print(8)\nhelo()", "18:5: unknown function 'helo' (did you mean 'hello'?)", "18:5: helo -> hello", "8\n"),
+            ("let f: fn(str) = gret\nf(\"y\")", "17:22: unknown name 'gret' (did you mean 'greet'?)", "17:22: gret -> greet", "y\n"),
+            ("print(u.nmae)", "17:11: struct 'User' has no field 'nmae' (did you mean 'name'?)", "17:11: nmae -> name", "Ada\n"),
+            ("u.agee += 1\nprint(u.age)", "17:5: struct 'User' has no field 'agee' (did you mean 'age'?)", "17:5: agee -> age", "4\n"),
+            ("var total = 1\ntotla = 2\nprint(total)", "18:5: unknown name 'totla' (did you mean 'total'?)", "18:5: totla -> total", "2\n"),
+            ("print(Usr(name: \"B\", age: 1).name)", "17:11: unknown struct 'Usr' (did you mean 'User'?)", "17:11: Usr -> User", "B\n"),
+            ("print(User(name: \"B\", aeg: 7).age)", "17:32: struct 'User' has no field 'aeg' (did you mean 'age'?)", "17:32: aeg -> age", "7\n"),
+            ("match Shape.Cicrle(radius: 4):\n    Circle(r): print(r)\n    Empty: print(0)", "17:11: enum 'Shape' has no variant 'Cicrle' (did you mean 'Circle'?)", "17:11: Cicrle -> Circle", "4\n"),
+            ("match Shape.Circle(raduis: 4):\n    Circle(r): print(r)\n    Empty: print(0)", "17:32: variant 'Circle' has no field 'raduis' (did you mean 'radius'?)", "17:32: raduis -> radius", "4\n"),
+            // exhaustive only once the arm is fixed
+            ("match Shape.Circle(radius: 4):\n    Cicrle(r): print(r)\n    Empty: print(0)", "18:9: enum 'Shape' has no variant 'Cicrle' (did you mean 'Circle'?)", "18:9: Cicrle -> Circle", "4\n"),
+            ("match Shpae.Empty:\n    Circle(r): print(r)\n    Empty: print(0)", "17:11: unknown name 'Shpae' (did you mean 'Shape'?)", "17:11: Shpae -> Shape", "0\n"),
+            ("let o: int? = 6\nmatch o:\n    smoe(x): print(x)\n    none: print(0)", "19:9: int? has no variant 'smoe' (did you mean 'some'?)", "19:9: smoe -> some", "6\n"),
+            ("let o: int? = none\nmatch o:\n    some x: print(x)\n    null: print(0)", "20:9: int? has no variant 'null' (did you mean 'none'?)", "20:9: null -> none", "0\n"),
+            ("match boom():\n    ok: print(1)\n    err e: print(e.mesage)", "19:22: error has no field 'mesage' (did you mean 'message'?)", "19:22: mesage -> message", "b\n"),
+            ("let x: string = \"s\"\nprint(x)", "17:5: unknown type 'string' (did you mean 'str'?)", "17:5: string -> str", "s\n"),
+            ("let x: map[str, list[Usre]] = {\"a\": [u]}\nprint(x[\"a\"][0].age)", "17:5: unknown type 'Usre' (did you mean 'User'?)", "17:5: Usre -> User", "3\n"),
+            ("let f = fn(x: i64) -> int: return x\nprint(f(2))", "17:13: unknown type 'i64' (did you mean 'int'?)", "17:13: i64 -> int", "2\n"),
+            ("print([1, 2].length())", "17:11: no method 'length' on list[int] (did you mean 'len'?)", "17:11: length -> len", "2\n"),
+            ("print(count.to_string())", "17:11: no method 'to_string' on int (did you mean 'to_str'?)", "17:11: to_string -> to_str", "5\n"),
+            ("let m = {\"a\": 1}\nprint(m.has(\"a\"))", "18:11: no method 'has' on map[str, int] (did you mean 'contains'?)", "18:11: has -> contains", "true\n"),
+            ("let t = spawn(fn(): print(1))\nt.jion()", "18:5: no method 'jion' on thread (did you mean 'join'?)", "18:5: jion -> join", "1\n"),
+            // the literal's first element or entry is checked twice
+            ("print([cuont, 1][0])", "17:12: unknown name 'cuont' (did you mean 'count'?)", "17:12: cuont -> count", "5\n"),
+            ("print({1: cuont}[1])", "17:15: unknown name 'cuont' (did you mean 'count'?)", "17:15: cuont -> count", "5\n"),
+            // `nodes`, not a tie with `none`, where no optional is expected
+            ("let nodes = 4\nprint(node)", "18:11: unknown name 'node' (did you mean 'nodes'?)", "18:11: node -> nodes", "4\n"),
+            // captured by a closure, also through a nested one
+            ("let f = fn(): print(cuont)\nf()", "17:25: unknown name 'cuont' (did you mean 'count'?)", "17:25: cuont -> count", "5\n"),
+            ("var total = 1\nlet f = fn():\n    let g = fn():\n        totla += 1\n    g()\nf()\nprint(total)", "20:13: unknown name 'totla' (did you mean 'total'?)", "20:13: totla -> total", "2\n"),
+        ] {
+            let src = in_main(body);
+            assert_eq!(fix(&[("main.rus", &src)], &[false]), (vec![], Err(format!("0:{error}"))), "{body}");
+            let (f, r) = fix(&[("main.rus", &src)], &[true]);
+            assert_eq!(r, Ok((0, out.to_string(), String::new())), "{body}: fixes {f:?}");
+            assert_eq!(f, [format!("0:{fixed}")], "{body}");
+        }
+    }
+
+    #[test]
+    fn signatures_and_declarations() {
+        runs(
+            "struct P:\n    n: string\n    next: Pp?\n\nenum E:\n    A(v: Boolean)\n\nfn f(a: integer, b: integer) -> E?:\n    return E.A(v: a == b)\n\nfn main():\n    let p = P(n: \"n\", next: none)\n    print(p.n)\n    match f(1, 1).unwrap():\n        A(v): print(v)\n",
+            // both params of f report f's position: one line
+            &["0:1:1: string -> str", "0:1:1: Pp -> P", "0:5:1: Boolean -> bool", "0:8:1: integer -> int"],
+            "n\ntrue\n",
+        );
+    }
+
+    /// Two different names wrong in one chain that shares one position.
+    #[test]
+    fn fields_of_different_structs() {
+        runs(
+            "struct A:\n    name: str\n\nstruct B:\n    game: A\n\nfn main():\n    let x = B(game: A(name: \"q\"))\n    print(x.gmae.nmae)\n",
+            &["0:9:11: gmae -> game", "0:9:11: nmae -> name"],
+            "q\n",
+        );
+    }
+
+    #[test]
+    fn declared_names_win() {
+        runs(
+            "struct String:\n    v: int\n\nfn println(x: int):\n    print(x + 1)\n\nfn show(s: String):\n    print(s.v)\n\nfn main():\n    let True = 1\n    let nil = 2\n    print(True)\n    println(nil)\n    show(String(v: 9))\n",
+            &[],
+            "1\n3\n9\n",
+        );
+    }
+
+    #[test]
+    fn ties_and_far_words() {
+        fails(&in_main("let count1 = 1\nlet count2 = 2\nprint(count3)"), "19:11: unknown name 'count3' (did you mean 'count', 'count1' or 'count2'?)", "19:11: ambiguous typo 'count3': could be 'count', 'count1' or 'count2'");
+        let two = "struct S:\n    left1: int\n    left2: int\n\nfn main():\n    print(S(left1: 1, left2: 2).left3)\n";
+        fails(two, "struct 'S' has no field 'left3' (did you mean 'left1' or 'left2'?)", "6:11: ambiguous typo 'left3': could be 'left1' or 'left2'");
+        for (body, e) in [
+            ("print(y)", "unknown name 'y'"),
+            ("print(whatever)", "unknown name 'whatever'"),
+            // only what fits the position is offered
+            ("cuont = 1", "unknown name 'cuont'"),
+            ("cuont()", "unknown function 'cuont'"),
+            ("let greet = 1\ngreeet(\"x\")", "unknown function 'greeet'"),
+            ("spawn(gret)", "unknown name 'gret'"),
+            ("let n: int = gret", "unknown name 'gret'"),
+            ("let v = User(name: \"B\", nmae: \"C\")", "struct 'User' has no field 'nmae'"),
+            ("match Shape.Empty:\n    Circle(r): print(r)\n    Cicrle(r): print(r)\n    Empty: print(0)", "enum 'Shape' has no variant 'Cicrle'"),
+            ("if true:\n    let inner = 1\nprint(iner)", "unknown name 'iner'"),
+            ("let m: map[str, int?] = {}\nm.gte(\"a\")", "no method 'gte' on map[str, int?]"),
+        ] {
+            fails(&in_main(body), e, e);
+        }
+    }
+
+    /// The rules hold for the fixed names, and the fixes before an error are reported.
+    #[test]
+    fn errors_after_a_fix() {
+        let (f, r) = fix(&[("main.rus", &in_main("var total = 1\nspawn(fn(): print(totla))"))], &[true]);
+        assert_eq!(f, ["0:18:23: totla -> total"]);
+        assert_eq!(r.unwrap_err(), "0:18:11: spawn closure cannot capture var 'total'");
+        let (f, r) = fix(&[("main.rus", &in_main("println(cuont)\nlet s: str = 1"))], &[true]);
+        assert_eq!(f, ["0:17:5: println -> print", "0:17:13: cuont -> count"]);
+        assert_eq!(r.unwrap_err(), "0:18:18: expected str, found int");
+    }
+
+    #[test]
+    fn modules_and_their_own_flag() {
+        let helpers = "struct Point:\n    x: int\n\nenum Color:\n    Red\n    Green\n\nfn greet(p: Point) -> int:\n    return p.x\n\nfn twice(p: Point) -> int:\n    return greeet(p) + greet(p)\n";
+        let main = "use helpers\nuse fs\n\nfn show(c: helpers.Colour):\n    match c:\n        Red: print(\"r\")\n        Gren: print(\"g\")\n\nfn main():\n    let p = helpers.Piont(x: 3)\n    print(helpers.greeet(p))\n    print(helprs.twice(p))\n    show(helpers.Colr.Green)\n    show(helprs.Color.Red)\n    print(fs.exist(\"no_such_file\"))\n    let g = helpers.gret\n    print(g(p))\n";
+        let files = [("main.rus", main), ("helpers.rus", helpers)];
+        let fixes = [
+            "0:4:1: helpers.Colour -> helpers.Color", "0:7:9: Gren -> Green", "0:10:13: helpers.Piont -> helpers.Point",
+            "0:11:11: helpers.greeet -> helpers.greet", "0:12:11: helprs -> helpers", "0:13:10: helpers.Colr -> helpers.Color",
+            "0:14:10: helprs -> helpers", "0:15:11: fs.exist -> fs.exists", "0:16:13: helpers.gret -> helpers.greet",
+        ];
+        let (f, r) = fix(&files, &[true, true]);
+        assert_eq!(r, Ok((0, "3\n6\ng\nr\nfalse\n3\n".into(), String::new())), "{f:?}");
+        assert_eq!(f[..9], fixes);
+        assert_eq!(f[9..], ["1:12:12: greeet -> greet"]);
+        // only the entry opted in
+        let (f, r) = fix(&files, &[true, false]);
+        assert_eq!(f, fixes);
+        assert_eq!(r.unwrap_err(), "1:12:12: unknown function 'greeet' (did you mean 'greet'?)");
+        // only the module did
+        let (f, r) = fix(&files, &[false, true]);
+        assert!(f.is_empty());
+        assert_eq!(r.unwrap_err(), "0:4:1: unknown type 'helpers.Colour' (did you mean 'helpers.Color'?)");
+        // the item part alone decides: 1-letter names are never guessed, and other modules' items are not offered
+        let (_, r) = fix(&[("main.rus", "use a\n\nfn main():\n    a.f()\n"), ("a.rus", "fn g():\n    print(1)\n")], &[true]);
+        assert_eq!(r.unwrap_err(), "0:4:5: unknown function 'a.f'");
+        let (_, r) = fix(&[("main.rus", "use a\n\nfn main():\n    greeet()\n"), ("a.rus", "fn greet():\n    print(1)\n")], &[true]);
+        assert_eq!(r.unwrap_err(), "0:4:5: unknown function 'greeet'");
+    }
+
+    #[test]
+    fn many_fixes_stay_fast() {
+        let mut src: String = (0..500).map(|i| format!("fn f{i:04}x():\n    println({i})\n    println(True)\n\n")).collect();
+        src += "fn main():\n    print(1)\n";
+        let (f, r) = fix(&[("main.rus", &src)], &[true]);
+        assert_eq!(f.len(), 1500);
+        assert_eq!(r, Ok((0, "1\n".into(), String::new())));
+    }
+}

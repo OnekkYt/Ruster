@@ -2,6 +2,14 @@
 //! (`ui_windows.rs`, `ui_linux.rs`); lowering calls `rt_ui_<name>(recv, args..., loc)` for each.
 use crate::types::{Type, UiKind};
 
+/// Every name `signature`, `type_of` and (for some widget) `method` know, for typo suggestions.
+pub const FNS: &[&str] = &["ui.window", "ui.alert"];
+pub const TYPES: &[&str] = &["ui.Window", "ui.TextBox", "ui.Button", "ui.Canvas"];
+pub const METHODS: &[&str] = &[
+    "textbox", "button", "canvas", "run", "close", "set_title", "text", "set_text", "on_click", "click", "on_draw",
+    "redraw", "width", "height", "color", "line", "rect", "fill_rect",
+];
+
 /// Parameter and result types of `ui.window` / `ui.alert`.
 pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
     Some(match name {

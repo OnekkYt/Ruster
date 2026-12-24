@@ -38,7 +38,9 @@ impl Type {
 }
 
 use crate::ast::*;
+use crate::autofix::{self, Fix, Match};
 use crate::error::{err, CompileError};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 type R<T> = Result<T, CompileError>;
@@ -57,15 +59,216 @@ struct C<'a> {
     file: usize,
     /// `m.` while checking module `m`'s items, else empty.
     prefix: String,
+    /// Per file: whether it says `use autofix`.
+    autofix: &'a [bool],
+    /// The fix that ended this pass; shared with the checkers of closure bodies.
+    edit: &'a RefCell<Option<Edit>>,
+}
+
+/// One autofix to make in the AST: the name (or match pattern) at address `key` becomes `to`.
+struct Edit {
+    key: usize,
+    /// The declared name: `m.greet` where module `m` itself writes `greet`.
+    to: String,
+    /// `to` is no local variable, so before a `.` it is an enum or a module.
+    item: bool,
+    fix: Fix,
+}
+
+/// Names that would be valid somewhere: (as written there, as declared).
+type Pool = Vec<(String, String)>;
+
+/// Identity of an AST node within one pass, while nothing in the AST moves.
+fn addr<T>(x: &T) -> usize {
+    x as *const T as usize
+}
+
+/// Names that are written as they are declared.
+fn plain<'n>(names: impl IntoIterator<Item = &'n str>) -> Pool {
+    names.into_iter().map(|n| (n.to_string(), n.to_string())).collect()
 }
 
 /// Type-check `prog`, filling `Expr.ty` on every expression. An error comes with its file index.
 pub fn check(prog: &Program) -> Result<(), (usize, CompileError)> {
+    pass(prog, &[], &RefCell::new(None), &mut 0)
+}
+
+/// `check`, but typos in a file `i` with `autofix[i]` are fixed in `prog` instead of being errors.
+/// The fixes made are added to `fixes`, also when a later error is returned.
+pub fn check_with_autofix(prog: &mut Program, autofix: &[bool], fixes: &mut Vec<Fix>) -> Result<(), (usize, CompileError)> {
+    // A pass ends at its first fix; the next one sees the fixed AST, so every rule holds for the fixed names too.
+    let (edit, mut done) = (RefCell::new(None), 0);
+    loop {
+        let r = pass(prog, autofix, &edit, &mut done);
+        let Some(e) = edit.take() else { return r };
+        let fix = e.fix.clone();
+        apply(prog, e);
+        // Names with no position of their own (types) can repeat one line: `fn f(a: string, b: string)`.
+        if !fixes.contains(&fix) { fixes.push(fix); }
+    }
+}
+
+/// One run over `prog`, up to the first error or fix. The first `done` functions were checked by earlier passes.
+fn pass(prog: &Program, autofix: &[bool], edit: &RefCell<Option<Edit>>, done: &mut usize) -> Result<(), (usize, CompileError)> {
     let mut c = C {
         prog, structs: vec![], enums: vec![], fns: HashMap::new(), scopes: vec![], ret: Type::Void, loops: 0,
-        file: 0, prefix: String::new(),
+        file: 0, prefix: String::new(), autofix, edit,
     };
-    decls(&mut c, prog).map_err(|e| (c.file, e))
+    decls(&mut c, prog, done).map_err(|e| (c.file, e))
+}
+
+fn apply(prog: &mut Program, e: Edit) {
+    let enums = prog.enums.iter().map(|e| e.name.clone()).collect();
+    let mut a = Apply { modules: prog.uses[e.fix.file].clone(), enums, e, hit: false };
+    for s in &mut prog.structs {
+        for (_, t, _) in &mut s.fields { a.ty(t); }
+    }
+    for e in &mut prog.enums {
+        for (_, t) in e.variants.iter_mut().flat_map(|(_, fs)| fs) { a.ty(t); }
+    }
+    for f in &mut prog.fns { a.callable(&mut f.params, &mut f.ret, &mut f.body); }
+    assert!(a.hit, "autofix of '{}' found no node", a.e.fix.from);
+}
+
+/// Finds the node of an `Edit` and changes it.
+struct Apply {
+    e: Edit,
+    enums: Vec<String>,
+    /// Modules used by the edited file.
+    modules: Vec<String>,
+    hit: bool,
+}
+
+impl Apply {
+    fn name(&mut self, n: &mut String) {
+        if addr(n) == self.e.key {
+            *n = self.e.to.clone();
+            self.hit = true;
+        }
+    }
+
+    fn ty(&mut self, t: &mut TypeExpr) {
+        match t {
+            TypeExpr::Name(n) => self.name(n),
+            TypeExpr::List(e) | TypeExpr::Option(e) | TypeExpr::Result(e) | TypeExpr::Channel(e) => self.ty(e),
+            TypeExpr::Map(k, v) => { self.ty(k); self.ty(v); }
+            TypeExpr::Fn(ps, r) => {
+                for p in ps { self.ty(p); }
+                if let Some(r) = r { self.ty(r); }
+            }
+            TypeExpr::Void => {}
+        }
+    }
+
+    fn callable(&mut self, params: &mut [(String, TypeExpr)], ret: &mut Option<TypeExpr>, body: &mut [Stmt]) {
+        for (_, t) in params { self.ty(t); }
+        if let Some(r) = ret { self.ty(r); }
+        self.block(body);
+    }
+
+    fn block(&mut self, b: &mut [Stmt]) {
+        for s in b { self.stmt(s); }
+    }
+
+    fn stmt(&mut self, s: &mut Stmt) {
+        match &mut s.kind {
+            StmtKind::Let { ty, value, .. } => {
+                if let Some(t) = ty { self.ty(t); }
+                self.expr(value);
+            }
+            StmtKind::Assign { target, value, .. } => { self.expr(target); self.expr(value); }
+            StmtKind::If { branches, els } => {
+                for (c, b) in branches { self.expr(c); self.block(b); }
+                if let Some(b) = els { self.block(b); }
+            }
+            StmtKind::While { cond, body } => { self.expr(cond); self.block(body); }
+            StmtKind::ForIn { iter, body, .. } => { self.expr(iter); self.block(body); }
+            StmtKind::ForRange { start, end, body, .. } => { self.expr(start); self.expr(end); self.block(body); }
+            StmtKind::Match { subject, arms } => {
+                self.expr(subject);
+                for a in arms {
+                    if addr(&a.pat) == self.e.key {
+                        let binds = pattern_parts(&a.pat).1.to_vec();
+                        a.pat = Pattern::Variant { name: self.e.to.clone(), binds };
+                        self.hit = true;
+                    }
+                    self.block(&mut a.body);
+                }
+            }
+            StmtKind::IfLet { value, then, els, .. } => {
+                self.expr(value);
+                self.block(then);
+                if let Some(b) = els { self.block(b); }
+            }
+            StmtKind::Return(Some(e)) | StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+
+    fn expr(&mut self, e: &mut Expr) {
+        match &mut e.kind {
+            ExprKind::Name(n) => {
+                self.name(n);
+                match n.as_str() { // keywords: only a fix makes these a name
+                    "true" => e.kind = ExprKind::Bool(true),
+                    "false" => e.kind = ExprKind::Bool(false),
+                    "none" => e.kind = ExprKind::None,
+                    _ => {}
+                }
+            }
+            ExprKind::Call { name, args } => {
+                self.name(name);
+                for a in args { self.expr(a); }
+            }
+            ExprKind::StructLit { name, fields } => {
+                self.name(name);
+                for (f, v) in fields { self.name(f); self.expr(v); }
+            }
+            ExprKind::EnumLit { enum_name, variant, fields } => {
+                self.name(enum_name);
+                self.name(variant);
+                for (f, v) in fields { self.name(f); self.expr(v); }
+            }
+            ExprKind::List(v) => for x in v { self.expr(x) },
+            ExprKind::MapLit(v) => for (k, x) in v { self.expr(k); self.expr(x); },
+            ExprKind::Unary(_, x) | ExprKind::Try(x) => self.expr(x),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => { self.expr(a); self.expr(b); }
+            ExprKind::Field(x, f) => {
+                self.name(f);
+                if let Some(q) = self.item(x) {
+                    e.kind = if self.enums.contains(&q) {
+                        ExprKind::EnumLit { enum_name: q, variant: f.clone(), fields: vec![] }
+                    } else {
+                        ExprKind::Name(format!("{q}.{f}"))
+                    };
+                }
+            }
+            ExprKind::Method { recv, name, args } => {
+                self.name(name);
+                for a in args.iter_mut() { self.expr(a); }
+                if let Some(q) = self.item(recv) {
+                    e.kind = if self.enums.contains(&q) {
+                        ExprKind::EnumLit { enum_name: q, variant: name.clone(), fields: vec![] }
+                    } else {
+                        ExprKind::Call { name: format!("{q}.{name}"), args: std::mem::take(args) }
+                    };
+                }
+            }
+            ExprKind::Closure { params, ret, body } => self.callable(params, ret, body),
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::None => {}
+        }
+    }
+
+    /// Visit `x`, the part before a `.`; the enum or module it was just fixed to, if it was: the parser
+    /// could not see `x.name` as one qualified name.
+    fn item(&mut self, x: &mut Expr) -> Option<String> {
+        let before = self.hit;
+        self.expr(x);
+        match &x.kind {
+            ExprKind::Name(n) if self.hit && !before && self.e.item && (self.enums.contains(n) || self.modules.contains(n)) => Some(n.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// `m.` for an item `m.name` of module `m`; empty for an entry-file item.
@@ -73,7 +276,7 @@ fn prefix_of(name: &str) -> String {
     name.rsplit_once('.').map_or(String::new(), |(m, _)| format!("{m}."))
 }
 
-fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
+fn decls<'a>(c: &mut C<'a>, prog: &'a Program, done: &mut usize) -> R<()> {
     // Register all struct names first so fields may refer to any struct (via list or directly).
     for (i, s) in prog.structs.iter().enumerate() {
         c.file = s.file;
@@ -83,6 +286,7 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
     }
     for s in &prog.structs {
         c.file = s.file;
+        c.prefix = prefix_of(&s.name);
         let mut fs: Vec<(String, Type)> = vec![];
         for (n, t, weak) in &s.fields {
             if fs.iter().any(|(m, _)| m == n) {
@@ -120,6 +324,7 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
     }
     for e in &prog.enums {
         c.file = e.file;
+        c.prefix = prefix_of(&e.name);
         let mut vs: Vec<(String, Vec<(String, Type)>)> = vec![];
         for (v, fields) in &e.variants {
             if vs.iter().any(|(w, _)| w == v) {
@@ -168,7 +373,8 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
     }
     for f in &prog.fns {
         c.file = f.file;
-        let short = &f.name[prefix_of(&f.name).len()..];
+        c.prefix = prefix_of(&f.name);
+        let short = &f.name[c.prefix.len()..];
         if matches!(short, "print" | "error" | "copy" | "channel" | "spawn") {
             return err(f.line, f.col, format!("'{}' is a built-in function", short));
         }
@@ -190,32 +396,33 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program) -> R<()> {
         }
         _ => {}
     }
-    for f in &prog.fns {
+    for f in &prog.fns[*done..] {
         c.func(f)?;
+        *done += 1;
     }
     Ok(())
 }
 
-/// The type an annotation names; Err(message) if it names none.
-pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
+/// The type an annotation names; Err(message, the unknown name if that is why) if it names none.
+pub fn resolve<'t>(prog: &Program, t: &'t TypeExpr) -> Result<Type, (String, Option<&'t String>)> {
     match t {
         TypeExpr::List(e) => Ok(Type::List(Box::new(resolve(prog, e)?))),
         TypeExpr::Map(k, v) => match resolve(prog, k)? {
             k @ (Type::Int | Type::Str) => Ok(Type::Map(Box::new(k), Box::new(resolve(prog, v)?))),
-            _ => Err("map key must be int or str".into()),
+            _ => Err(("map key must be int or str".into(), None)),
         },
         TypeExpr::Channel(e) => match resolve(prog, e)? {
-            Type::Option(_) | Type::Result(_) => Err("channel element cannot be an optional or result; wrap it in a struct or enum".into()),
+            Type::Option(_) | Type::Result(_) => Err(("channel element cannot be an optional or result; wrap it in a struct or enum".into(), None)),
             t => Ok(Type::Channel(Box::new(t))),
         },
         TypeExpr::Option(e) => match resolve(prog, e)? {
-            Type::Option(_) => Err("nested optional".into()),
-            Type::Result(_) => Err("nested result".into()),
+            Type::Option(_) => Err(("nested optional".into(), None)),
+            Type::Result(_) => Err(("nested result".into(), None)),
             t => Ok(Type::Option(Box::new(t))),
         },
         // `T?!` stays valid.
         TypeExpr::Result(e) => match resolve(prog, e)? {
-            Type::Result(_) => Err("nested result".into()),
+            Type::Result(_) => Err(("nested result".into(), None)),
             t => Ok(Type::Result(Box::new(t))),
         },
         TypeExpr::Void => Ok(Type::Void),
@@ -233,8 +440,31 @@ pub fn resolve(prog: &Program, t: &TypeExpr) -> Result<Type, String> {
             _ if let Some(t) = crate::ui::type_of(n) => Ok(t),
             _ => prog.structs.iter().position(|s| &s.name == n).map(Type::Struct)
                 .or_else(|| prog.enums.iter().position(|e| &e.name == n).map(Type::Enum))
-                .ok_or_else(|| format!("unknown type '{}'", n)),
+                .ok_or_else(|| (format!("unknown type '{}'", n), Some(n))),
         },
+    }
+}
+
+/// Names of the methods a value of type `t` has, as `C::expr` accepts them.
+fn methods(t: &Type) -> Vec<&'static str> {
+    match t {
+        Type::List(e) => {
+            let mut v = vec!["len", "pop", "push", "slice"];
+            if matches!(**e, Type::Int | Type::Bool | Type::Float | Type::Str) { v.push("contains"); }
+            if **e == Type::Str { v.push("join"); }
+            v
+        }
+        Type::Str => vec!["len", "slice", "contains", "find", "to_int", "split"],
+        Type::Bool => vec!["to_str"],
+        Type::Int => vec!["to_float", "to_str"],
+        Type::Float => vec!["to_int", "to_str"],
+        Type::Map(_, v) if matches!(**v, Type::Option(_) | Type::Result(_)) => vec!["len", "keys", "contains", "remove"],
+        Type::Map(..) => vec!["len", "keys", "contains", "remove", "get"],
+        Type::Ui(k) => crate::ui::METHODS.iter().copied().filter(|m| crate::ui::method(*k, m).is_some()).collect(),
+        Type::Channel(_) => vec!["send", "recv", "try_recv", "close"],
+        Type::Thread => vec!["join"],
+        Type::Option(_) | Type::Result(_) => vec!["unwrap"],
+        _ => vec![],
     }
 }
 
@@ -279,8 +509,96 @@ fn terminates(b: &[Stmt]) -> bool {
 }
 
 impl<'a> C<'a> {
+    /// The error `msg` about the unknown `word`, with the closest names of `pool` as a suggestion. In a file with
+    /// `use autofix` a single closest name becomes this pass's edit of node `key` (the error only ends the pass).
+    fn unknown<T>(&self, key: usize, word: &str, pool: Pool, aliases: &[(&str, &str)], (line, col): (u32, u32), msg: String) -> R<T> {
+        let q = prefix_of(word);
+        let shown: Vec<&str> = pool.iter().map(|(n, _)| n.as_str()).collect();
+        // Only the part after `m.` can be wrong: the parser knows the module.
+        let m = match autofix::best_match(&word[q.len()..], &shown, aliases) {
+            Match::Fix(n) => Match::Fix(format!("{q}{n}")),
+            Match::Tie(v) => Match::Tie(v.iter().map(|n| format!("{q}{n}")).collect()),
+            m => m,
+        };
+        if self.autofix.get(self.file) == Some(&true) {
+            match &m {
+                Match::Fix(n) => {
+                    let to = pool.into_iter().find(|(w, _)| *w == n[q.len()..]).unwrap().1;
+                    let fix = Fix { file: self.file, line, col, from: word.into(), to: n.clone() };
+                    *self.edit.borrow_mut() = Some(Edit { key, item: self.lookup(&to).is_none(), to, fix });
+                }
+                Match::Tie(v) => return err(line, col, autofix::tie_error(word, v)),
+                _ => {}
+            }
+        }
+        err(line, col, msg + &autofix::suggest_suffix(&m))
+    }
+
+    /// Those of the declared `names` that this file can write in place of `word`: the items of module `m` for
+    /// `m.word`, else the file's own.
+    fn declared<'n>(&self, word: &str, names: impl IntoIterator<Item = &'n str>) -> Pool {
+        let q = prefix_of(word);
+        let q = if q.is_empty() { &self.prefix } else { &q };
+        names.into_iter()
+            .filter_map(|n| n.strip_prefix(q.as_str()).filter(|w| !w.contains('.')).map(|w| (w.to_string(), n.to_string())))
+            .collect()
+    }
+
+    /// The visible variables, innermost first, that `ok(type, mutable)` accepts.
+    fn locals(&self, ok: impl Fn(&Type, bool) -> bool) -> Pool {
+        let mut all = HashMap::new();
+        for (n, v) in self.scopes.iter().flatten() { all.insert(n.as_str(), v); } // inner scopes replace outer ones
+        plain(all.into_iter().filter(|(n, (t, m, _))| *n != "_" && ok(t, *m)).map(|(n, _)| n))
+    }
+
+    /// The functions `word` could mean whose signature `ok` accepts, except those hidden by a variable.
+    fn fn_pool(&self, word: &str, ok: impl Fn(&(Vec<Type>, Type)) -> bool) -> Pool {
+        let mut p = self.declared(word, self.fns.iter().filter(|(_, s)| ok(s)).map(|(n, _)| *n));
+        p.retain(|(w, _)| word.contains('.') || self.lookup(w).is_none());
+        p
+    }
+
+    /// Error for the unknown name `n` used as a value. `base`: it stands before `.name`, where a module fits too,
+    /// and an enum if `base` is `Some(true)`.
+    fn unknown_name<T>(&self, e: &Expr, n: &String, expect: Option<&Type>, base: Option<bool>) -> R<T> {
+        let mut pool = vec![];
+        if !n.contains('.') {
+            pool = self.locals(|_, _| true);
+            let want = expect.map(payload).map(payload);
+            let optional = matches!(expect, Some(Type::Option(_))) || matches!(expect, Some(Type::Result(t)) if matches!(**t, Type::Option(_)));
+            pool.extend(plain(["true", "false", "none"].into_iter().filter(|k| {
+                let fits = if *k == "none" { optional } else { want.is_none_or(|t| *t == Type::Bool) };
+                fits || autofix::EXPR_ALIASES.contains(&(n.as_str(), *k))
+            })));
+            if base.is_some() {
+                pool.extend(plain(self.prog.uses[self.file].iter().map(|m| m.as_str()).filter(|m| *m != "autofix")));
+            }
+        }
+        if base == Some(true) {
+            pool.extend(self.declared(n, self.prog.enums.iter().map(|e| e.name.as_str())));
+        }
+        if base.is_none() && expect.map(payload).map(payload).is_none_or(|t| matches!(t, Type::Fn(..))) {
+            pool.extend(self.fn_pool(n, |_| true));
+        }
+        self.unknown(addr(n), n, pool, autofix::EXPR_ALIASES, (e.line, e.col), format!("unknown name '{}'", n))
+    }
+
+    /// Type of `x` in `x.name`; `enums`: `x` could be meant as an enum.
+    fn base(&self, x: &Expr, enums: bool) -> R<Type> {
+        match &x.kind {
+            ExprKind::Name(n) if self.lookup(n).is_none() && !self.fns.contains_key(n.as_str()) => self.unknown_name(x, n, None, Some(enums)),
+            _ => self.expr(x, None),
+        }
+    }
+
     fn resolve(&self, t: &TypeExpr, line: u32, col: u32) -> R<Type> {
-        resolve(self.prog, t).or_else(|m| err(line, col, m))
+        resolve(self.prog, t).or_else(|(m, unknown)| {
+            let Some(n) = unknown else { return err(line, col, m) };
+            let mut pool = if n.contains('.') { self.declared(n, crate::ui::TYPES.iter().copied()) } else { plain(["int", "float", "bool", "str", "error", "thread"]) };
+            pool.extend(self.declared(n, self.prog.structs.iter().map(|s| s.name.as_str())));
+            pool.extend(self.declared(n, self.prog.enums.iter().map(|e| e.name.as_str())));
+            self.unknown(addr(n), n, pool, autofix::TYPE_ALIASES, (line, col), m)
+        })
     }
 
     fn resolve_checked(&self, t: &TypeExpr, line: u32, col: u32) -> R<Type> {
@@ -457,7 +775,10 @@ impl<'a> C<'a> {
                     match self.lookup(n) {
                         Some((_, false, true)) => return err(s.line, s.col, format!("cannot assign to let variable '{}'", n)),
                         Some((_, false, false)) => return err(s.line, s.col, format!("cannot assign to '{}'", n)),
-                        None => return err(target.line, target.col, format!("unknown name '{}'", n)),
+                        None => {
+                            let (pool, at) = (self.locals(|_, mutable| mutable), (target.line, target.col));
+                            return self.unknown(addr(n), n, pool, &[], at, format!("unknown name '{}'", n));
+                        }
                         _ => {}
                     }
                 }
@@ -558,7 +879,10 @@ impl<'a> C<'a> {
                 pat => {
                     let (name, binds) = pattern_parts(pat);
                     let Some((_, fields)) = variants.iter().find(|(v, _)| v == name) else {
-                        return err(a.line, a.col, format!("{} has no variant '{}'", what, name));
+                        let used = |v: &str| arms.iter().any(|a| !matches!(a.pat, Pattern::Wildcard) && pattern_parts(&a.pat).0 == v);
+                        let pool = plain(variants.iter().map(|(v, _)| v.as_str()).filter(|v| !used(v)));
+                        let msg = format!("{} has no variant '{}'", what, name);
+                        return self.unknown(addr(pat), name, pool, autofix::EXPR_ALIASES, (a.line, a.col), msg);
                     };
                     if covered.contains(&name) {
                         return err(a.line, a.col, format!("duplicate arm for '{}'", name));
@@ -591,7 +915,8 @@ impl<'a> C<'a> {
                 return err(v.line, v.col, format!("duplicate field '{}'", f));
             }
             let Some((_, ft)) = decl.iter().find(|(g, _)| g == f) else {
-                return err(v.line, v.col, format!("{} has no field '{}'", what, f));
+                let pool = plain(decl.iter().map(|(g, _)| g.as_str()).filter(|g| !fields.iter().any(|(h, _)| h == g)));
+                return self.unknown(addr(f), f, pool, &[], (v.line, v.col), format!("{} has no field '{}'", what, f));
             };
             self.coerce(ft, v)?;
         }
@@ -640,7 +965,7 @@ impl<'a> C<'a> {
             ExprKind::Name(n) => match (self.lookup(n), self.fns.get(n.as_str())) {
                 (Some((t, ..)), _) => t.clone(),
                 (None, Some((ps, r))) => Type::Fn(ps.clone(), Box::new(r.clone())),
-                (None, None) => return err(l, c, format!("unknown name '{}'", n)),
+                (None, None) => return self.unknown_name(e, n, expect, None),
             },
             ExprKind::List(items) => {
                 // The expected type passes through a wrap: `[]` where `list[int]?` is expected.
@@ -775,7 +1100,9 @@ impl<'a> C<'a> {
                         }
                         ExprKind::Name(fn_name) if self.lookup(fn_name).is_none() => {
                             let Some((ps, ret)) = self.fns.get(fn_name.as_str()) else {
-                                return err(args[0].line, args[0].col, format!("unknown name '{}'", fn_name));
+                                let pool = self.fn_pool(fn_name, |(ps, ret)| ps.is_empty() && *ret == Type::Void);
+                                let at = (args[0].line, args[0].col);
+                                return self.unknown(addr(fn_name), fn_name, pool, &[], at, format!("unknown name '{}'", fn_name));
                             };
                             if !ps.is_empty() || *ret != Type::Void {
                                 return err(args[0].line, args[0].col, "spawn expects fn() with no parameters and no return value");
@@ -796,7 +1123,14 @@ impl<'a> C<'a> {
                     *ret
                 } else {
                     let Some((ps, ret)) = self.fns.get(name.as_str()) else {
-                        return err(l, c, format!("unknown function '{}'", name));
+                        let mut pool = self.fn_pool(name, |_| true);
+                        if name.contains('.') {
+                            pool.extend(self.declared(name, crate::fs::FNS.iter().chain(crate::ui::FNS).copied()));
+                        } else {
+                            pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
+                            pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
+                        }
+                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c), format!("unknown function '{}'", name));
                     };
                     self.args(ps, args, l, c)?;
                     ret.clone()
@@ -804,7 +1138,8 @@ impl<'a> C<'a> {
             }
             ExprKind::StructLit { name, fields } => {
                 let Some(i) = self.prog.structs.iter().position(|s| &s.name == name) else {
-                    return err(l, c, format!("unknown struct '{}'", name));
+                    let pool = self.declared(name, self.prog.structs.iter().map(|s| s.name.as_str()));
+                    return self.unknown(addr(name), name, pool, &[], (l, c), format!("unknown struct '{}'", name));
                 };
                 self.named_fields(&self.structs[i], fields, &format!("struct '{}'", name), l, c)?;
                 Type::Struct(i)
@@ -814,18 +1149,22 @@ impl<'a> C<'a> {
                     return err(l, c, format!("unknown enum '{}'", enum_name));
                 };
                 let Some((_, decl)) = self.enums[i].iter().find(|(v, _)| v == variant) else {
-                    return err(l, c, format!("enum '{}' has no variant '{}'", enum_name, variant));
+                    let pool = plain(self.enums[i].iter().map(|(v, _)| v.as_str()));
+                    return self.unknown(addr(variant), variant, pool, &[], (l, c), format!("enum '{}' has no variant '{}'", enum_name, variant));
                 };
                 self.named_fields(decl, fields, &format!("variant '{}'", variant), l, c)?;
                 Type::Enum(i)
             }
-            ExprKind::Field(x, f) => match self.expr(x, None)? {
+            ExprKind::Field(x, f) => match self.base(x, true)? {
                 Type::Struct(i) => match self.structs[i].iter().find(|(g, _)| g == f) {
                     Some((_, t)) => t.clone(),
-                    None => return err(l, c, format!("struct '{}' has no field '{}'", self.prog.structs[i].name, f)),
+                    None => {
+                        let pool = plain(self.structs[i].iter().map(|(g, _)| g.as_str()));
+                        return self.unknown(addr(f), f, pool, &[], (l, c), format!("struct '{}' has no field '{}'", self.prog.structs[i].name, f));
+                    }
                 },
                 Type::Error if f == "message" => Type::Str,
-                Type::Error => return err(l, c, format!("error has no field '{}'", f)),
+                Type::Error => return self.unknown(addr(f), f, plain(["message"]), &[], (l, c), format!("error has no field '{}'", f)),
                 t => return err(l, c, format!("{} has no fields", self.show(&t))),
             },
             ExprKind::Index(x, i) => {
@@ -848,7 +1187,7 @@ impl<'a> C<'a> {
                         return err(recv.line, recv.col, format!("'{}' is not imported (add 'use {}')", m, m));
                     }
                 }
-                let tr = self.expr(recv, None)?;
+                let tr = self.base(recv, args.is_empty())?;
                 let m = name.as_str();
                 match (&tr, m) {
                     (Type::List(_) | Type::Str, "len") => { self.args(&[], args, l, c)?; Type::Int }
@@ -887,7 +1226,10 @@ impl<'a> C<'a> {
                     (Type::Channel(_), "close") => { self.args(&[], args, l, c)?; Type::Void }
                     (Type::Thread, "join") => { self.args(&[], args, l, c)?; Type::Void }
                     (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
-                    _ => return err(l, c, format!("no method '{}' on {}", name, self.show(&tr))),
+                    _ => {
+                        let (pool, msg) = (plain(methods(&tr)), format!("no method '{}' on {}", name, self.show(&tr)));
+                        return self.unknown(addr(name), name, pool, autofix::METHOD_ALIASES, (l, c), msg);
+                    }
                 }
             }
             ExprKind::Try(x) => {
@@ -916,6 +1258,7 @@ impl<'a> C<'a> {
                 let mut sub = C {
                     prog: self.prog, structs: self.structs.clone(), enums: self.enums.clone(), fns: self.fns.clone(),
                     scopes, ret: rt.clone(), loops: 0, file: self.file, prefix: self.prefix.clone(),
+                    autofix: self.autofix, edit: self.edit,
                 };
                 sub.block(body)?;
                 if rt != Type::Void && rt != ok_void() && !terminates(body) {
@@ -930,5 +1273,42 @@ impl<'a> C<'a> {
     fn done(&self, e: &Expr, t: Type) -> R<Type> {
         *e.ty.borrow_mut() = Some(t.clone());
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `methods` lists exactly what `C::expr` accepts, and the std name lists what the signatures know.
+    #[test]
+    fn suggestion_pools_match_the_checker() {
+        let b = |t| Box::new(t);
+        let ex = |kind| Expr { kind, line: 1, col: 1, ty: RefCell::new(None), wrap: RefCell::new(None) };
+        let prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![vec![]] };
+        let types = [
+            Type::Int, Type::Float, Type::Bool, Type::Str, Type::Error, Type::Thread, Type::Channel(b(Type::Int)),
+            Type::List(b(Type::Int)), Type::List(b(Type::Str)), Type::List(b(Type::Error)), Type::Option(b(Type::Int)), Type::Result(b(Type::Int)),
+            Type::Map(b(Type::Str), b(Type::Int)), Type::Map(b(Type::Str), b(Type::Option(b(Type::Int)))),
+            Type::Ui(UiKind::Window), Type::Ui(UiKind::TextBox), Type::Ui(UiKind::Button), Type::Ui(UiKind::Canvas),
+        ];
+        let all: std::collections::BTreeSet<&str> = types.iter().flat_map(methods).collect();
+        for k in crate::ui::METHODS { assert!(all.contains(k), "no widget has method {k}"); }
+        for t in &types {
+            for m in &all {
+                let edit = RefCell::new(None);
+                let c = C {
+                    prog: &prog, structs: vec![], enums: vec![], fns: HashMap::new(), ret: Type::Void, loops: 0, file: 0, prefix: String::new(),
+                    scopes: vec![HashMap::from([("x".to_string(), (t.clone(), false, true))])], autofix: &[], edit: &edit,
+                };
+                let recv = Box::new(ex(ExprKind::Name("x".into())));
+                let r = c.expr(&ex(ExprKind::Method { recv, name: m.to_string(), args: vec![] }), None);
+                let known = r.as_ref().map_or_else(|e| e.msg.contains("argument"), |_| true);
+                assert_eq!(known, methods(t).contains(m), "{t:?}.{m}: {r:?}");
+            }
+        }
+        for f in crate::fs::FNS { assert!(crate::fs::signature(f).is_some(), "{f}"); }
+        for f in crate::ui::FNS { assert!(crate::ui::signature(f).is_some(), "{f}"); }
+        for t in crate::ui::TYPES { assert!(crate::ui::type_of(t).is_some(), "{t}"); }
     }
 }
