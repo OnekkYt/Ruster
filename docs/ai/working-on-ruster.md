@@ -159,7 +159,7 @@ Wrong versions, and what you see:
 
 - No `inc`: the first read works, the struct is freed later and releases the field again: `use after free (compiler bug)`, or garbage.
 - `dec(o)` before `inc(v)`: works in most tests, fails for `make().name`, where `o` is the last reference.
-- No `dec(o)`: `leak: 1 objects`, or more, since what the struct holds leaks too.
+- No `dec(o)`: a leak report, with more objects than you expect, since what the struct holds leaks too.
 
 Several parts, one of which may leave the function through `try`: owned temporaries must be registered while later parts are lowered. `lower.rs::vals` does it for argument lists. By hand: `mark`, `val_held` or `hold`, lower the rest,
 `unhold(mark)`:
@@ -294,6 +294,7 @@ As done for `repeat(n) -> str` above. All places:
 3. `types.rs::expr`, the `(type, name)` match in the `Method` arm: `(Type::Str, "repeat") => { self.args(&[Type::Int], args, l, c)?; Type::Str }`.
 4. `lower.rs::expr_unwrapped`, the arm for methods of `Type::Str` (a list method: the last `Method` arm): `"repeat" => self.call("rt_str_repeat", vec![vs[0], vs[1], line]),`. Both arms get their parts from `lower.rs::vals`, all owned. The str arm releases every ref part after the match. The list arm releases only the list
    itself (`self.dec(l)`): in your line release the other ref arguments the helper borrowed, as `"join"` does, but not an element that moved in, as in `"push"`.
+   A helper that copies elements must `rt_inc` them, and only if they are refs: pass `et.is_ref()` as a constant, as `rt_list_new` gets it. The list may be given to its own method (`xs.extend(xs)`).
 5. `everyday.rs`: the function of section 6, its name in `everyday.rs::add_everyday_runtime`, its text in `everyday.rs::add_rodata`: `add("rt_str_repeat", "msg_repeat_negative", || lp(b"cannot repeat a str less than 0 times"));`. The `use` line at the top needs `bytes`.
 6. `autofix.rs::METHOD_ALIASES` or `OTHER_MEANING`, if other languages have the word with this or another meaning.
 
@@ -376,7 +377,7 @@ language (rule 8).
 ### A typo-fixer alias
 
 A pair (foreign word, our word) in one of the `*_ALIASES` tables in `autofix.rs`: only if both mean exactly the same (rule 12). `strip` to `trim` is right; `substr` to `slice` is not, since the second number means something else: such words go into `OTHER_MEANING`, which suggests but never fixes. A declared name always wins over an alias.
-Tests: `run.rs::each_typo_is_suggested_or_fixed`, `unsafe_fixes_are_only_suggested`.
+Tests: a line in `run.rs::TYPOS` (used by `run.rs::each_typo_is_suggested_or_fixed`), `unsafe_fixes_are_only_suggested`.
 
 ## 11. Testing
 
@@ -421,13 +422,13 @@ RUSTER_FUZZ=1000,400 cargo test random_ir        # first seed, number of seeds; 
 
 ```sh
 mkdir -p /tmp/base && git archive <base commit> | tar x -C /tmp/base && (cd /tmp/base && cargo build)
-for f in tests/programs/*.rus tests/panics/*.rus tools/winpack/*.rus; do for t in linux windows; do for l in "" --leak-check; do
+for f in tests/programs/*.rus tests/programs/*/main.rus tests/panics/*.rus tests/panics/*/main.rus tools/winpack/*.rus; do for t in linux windows; do for l in "" --leak-check; do
   /tmp/base/target/debug/ruster build $f --target $t $l -o /tmp/a 2>/dev/null; target/debug/ruster build $f --target $t $l -o /tmp/b 2>/dev/null
   cmp -s /tmp/a /tmp/b || echo "differs: $f $t $l"
 done; done; done
 ```
 
-The four additions above (`repeat`, `os.pid`, `button.text`, `implies`) together change no byte of the existing programs.
+(A test program that the base cannot compile is reported too.) The four additions above (`repeat`, `os.pid`, `button.text`, `implies`) together change no byte of the existing programs.
 
 **Window programs on Linux** run on a virtual screen. A script for `xvfb-run` can press keys and buttons and take a picture; look at the picture:
 
@@ -437,8 +438,10 @@ cat > drive.sh <<'EOF'
 sleep 1
 w=$(xdotool search --name '^click$' | tail -1)       # by window title
 xdotool windowfocus $w; xdotool type --window $w "hi"
+sleep 0.3
 import -window root shot.png
 xdotool mousemove --window $w 150 180 click 1
+sleep 0.5
 wait $p; echo "exit $?"
 EOF
 xvfb-run -a -s "-screen 0 800x600x24" bash drive.sh ./click
@@ -446,7 +449,8 @@ xvfb-run -a -s "-screen 0 800x600x24" bash drive.sh ./click
 
 **Windows programs** run under Wine: `tools/wine.sh app.exe`, with a window `xvfb-run -a tools/wine.sh app.exe`. Set `WINEPREFIX` to a folder of your own; the first start makes it. Wine is not Windows: report "works under Wine".
 
-**The Windows pack**: see "Testing" in `instructions-ai.md`. It is built with `bash tools/winpack.sh` (needs the target `x86_64-pc-windows-gnu`), and only the owner's run of it proves that something works on Windows.
+**The Windows pack**: `bash tools/winpack.sh` (needs the target `x86_64-pc-windows-gnu`) writes the zip for the owner; only their run of it proves that something works on Windows. New files in `tests/programs` and `tests/panics` join by themselves; a new `tools/winpack/ui_*.rus` needs a line in the
+script. `bash tools/winpack.sh linux` builds the same pack with Linux programs. After changing `tools/winpack/run.ps1` run its self-test, `PWSH=<path to pwsh> bash tools/winpack/selftest.sh`; "Testing" in `instructions-ai.md` says where to get PowerShell and what the owner sends back.
 
 ## 12. Debugging
 
