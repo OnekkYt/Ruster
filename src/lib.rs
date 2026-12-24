@@ -2,6 +2,7 @@ pub mod ast;
 pub mod autofix;
 pub mod elf;
 pub mod codegen;
+pub mod equal;
 pub mod error;
 pub mod everyday;
 pub mod fs;

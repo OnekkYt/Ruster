@@ -163,6 +163,7 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
     crate::everyday::add_everyday_runtime(&mut m);
     crate::show::add_show_runtime(&mut m);
+    crate::equal::add_eq_runtime(&mut m);
     crate::sys::add_sys_runtime(&mut m, prog, target, threaded);
     crate::fs::add_fs_list(&mut m, target);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
@@ -1494,6 +1495,23 @@ impl<'a> Cx<'a> {
                 self.push(Jump(end));
                 self.goto(end);
                 r
+            }
+            ExprKind::Binary(op @ (B::Eq | B::Ne), a, b) if ty(a).is_ref() && ty(a) != Type::Str => {
+                let is = |e: &Expr| matches!(e.kind, ExprKind::None);
+                let r = if is(a) || is(b) { // only the tag counts, whatever is in the optional
+                    let (o, tag, zero) = (self.val(if is(a) { b } else { a }), self.f.vreg(), self.konst(0));
+                    self.push(Load(tag, o, 16));
+                    self.dec(o);
+                    self.cmp(Cond::E, tag, zero)
+                } else {
+                    let v = self.vals(&[a, b]);
+                    let r = crate::equal::equal(&mut self.f, self.prog, self.out, &ty(a), v[0], v[1]);
+                    for x in v { self.dec(x); }
+                    r
+                };
+                if *op == B::Eq { return Some(r); }
+                let zero = self.konst(0);
+                self.cmp(Cond::E, r, zero)
             }
             ExprKind::Binary(op, a, b) if ty(a) == Type::Str => {
                 let v = self.vals(&[a, b]);

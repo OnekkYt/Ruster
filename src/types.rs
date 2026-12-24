@@ -712,6 +712,33 @@ impl<'a> C<'a> {
         }
     }
 
+    /// Error unless `==` works on type `t`.
+    fn comparable(&self, t: &Type, line: u32, col: u32) -> R<()> {
+        let (mut seen, mut todo) = (vec![t.clone()], vec![t.clone()]);
+        while let Some(u) = todo.pop() {
+            let parts: Vec<Type> = match &u {
+                Type::Int | Type::Float | Type::Bool | Type::Str => vec![],
+                Type::List(e) | Type::Map(_, e) | Type::Option(e) => vec![(**e).clone()],
+                Type::Struct(i) => { // of a weak field only the target's identity counts
+                    let weak = self.prog.structs[*i].fields.iter().map(|(.., w)| *w);
+                    self.structs[*i].iter().zip(weak).filter(|(_, w)| !w).map(|((_, t), _)| t.clone()).collect()
+                }
+                Type::Enum(i) => self.enums[*i].iter().flat_map(|(_, fs)| fs).map(|(_, t)| t.clone()).collect(),
+                _ => {
+                    let why = if u == *t { String::new() } else { format!(" (there is {} in it)", self.show(&u)) };
+                    return err(line, col, format!("cannot compare {}{why}", self.show(t)));
+                }
+            };
+            for p in parts {
+                if !seen.contains(&p) {
+                    seen.push(p.clone());
+                    todo.push(p);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_channels_in(&self, t: &Type, line: u32, col: u32) -> R<()> {
         match t {
             Type::Channel(e) => {
@@ -1093,8 +1120,16 @@ impl<'a> C<'a> {
                 want
             }
             ExprKind::Binary(op, a, b) => {
-                let ta = self.expr(a, None)?;
-                let tb = self.expr(b, Some(&ta))?;
+                // `none == x`: the other side tells the type of these
+                let bare = matches!(&a.kind, ExprKind::None) || matches!(&a.kind, ExprKind::List(v) if v.is_empty()) || matches!(&a.kind, ExprKind::MapLit(v) if v.is_empty());
+                let (ta, tb) = if bare && matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let tb = self.expr(b, None)?;
+                    (self.expr(a, Some(&tb))?, tb)
+                } else {
+                    let ta = self.expr(a, None)?;
+                    let tb = self.expr(b, Some(&ta))?;
+                    (ta, tb)
+                };
                 let opt = matches!(ta, Type::Option(_)) || matches!(tb, Type::Option(_));
                 if ta != tb && (opt || matches!((&ta, &tb), (Type::Int, Type::Float) | (Type::Float, Type::Int))) {
                     let verb = match op {
@@ -1117,9 +1152,9 @@ impl<'a> C<'a> {
                         Type::Int
                     }
                     BinOp::Eq | BinOp::Ne => {
-                        if !matches!(ta, Type::Int | Type::Float | Type::Bool | Type::Str) {
-                            return err(l, c, format!("cannot compare {}", self.show(&ta)));
-                        }
+                        // Whether there is a value takes no comparing.
+                        let none = |e: &Expr| matches!(e.kind, ExprKind::None);
+                        if !none(a) && !none(b) { self.comparable(&ta, l, c)?; }
                         Type::Bool
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {

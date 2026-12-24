@@ -1,0 +1,127 @@
+struct Point:
+    x: int
+    y: float
+
+struct Line:
+    a: Point
+    b: Point?
+    name: str
+    tags: list[str]
+
+enum Shape:
+    Empty
+    Dot(at: Point)
+    Many(all: list[Shape])
+
+struct Node:
+    v: int
+    next: Node?
+
+struct Tree:
+    name: str
+    weak parent: Tree
+    kids: list[Tree]
+
+struct Handler:
+    f: fn()
+
+fn line(n: int) -> Line:
+    return Line(a: Point(x: n, y: 0.5), b: none, name: "l" + n.to_str(), tags: ["t", n.to_str()])
+
+fn say(xs: list[int]) -> list[int]:
+    print("say", xs)
+    return xs
+
+fn ring(n: int, v: int) -> Node:
+    let first = Node(v: v, next: none)
+    var last = first
+    for i in 1..n:
+        let next = Node(v: v, next: none)
+        last.next = next
+        last = next
+    last.next = first
+    return first
+
+fn cut(n: Node):
+    n.next = none
+
+fn main():
+    print([1, 2] == [1, 2], [1, 2] == [1, 3], [1] == [1, 2], [1, 2] != [2, 1])
+    print(["a", "b"] == "a b".split(" "), [[1], [2, 3]] == [[1], [2, 3]], [[1], [2]] == [[1], [3]])
+    print({"a": 1, "b": 2} == {"b": 2, "a": 1}, {"a": 1} == {"a": 2}, {"a": 1} == {"b": 1}, {1: "x"} != {1: "x", 2: "y"})
+    print(Point(x: 1, y: 2.0) == Point(y: 2.0, x: 1), Point(x: 1, y: 2.0) == Point(x: 1, y: 2.5))
+    print(line(1) == line(1), line(1) == line(2), [line(1), line(2)] == [line(1), line(2)])
+    let l = line(1)
+    l.b = Point(x: 1, y: 0.0)
+    print(l == line(1), l == copy(l), line(1) == l, l != l)
+    l.tags.push("more")
+    print(l == line(1))
+    print(Shape.Empty == Shape.Empty, Shape.Empty == Shape.Dot(at: l.a), Shape.Dot(at: l.a) == Shape.Dot(at: Point(x: 1, y: 0.5)))
+    print(Shape.Many(all: [Shape.Empty, Shape.Many(all: [])]) == Shape.Many(all: [Shape.Empty, Shape.Many(all: [])]))
+    print(Shape.Many(all: [Shape.Empty, Shape.Many(all: [])]) != Shape.Many(all: [Shape.Empty, Shape.Many(all: [Shape.Empty])]))
+
+    # optionals, and none on either side
+    let five = "5".to_int()
+    print(five == "5".to_int(), five == "6".to_int(), five == "x".to_int(), "y".to_int() == "x".to_int())
+    print(five == none, five != none, none == five, none != "x".to_int())
+    let h: Handler? = Handler(f: fn(): print("hi"))
+    let hs = [h, none]
+    print(h == none, hs[1] == none)
+    let maybe: list[int]? = [1]
+    let same: list[int]? = [1]
+    print(maybe == same, {"a": [1]}.get("a") == maybe)
+    if five != none and five == "5".to_int(): print("five")
+
+    # empty literals take their type from the other side
+    var xs = [1]
+    print(xs == [], [] == xs, {} == {"a": 1})
+    xs.pop()
+    print(xs == [], [] == xs)
+
+    # left before right; the same value equals itself, even with a NaN in it
+    print(say([1]) == say([1]))
+    let nan = 0.0 / 0.0
+    let ns = [nan]
+    print(ns == ns, ns == [nan], [0.0] == [-0.0])
+
+    # a map with removed entries
+    let m = {1: "a", 2: "b"}
+    m.remove(1)
+    print(m == {2: "b"}, {2: "b"} == m, m == {1: "a"})
+
+    # weak fields: the same target
+    let t = Tree(name: "root", parent: none, kids: [])
+    t.kids.push(Tree(name: "k", parent: t, kids: []))
+    t.kids.push(Tree(name: "k", parent: t, kids: []))
+    t.kids.push(Tree(name: "k", parent: none, kids: []))
+    print(t.kids[0] == t.kids[1], t.kids[0] == t.kids[2])
+
+    # rings: equal when nobody could tell them apart
+    let two = ring(2, 7)
+    let three = ring(3, 7)
+    let other = ring(3, 8)
+    print(two == three, three == other, two == two)
+    let twin = copy(three)
+    print(twin == three)
+    cut(twin)
+    three.next = Node(v: 1, next: two)
+    print(two == three)
+    if let n = two.next: cut(n)
+    cut(three)
+    cut(other)
+
+    # a long chain, and one that shares its parts 2 to the power of 60 times
+    var a: Node? = none
+    var b: Node? = none
+    for i in 0..200000:
+        a = Node(v: i, next: a)
+        b = Node(v: i, next: b)
+    print(a == b, a == copy(a))
+    b = Node(v: 0, next: b)
+    print(a == b)
+    var s = Shape.Empty
+    var z = Shape.Empty
+    for i in 0..60:
+        s = Shape.Many(all: [s, s])
+        z = Shape.Many(all: [z, z])
+    print(s == z, Shape.Many(all: [s, Shape.Empty]) == Shape.Many(all: [z, s]))

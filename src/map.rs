@@ -10,7 +10,7 @@ use crate::runtime::{bin, call, cmp, k, load};
 use crate::x86::Cond;
 
 const FLAGS: i32 = 16;
-const LEN: i32 = 24;
+pub(crate) const LEN: i32 = 24;
 pub(crate) const USED: i32 = 32;
 pub(crate) const ENTRIES: i32 = 40;
 const INDEX: i32 = 48;
@@ -50,7 +50,7 @@ fn dec_if(f: &mut FnBuilder, flags: V, bit: i64, v: V) {
 }
 
 /// Loop over entries 0..used of `ents`, running `body(f, entry_address)` for the live ones.
-fn each_live(f: &mut FnBuilder, ents: V, used: V, mut body: impl FnMut(&mut FnBuilder, V)) {
+pub(crate) fn each_live(f: &mut FnBuilder, ents: V, used: V, mut body: impl FnMut(&mut FnBuilder, V)) {
     let (head, bod, live, step, done) = (f.block(), f.block(), f.block(), f.block(), f.block());
     let (i, zero, one) = (f.vreg(), k(f, 0), k(f, 1));
     f.push(Copy(i, zero));

@@ -1,4 +1,4 @@
-# error: 5:18: error: expected str, found P (use '.to_str()' to make it text)
+# error: 5:19: error: expected str, found P (use '.to_str()' to make it text)
 struct P:
     x: int
 fn main():

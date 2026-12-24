@@ -1,0 +1,7 @@
+# error: 7:11: error: cannot compare list[Handler] (there is fn() in it)
+struct Handler:
+    name: str
+    run: fn()
+fn main():
+    let hs = [Handler(name: "a", run: fn(): print("a"))]
+    print(hs == hs)
