@@ -1,0 +1,9 @@
+# error: missing return
+fn f(n: int) -> int:
+    while true:
+        if n > 3:
+            match n:
+                5: break
+                _: return 1
+fn main():
+    print(f(1))

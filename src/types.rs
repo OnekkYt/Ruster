@@ -512,6 +512,18 @@ fn terminates(b: &[Stmt]) -> bool {
         // The checker makes every match exhaustive.
         StmtKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| terminates(&a.body)),
         StmtKind::IfLet { then, els: Some(e), .. } => terminates(then) && terminates(e),
+        StmtKind::While { cond: Expr { kind: ExprKind::Bool(true), .. }, body } => !breaks(body),
+        _ => false,
+    })
+}
+
+/// Whether `b`, a loop's body, has a `break` of that loop.
+fn breaks(b: &[Stmt]) -> bool {
+    b.iter().any(|s| match &s.kind {
+        StmtKind::Break => true,
+        StmtKind::If { branches, els } => branches.iter().any(|(_, b)| breaks(b)) || els.as_ref().is_some_and(|b| breaks(b)),
+        StmtKind::Match { arms, .. } => arms.iter().any(|a| breaks(&a.body)),
+        StmtKind::IfLet { then, els, .. } => breaks(then) || els.as_ref().is_some_and(|b| breaks(b)),
         _ => false,
     })
 }
