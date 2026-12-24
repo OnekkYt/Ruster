@@ -2748,10 +2748,10 @@ mod linux_ui_tests {
         let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_input$' | tail -1)
             sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3
             xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
-            xdotool key --delay 80 a Return F5 ctrl+s ctrl+c ctrl+Left Tab Down Return x Tab space Return Tab space Return Left Tab y Tab space Escape");
+            xdotool key --delay 80 w Down mousemove 200 118 click 1 sleep 0.1 key --delay 80 a Return F5 ctrl+s ctrl+c ctrl+Left Tab Down Return x Tab space Return Tab space Return Left Tab y Tab space Escape");
         let txt = std::fs::read_to_string(dir.join("ui_input.txt")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        let want = "click 20 20; drag 30 40; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
+        let want = "click 20 20; drag 30 40; key w; key Down; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
             key  ; check true; key Enter; button; button; key Left; beside; key Escape; ";
         assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
     }

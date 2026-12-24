@@ -678,6 +678,11 @@ fn rt_ui_set_text() -> Func {
     let m1 = k(&mut f, -1);
     sysv_void(&mut f, GTK, "gtk_text_buffer_set_text", vec![buf, ct, m1]);
     sysv_void(&mut f, GLIB, "g_free", vec![ct]);
+    let size = k(&mut f, TEXT_ITER_SIZE); // the cursor goes to the start, as on Windows
+    let iter = call(&mut f, "rt_mem_alloc", vec![size]);
+    sysv_void(&mut f, GTK, "gtk_text_buffer_get_start_iter", vec![buf, iter]);
+    sysv_void(&mut f, GTK, "gtk_text_buffer_place_cursor", vec![buf, iter]);
+    f.push(Call(None, "rt_mem_free".into(), vec![iter]));
     f.push(Ret(None));
     f.finish()
 }
@@ -752,7 +757,11 @@ fn rt_ui_canvas() -> Func {
     let share = k(&mut f, WIDE | HIGH);
     let da = sysv(&mut f, GTK, "gtk_drawing_area_new", vec![]);
     let cv = call(&mut f, "ui_attach_widget", vec![win, da, da, share]);
-    connect(&mut f, da, "ui_sig_draw", "ui_canvas_draw_cb", cv);
+    let events = k(&mut f, crate::ui_linux_widgets::CANVAS_EVENTS);
+    sysv_void(&mut f, GTK, "gtk_widget_add_events", vec![da, events]);
+    for (sig, cb) in [("ui_sig_draw", "ui_canvas_draw_cb"), ("ui_sig_press", "ui_press_cb"), ("ui_sig_motion", "ui_drag_cb")] {
+        connect(&mut f, da, sig, cb, cv);
+    }
     f.push(Ret(Some(cv)));
     f.finish()
 }
@@ -999,6 +1008,17 @@ mod tests {
         let m = linux_ui_module();
         let f = m.funcs.iter().find(|f| f.name == "rt_ui_list_select").unwrap();
         assert!(f.blocks.iter().flatten().any(|i| matches!(i, CallSysV(_, _, "gtk_tree_view_scroll_to_cell", _, floats) if floats.len() == 2)));
+    }
+
+    /// What follows a jump or return in a block could run in place of the block it falls through to.
+    #[test]
+    fn blocks_end_with_their_only_jump() {
+        for f in linux_ui_module().funcs {
+            for b in &f.blocks {
+                let end = b.iter().position(|i| matches!(i, Jump(_) | Branch(..) | Ret(_) | Trap));
+                assert!(b.is_empty() || end == Some(b.len() - 1), "{}: {:?}", f.name, b);
+            }
+        }
     }
 
     #[test]

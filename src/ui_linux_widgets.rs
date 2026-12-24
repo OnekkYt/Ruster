@@ -31,7 +31,7 @@ const GDK_CONTROL_MASK: i64 = 1 << 2;
 const GDK_MOD1_MASK: i64 = 1 << 3; // Alt
 const GDK_BUTTON1_MASK: i64 = 1 << 8;
 /// GDK_BUTTON1_MOTION_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-const CANVAS_EVENTS: i64 = 1 << 5 | 1 << 8 | 1 << 9;
+pub(crate) const CANVAS_EVENTS: i64 = 1 << 5 | 1 << 8 | 1 << 9;
 
 /// Return, KP_Enter, ISO_Enter
 const ENTER: [i64; 3] = [0xff0d, 0xff8d, 0xfe34];
@@ -192,6 +192,15 @@ fn text_setter(name: &str, sym: &'static str) -> Func {
     let (mut f, p) = method(name, 3);
     let gw = load(&mut f, p[0], GTK_WIDGET);
     with_cstr(&mut f, p[1], |f, c| quietly(f, |f| sysv_void(f, GTK, sym, vec![gw, c])));
+    end(f, None)
+}
+
+/// rt_ui_input_set_text(w, s, loc): the cursor goes to the end.
+fn rt_ui_input_set_text() -> Func {
+    let (mut f, p) = method("rt_ui_input_set_text", 3);
+    let (gw, end_pos) = (load(&mut f, p[0], GTK_WIDGET), k(&mut f, -1));
+    with_cstr(&mut f, p[1], |f, c| quietly(f, |f| sysv_void(f, GTK, "gtk_entry_set_text", vec![gw, c])));
+    sysv_void(&mut f, GTK, "gtk_editable_set_position", vec![gw, end_pos]);
     end(f, None)
 }
 
@@ -527,13 +536,16 @@ fn ui_dialog_parent() -> Func {
 fn ui_message() -> Func {
     let (mut f, p) = func("ui_message", 4);
     let parent = call(&mut f, "ui_dialog_parent", vec![p[3]]);
-    let (flags, fmt, title, yes) = (
-        k(&mut f, GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT), data(&mut f, "ui_fmt_s"), data(&mut f, "ui_dialog_title"),
-        k(&mut f, GTK_RESPONSE_YES),
-    );
+    let (flags, fmt, yes) = (k(&mut f, GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT), data(&mut f, "ui_fmt_s"), k(&mut f, GTK_RESPONSE_YES));
     let (kind, buttons) = (p[1], p[2]);
     let dlg = with_cstr(&mut f, p[0], |f, c| sysv(f, GTK, "gtk_message_dialog_new", vec![parent, flags, kind, buttons, fmt, c]));
     sysv_void(&mut f, GOBJECT, "g_object_ref", vec![dlg]); // a timer may close the window, and the dialog with it
+    let (title, own, titled) = (data(&mut f, "ui_dialog_title"), f.block(), f.block());
+    f.push(Branch(parent, own, titled));
+    f.switch_to(own);
+    f.push(CallSysV(Some(title), GTK, "gtk_window_get_title", vec![parent], vec![]));
+    f.push(Jump(titled));
+    f.switch_to(titled);
     sysv_void(&mut f, GTK, "gtk_window_set_title", vec![dlg, title]);
     sysv_void(&mut f, GTK, "gtk_dialog_set_default_response", vec![dlg, yes]); // nothing when it has no such button
     let r = sysv(&mut f, GTK, "gtk_dialog_run", vec![dlg]);
@@ -598,25 +610,9 @@ fn rt_ui_file(name: &str, threaded: bool, save: bool) -> Func {
     end(f, Some(r))
 }
 
-/// rt_ui_canvas_on_click / rt_ui_on_drag(cv, cb, loc): the first handler makes GTK report the mouse to the canvas.
-fn canvas_handler(name: &str, slot: i32, sig: &str, cb: &str) -> Func {
-    let (mut f, p) = method(name, 3);
-    let (cv, first, set) = (p[0], f.block(), f.block());
-    let old = load(&mut f, cv, slot);
-    f.push(Branch(old, set, first));
-    f.switch_to(first);
-    let (gw, events) = (load(&mut f, cv, GTK_WIDGET), k(&mut f, CANVAS_EVENTS));
-    sysv_void(&mut f, GTK, "gtk_widget_add_events", vec![gw, events]);
-    connect(&mut f, gw, sig, cb, cv);
-    f.push(Jump(set));
-    f.switch_to(set);
-    f.push(Store(cv, slot, p[1]));
-    f.push(Call(None, "rt_dec".into(), vec![old]));
-    end(f, None)
-}
-
 /// ui_press_cb / ui_drag_cb(gw, event, cv) -> FALSE (Abi::SysV): calls the closure in `slot` with the mouse position
-/// when the left button goes down (once for a double click), or when the mouse moves with it down.
+/// when the left button goes down (once for a double click), or when the mouse moves with it down. A click takes the
+/// keyboard from the widget that had it.
 fn ui_mouse_cb(name: &str, slot: i32, press: bool) -> Func {
     let (mut f, p) = func(name, 3);
     let (ev, cv) = (p[1], p[2]);
@@ -660,6 +656,10 @@ fn ui_mouse_cb(name: &str, slot: i32, press: bool) -> Func {
         bin(&mut f, BinOp::Sub, i, shift)
     });
     f.push(Call(None, "rt_mem_free".into(), vec![x_at]));
+    if press {
+        let top = sysv(&mut f, GTK, "gtk_widget_get_toplevel", vec![p[0]]);
+        sysv_void(&mut f, GTK, "gtk_window_set_focus", vec![top, zero]);
+    }
     let cb = load(&mut f, cv, slot);
     f.push(Branch(cb, run, done));
     f.switch_to(far);
@@ -859,8 +859,10 @@ fn ui_key_cb() -> Func {
     let idle = bin(&mut f, BinOp::Or, idle, nothing);
     let arrow = bin(&mut f, BinOp::And, arrow, idle);
     let keep = bin(&mut f, BinOp::Or, closed, arrow);
-    f.push(Branch(keep, taken, pass));
-    callback(f, None)
+    f.push(Branch(keep, taken, pass)); // the last instruction: after it a Ret would run instead of `taken`
+    let mut f = f.finish();
+    f.abi = Abi::SysV;
+    f
 }
 
 pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
@@ -870,7 +872,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         first_handler, signal_cb("ui_second_cb", 2, HANDLER2), signal_cb("ui_row_activated_cb", 4, HANDLER2),
         rt_ui_box("rt_ui_row", GTK_ORIENTATION_HORIZONTAL), rt_ui_box("rt_ui_column", GTK_ORIENTATION_VERTICAL),
         rt_ui_label(), text_getter("rt_ui_label_text", "gtk_label_get_text"), ui_label_height(), rt_ui_label_set_text(),
-        rt_ui_input(), text_getter("rt_ui_input_text", "gtk_entry_get_text"), text_setter("rt_ui_input_set_text", "gtk_entry_set_text"),
+        rt_ui_input(), text_getter("rt_ui_input_text", "gtk_entry_get_text"), rt_ui_input_set_text(),
         set_handler("rt_ui_input_on_change", HANDLER), set_handler("rt_ui_input_on_enter", HANDLER2),
         rt_ui_checkbox(), rt_ui_checked(), bool_setter("rt_ui_set_checked", "gtk_toggle_button_set_active"),
         set_handler("rt_ui_check_on_change", HANDLER),
@@ -884,8 +886,8 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_message("rt_ui_alert", threaded, GTK_MESSAGE_INFO, GTK_BUTTONS_OK),
         rt_ui_message("rt_ui_ask", threaded, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO),
         rt_ui_file("rt_ui_open_file", threaded, false), rt_ui_file("rt_ui_save_file", threaded, true),
-        canvas_handler("rt_ui_canvas_on_click", HANDLER2, "ui_sig_press", "ui_press_cb"),
-        canvas_handler("rt_ui_on_drag", HANDLER3, "ui_sig_motion", "ui_drag_cb"),
+        set_handler("rt_ui_canvas_on_click", HANDLER2),
+        set_handler("rt_ui_on_drag", HANDLER3),
         ui_mouse_cb("ui_press_cb", HANDLER2, true), ui_mouse_cb("ui_drag_cb", HANDLER3, false),
         rt_ui_circle("rt_ui_circle", false), rt_ui_circle("rt_ui_fill_circle", true),
         rt_ui_on_key(), ui_key_name(), ui_key_cb(),

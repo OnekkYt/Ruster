@@ -7,7 +7,6 @@ use super::*;
 
 const WM_SETREDRAW: i64 = 0xb;
 const WM_CHANGEUISTATE: i64 = 0x127;
-const EM_SETSEL: i64 = 0xb1;
 const BM_GETCHECK: i64 = 0xf0;
 const BM_SETCHECK: i64 = 0xf1;
 const CB_GETDROPPEDSTATE: i64 = 0x157;
@@ -962,7 +961,8 @@ fn ui_dialog_owner() -> Func {
     f.finish()
 }
 
-/// rt_ui_alert(msg, loc): an OK box. rt_ui_ask(msg, loc) -> bool: a Yes/No box. Modal to the window while it is open.
+/// rt_ui_alert(msg, loc): an OK box. rt_ui_ask(msg, loc) -> bool: a Yes/No box. Modal to the window while it is open,
+/// and with its title.
 fn rt_ui_message(name: &str, flags: i64, answer: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new(name, 2);
     let (msg, loc) = (f.param(0), f.param(1));
@@ -970,7 +970,16 @@ fn rt_ui_message(name: &str, flags: i64, answer: bool, threaded: bool) -> Func {
     let zero = k(&mut f, 0);
     let t = call(&mut f, "ui_wstr", vec![msg, zero]);
     let (owner, title, flags) = (call(&mut f, "ui_dialog_owner", vec![]), data(&mut f, "ui_alert_title"), k(&mut f, flags));
+    when(&mut f, owner, |f| {
+        let n = user(f, "GetWindowTextLengthW", vec![owner]);
+        let (n, one) = (dword(f, n), k(f, 1));
+        let room = bin(f, BinOp::Add, n, one);
+        let size = bin(f, BinOp::Add, room, room);
+        f.push(Call(Some(title), "rt_mem_alloc".into(), vec![size]));
+        f.push(CallImport(None, USER32, "GetWindowTextW", vec![owner, title, room]));
+    });
     let r = user(&mut f, "MessageBoxW", vec![owner, t, title, flags]);
+    when(&mut f, owner, |f| f.push(Call(None, "rt_mem_free".into(), vec![title])));
     f.push(Call(None, "rt_mem_free".into(), vec![t]));
     let r = dword(&mut f, r);
     let yes = is(&mut f, Cond::E, r, 6); // IDYES
@@ -1064,6 +1073,10 @@ fn ui_mouse() -> Func {
     let (pressed, moved, not_down, released) = (f.block(), f.block(), f.block(), f.block());
     f.push(Branch(down, pressed, not_down));
     f.switch_to(pressed);
+    let (win, zero) = (window(&mut f), k(&mut f, 0)); // the click takes the keyboard from the widget that had it
+    let top = load(&mut f, win, HWND);
+    f.push(Store(win, FOCUS, zero));
+    f.push(CallImport(None, USER32, "SetFocus", vec![top]));
     f.push(CallImport(None, USER32, "SetCapture", vec![h]));
     f.push(Store(cv, POINT, place));
     let cb = load(&mut f, cv, HANDLER2);

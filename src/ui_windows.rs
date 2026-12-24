@@ -135,6 +135,8 @@ const WM_KEYDOWN: i64 = 0x100;
 const WM_COMMAND: i64 = 0x111;
 const WM_TIMER: i64 = 0x113;
 const WM_APP: i64 = 0x8000;
+const EM_SETSEL: i64 = 0xb1;
+const EM_SCROLLCARET: i64 = 0xb7;
 const EM_SETLIMITTEXT: i64 = 0xc5;
 const SPI_GETNONCLIENTMETRICS: i64 = 0x29;
 const CS_VREDRAW_HREDRAW: i64 = 0x3;
@@ -708,17 +710,23 @@ fn ui_utf8() -> Func {
 }
 
 /// rt_ui_set_text / rt_ui_input_set_text(tb, s, loc): replaces the text (`\n` shown as line breaks in a text box,
-/// `crlf`). QUIET: the edit reports the change with EN_CHANGE, which is not the user's.
-fn rt_ui_set_text(name: &str, crlf: i64) -> Func {
+/// `crlf`); the cursor goes to the end of an input, to the start of a text box. QUIET: the edit reports the change with EN_CHANGE, which is not the user's.
+fn rt_ui_set_text(name: &str, crlf: bool) -> Func {
     let mut f = FnBuilder::new(name, 3);
     let (tb, s, loc) = (f.param(0), f.param(1), f.param(2));
     f.push(Call(None, "ui_check_open".into(), vec![tb, loc]));
-    let (h, crlf, zero, one) = (load(&mut f, tb, HWND), k(&mut f, crlf), k(&mut f, 0), k(&mut f, 1));
-    let w = call(&mut f, "ui_wstr", vec![s, crlf]);
+    let (h, line_ends, zero, one) = (load(&mut f, tb, HWND), k(&mut f, crlf as i64), k(&mut f, 0), k(&mut f, 1));
+    let w = call(&mut f, "ui_wstr", vec![s, line_ends]);
     f.push(Store(tb, QUIET, one));
     f.push(CallImport(None, USER32, "SetWindowTextW", vec![h, w]));
     f.push(Store(tb, QUIET, zero));
     f.push(Call(None, "rt_mem_free".into(), vec![w]));
+    if !crlf { // Windows leaves the cursor at the start
+        let n = user(&mut f, "GetWindowTextLengthW", vec![h]);
+        let n = dword(&mut f, n);
+        widgets::send(&mut f, h, EM_SETSEL, n, n);
+        widgets::send(&mut f, h, EM_SCROLLCARET, zero, zero);
+    }
     f.push(Ret(None));
     f.finish()
 }
@@ -1189,7 +1197,7 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
     m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
         ui_drop_quit(), ui_wstr(), ui_utf8(), ui_panic_box(threaded), ui_final_box(), ui_oom_box(), ui_leak_box(threaded), ui_wndproc(),
         ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text", true), rt_ui_text("rt_ui_input_text", false), rt_ui_text("rt_ui_label_text", false),
-        rt_ui_set_text("rt_ui_set_text", 1), rt_ui_set_text("rt_ui_input_set_text", 0), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
+        rt_ui_set_text("rt_ui_set_text", true), rt_ui_set_text("rt_ui_input_set_text", false), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
         rt_ui_extent("rt_ui_width", 0), rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(),
         rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);
     widgets::add_widgets(m, threaded);
