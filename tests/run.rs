@@ -3118,3 +3118,83 @@ fn main():
         "tr.rus:15:40: fixed 'lenght' -> 'len'",
     ]);
 }
+
+/// Typos in and around literal match arms and `for c in text`: fixed to the same program, or suggested.
+#[test]
+fn typos_with_literal_arms() {
+    let good = r#"use autofix
+fn kind(n: int) -> str:
+    match n:
+        1: return "one"
+        -5: return "minus"
+        2:
+            if n > 1:
+                return "two"
+        _: return "other"
+    return "?"
+fn count(w: str) -> int:
+    var n = 0
+    for c in w:
+        match c:
+            "a": continue
+            "z": break
+            _: n += 1
+    return n
+fn bit(x: bool) -> int:
+    match x:
+        true: return 1
+        false: return 0
+fn main():
+    print(kind(2))
+    print(count("cabz") * bit(true))
+"#;
+    let (code, err, want) = build_files("literal_arms", &[("main.rus", good)]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let mut all = good.to_string();
+    for (ok, typo, from, to) in [
+        ("match n:", "switch n:", "switch", "match"),
+        ("1: return", "1: retrun", "retrun", "return"),
+        ("-5: return", "-5: ret", "ret", "return"),
+        ("if n > 1", "fi n > 1", "fi", "if"),
+        ("for c in w", "fro c in w", "fro", "for"),
+        ("match c:", "swich c:", "swich", "match"),
+        ("continue", "contineu", "contineu", "continue"),
+        ("\"z\": break", "\"z\": braek", "braek", "break"),
+        ("match x:", "switch x:", "switch", "match"),
+        ("true: return", "True: return", "True", "true"),
+        ("false: return", "flase: return", "flase", "false"),
+    ] {
+        let (code, err, bin) = build_files("literal_arms", &[("main.rus", &good.replacen(ok, typo, 1))]);
+        assert!(code == 0 && err.ends_with(&format!(": fixed '{from}' -> '{to}'\n")) && bin == want, "{typo}: {err}");
+        let (code, err, _) = build_files("literal_arms", &[("main.rus", &good.replacen(ok, typo, 1).replace("use autofix", ""))]);
+        assert!(code == 1 && err.ends_with(&format!(" (did you mean '{to}'?)\n")), "{typo}: {err}");
+        all = all.replacen(ok, typo, 1);
+    }
+    let (code, err, bin) = build_files("literal_arms", &[("main.rus", &all)]);
+    assert!(code == 0 && err.lines().count() == 11 && bin == want, "{err}");
+}
+
+/// The example of the milestone 7 plan.
+#[test]
+fn plan_autofix_example_runs() {
+    let dir = temp_project("m7_example", &[("main.rus", r#"use autofix
+
+struct User:
+    name: string
+
+def greet(u: User):
+    switch u.nmae:
+        "Ada": println("hi")
+        _:
+            let flag = True
+            let empty: str? = nil
+            print(flag)
+
+fn main():
+    greet(User(name: "Ada"))
+    greet(User(name: "Bob"))
+"#)]);
+    let r = run_program(&dir.join("main.rus"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r, (0, "hi\ntrue\n".into(), String::new()));
+}

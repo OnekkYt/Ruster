@@ -117,7 +117,8 @@ fn main():
 **except** that `fn(...):` at end of line opens an indented block even inside brackets; the
 lexer pushes a new indentation context and pops it at the matching DEDENT before the `)`.
 
-**Control flow**: `if/elif/else`, `while`, `for x in list`, `for i in 0..n`, `match`, `return`,
+**Control flow**: `if/elif/else`, `while`, `for x in list` (also a map's keys or a `str`'s
+characters), `for i in 0..n`, `match` (enums, `T?`, `T!`, and `int`/`str`/`bool` with literal arms), `return`,
 `break`, `continue`.
 
 **Errors at runtime ("panic")**: out-of-bounds index, integer overflow, division by zero,

@@ -31,7 +31,7 @@ def greet(u: User):             # fixed 'def' -> 'fn'
         "Ada": println("hi")    # println -> print, etc.
         _:
             let flag = True     # fixed 'True' -> 'true'
-            let empty = nil     # fixed 'nil' -> 'none'
+            let empty: str? = nil     # fixed 'nil' -> 'none'
             print(flag)
 ```
 
