@@ -1190,6 +1190,20 @@ fn ui_key() -> Func {
     f.push(Ret(Some(one)));
     f.switch_to(no_tab);
 
+    // Alt+F4, bit 29: Alt is down. What DefWindowProcW does; a drop-down may keep the key (Wine's does).
+    let (f4, alt) = (is(&mut f, Cond::E, wp, 0x73), k(&mut f, 1 << 29));
+    let alt = bin(&mut f, BinOp::And, lp, alt);
+    let alt = cmp(&mut f, Cond::Ne, alt, zero);
+    let shut = bin(&mut f, BinOp::And, f4, alt);
+    let shut = bin(&mut f, BinOp::And, shut, sys);
+    let (close, no_close) = (f.block(), f.block());
+    f.push(Branch(shut, close, no_close));
+    f.switch_to(close);
+    let (command, sc_close) = (k(&mut f, 0x112), k(&mut f, 0xf060)); // WM_SYSCOMMAND, SC_CLOSE
+    f.push(CallImport(None, USER32, "PostMessageW", vec![top, command, sc_close, zero]));
+    f.push(Ret(Some(one)));
+    f.switch_to(no_close);
+
     // an open drop-down list has the keyboard for itself (Enter and Escape close it)
     let drop = is(&mut f, Cond::E, kind, DROPDOWN);
     let open = f.vreg();

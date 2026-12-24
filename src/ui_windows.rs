@@ -1464,6 +1464,7 @@ mod tests {
         assert!(import_args("rt_ui_run", "IsDialogMessageW").is_empty());
         assert!(calls(&m, "rt_ui_run", "ui_focus") && calls(&m, "ui_wndproc", "ui_focus"));
         assert_eq!(import_args("ui_key", "GetNextDlgTabItem").len(), 1);
+        assert!(consts("ui_key").values().any(|&v| v == 0xf060)); // Alt+F4 closes the window whatever has the focus
     }
 
     /// GUI programs have no console: out of memory and a --leak-check report also show a message box, through
