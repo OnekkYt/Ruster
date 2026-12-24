@@ -22,8 +22,8 @@ const GTK_RESPONSE_ACCEPT: i64 = -3;
 const GTK_RESPONSE_YES: i64 = -8;
 const GTK_FILE_CHOOSER_ACTION_OPEN: i64 = 0;
 const GTK_FILE_CHOOSER_ACTION_SAVE: i64 = 1;
-const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: i64 = 600;
-const PANGO_ELLIPSIZE_END: i64 = 3;
+pub(crate) const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: i64 = 600;
+pub(crate) const PANGO_ELLIPSIZE_END: i64 = 3;
 const G_TYPE_STRING: i64 = 16 << 2;
 const G_PRIORITY_DEFAULT_IDLE: i64 = 200;
 const G_PRIORITY_HIGH: i64 = -100;
@@ -45,25 +45,25 @@ const KEYS: &[(&str, &[i64])] = &[
 const F1: i64 = 0xffbe;
 
 /// A new function and its parameters.
-fn func(name: &str, nparams: u32) -> (FnBuilder, Vec<V>) {
+pub(crate) fn func(name: &str, nparams: u32) -> (FnBuilder, Vec<V>) {
     let f = FnBuilder::new(name, nparams);
     let params = (0..nparams).map(|i| f.param(i)).collect();
     (f, params)
 }
 
 /// The same for one whose first parameter is a window or widget and whose last is `loc`: panics when the window is closed.
-fn method(name: &str, nparams: u32) -> (FnBuilder, Vec<V>) {
+pub(crate) fn method(name: &str, nparams: u32) -> (FnBuilder, Vec<V>) {
     let (mut f, p) = func(name, nparams);
     f.push(Call(None, "ui_check_open".into(), vec![p[0], p[p.len() - 1]]));
     (f, p)
 }
 
-fn end(mut f: FnBuilder, r: Option<V>) -> Func {
+pub(crate) fn end(mut f: FnBuilder, r: Option<V>) -> Func {
     f.push(Ret(r));
     f.finish()
 }
 
-fn callback(f: FnBuilder, r: Option<V>) -> Func {
+pub(crate) fn callback(f: FnBuilder, r: Option<V>) -> Func {
     let mut f = end(f, r);
     f.abi = Abi::SysV;
     f
@@ -84,7 +84,7 @@ pub(crate) fn quietly(f: &mut FnBuilder, body: impl FnOnce(&mut FnBuilder)) {
 }
 
 /// Calls `body` with s as a C string and frees that afterwards.
-fn with_cstr<R>(f: &mut FnBuilder, s: V, body: impl FnOnce(&mut FnBuilder, V) -> R) -> R {
+pub(crate) fn with_cstr<R>(f: &mut FnBuilder, s: V, body: impl FnOnce(&mut FnBuilder, V) -> R) -> R {
     let c = call(f, "ui_utf8_cstr", vec![s]);
     let r = body(f, c);
     sysv_void(f, GLIB, "g_free", vec![c]);
@@ -189,10 +189,11 @@ fn text_getter(name: &str, sym: &'static str) -> Func {
     end(f, Some(s))
 }
 
-fn text_setter(name: &str, sym: &'static str) -> Func {
-    let (mut f, p) = method(name, 3);
+fn rt_ui_button_set_text() -> Func {
+    let (mut f, p) = method("rt_ui_button_set_text", 3);
     let gw = load(&mut f, p[0], GTK_WIDGET);
-    with_cstr(&mut f, p[1], |f, c| quietly(f, |f| sysv_void(f, GTK, sym, vec![gw, c])));
+    with_cstr(&mut f, p[1], |f, c| sysv_void(f, GTK, "gtk_button_set_label", vec![gw, c]));
+    f.push(Call(None, "ui_button_dots".into(), vec![gw]));
     end(f, None)
 }
 
@@ -481,27 +482,58 @@ fn rt_ui_menu_separator() -> Func {
 /// rt_ui_every(win, ms, cb, loc): a timer object around the window's GtkWindow, stopped by `ui_on_destroy`.
 fn rt_ui_every() -> Func {
     let (mut f, p) = method("rt_ui_every", 4);
-    let (ms, one, max) = (p[1], k(&mut f, 1), k(&mut f, i32::MAX as i64));
-    let bad = cmp(&mut f, Cond::L, ms, one);
-    panic_if(&mut f, bad, "msg_ui_timer", p[3]);
-    let (t, cut, go) = (f.vreg(), f.block(), f.block());
-    f.push(Copy(t, ms));
-    let long = cmp(&mut f, Cond::G, ms, max);
-    f.push(Branch(long, cut, go));
-    f.switch_to(cut);
-    f.push(Copy(t, max));
-    f.push(Jump(go));
-    f.switch_to(go);
+    f.push(Call(None, "ui_timer_check".into(), vec![p[1], p[3]]));
     let gw = load(&mut f, p[0], GTK_WIDGET);
     let w = call(&mut f, "ui_new_widget", vec![gw]);
     f.push(Store(w, HANDLER, p[2]));
+    f.push(Call(None, "ui_timer_start".into(), vec![w, p[1]]));
+    end(f, Some(w))
+}
+
+/// ui_timer_check(ms, loc): panics if the interval is too short.
+fn ui_timer_check() -> Func {
+    let (mut f, p) = func("ui_timer_check", 2);
+    let one = k(&mut f, 1);
+    let bad = cmp(&mut f, Cond::L, p[0], one);
+    panic_if(&mut f, bad, "msg_ui_timer", p[1]);
+    end(f, None)
+}
+
+/// ui_timer_start(w, ms)
+fn ui_timer_start() -> Func {
+    let (mut f, p) = func("ui_timer_start", 2);
+    let t = clamp(&mut f, p[1], 1, i32::MAX as i64);
     // Below the priority of drawing: a handler slower than its interval must not stop the window from painting.
     let (prio, cb, zero) = (k(&mut f, G_PRIORITY_DEFAULT_IDLE), f.vreg(), k(&mut f, 0));
     f.push(AddrFunc(cb, "ui_timer_cb".into()));
-    let id = sysv(&mut f, GLIB, "g_timeout_add_full", vec![prio, t, cb, w, zero]);
+    let id = sysv(&mut f, GLIB, "g_timeout_add_full", vec![prio, t, cb, p[0], zero]);
     let id = u32_mask(&mut f, id);
-    f.push(Store(w, SOURCE, id));
-    f.push(Call(None, "rt_dec".into(), vec![w])); // the window's children list keeps it
+    f.push(Store(p[0], SOURCE, id));
+    end(f, None)
+}
+
+/// rt_ui_timer_stop(w, loc), rt_ui_timer_set_ms(w, ms, loc): nothing once the window is closed. A stopped timer has SOURCE 0.
+fn rt_ui_timer_change(name: &str, stop: bool) -> Func {
+    let (mut f, p) = func(name, if stop { 2 } else { 3 });
+    let (w, zero, open, running, done) = (p[0], k(&mut f, 0), f.block(), f.block(), f.block());
+    let closed = load(&mut f, w, CLOSED);
+    f.push(Branch(closed, done, open));
+    f.switch_to(open);
+    if !stop { f.push(Call(None, "ui_timer_check".into(), vec![p[1], p[2]])); }
+    let id = load(&mut f, w, SOURCE);
+    f.push(Branch(id, running, done));
+    f.switch_to(running);
+    f.push(Store(w, SOURCE, zero));
+    sysv_void(&mut f, GLIB, "g_source_remove", vec![id]); // also while its callback runs
+    if stop {
+        let cb = load(&mut f, w, HANDLER);
+        f.push(Store(w, HANDLER, zero));
+        f.push(Call(None, "rt_dec".into(), vec![cb]));
+    } else {
+        f.push(Call(None, "ui_timer_start".into(), vec![w, p[1]]));
+    }
+    f.push(Jump(done));
+    f.switch_to(done);
     end(f, None)
 }
 
@@ -911,12 +943,13 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         set_handler("rt_ui_input_on_change", HANDLER), set_handler("rt_ui_textbox_on_change", HANDLER), set_handler("rt_ui_input_on_enter", HANDLER2),
         rt_ui_checkbox(), rt_ui_checked(), bool_setter("rt_ui_set_checked", "gtk_toggle_button_set_active"),
         set_handler("rt_ui_check_on_change", HANDLER),
-        text_setter("rt_ui_button_set_text", "gtk_button_set_label"), bool_setter("rt_ui_set_enabled", "gtk_widget_set_sensitive"),
+        rt_ui_button_set_text(), bool_setter("rt_ui_set_enabled", "gtk_widget_set_sensitive"),
         rt_ui_listbox(), ui_list_index(), ui_list_changed_cb(), ui_store(), rt_ui_list_set_items(), rt_ui_list_selected(), rt_ui_list_select(),
         set_handler("rt_ui_list_on_select", HANDLER), set_handler("rt_ui_list_on_open", HANDLER2),
         rt_ui_dropdown(), rt_ui_drop_set_items(), rt_ui_drop_selected(), rt_ui_drop_select(),
         set_handler("rt_ui_drop_on_select", HANDLER),
-        rt_ui_menu(), rt_ui_menu_item(), rt_ui_menu_separator(), rt_ui_every(), ui_timer_cb(), ui_text_changed_cb(), ui_text_idle_cb(),
+        rt_ui_menu(), rt_ui_menu_item(), rt_ui_menu_separator(), rt_ui_every(), ui_timer_check(), ui_timer_start(), ui_timer_cb(),
+        rt_ui_timer_change("rt_ui_timer_stop", true), rt_ui_timer_change("rt_ui_timer_set_ms", false), ui_text_changed_cb(), ui_text_idle_cb(),
         ui_dialog_parent(), ui_message(),
         rt_ui_message("rt_ui_alert", threaded, GTK_MESSAGE_INFO, GTK_BUTTONS_OK),
         rt_ui_message("rt_ui_ask", threaded, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO),

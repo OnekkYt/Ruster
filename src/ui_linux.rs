@@ -59,7 +59,7 @@ pub(crate) const GTK_POLICY_AUTOMATIC: i64 = 1;
 pub(crate) const GTK_SHADOW_IN: i64 = 1;
 const GTK_WRAP_WORD_CHAR: i64 = 3;
 const MARGIN: i64 = 8;
-const MIN_BUTTON: i64 = 75;
+pub(crate) const MIN_BUTTON: i64 = 75;
 const TEXT_ITER_SIZE: i64 = 128;
 
 pub(crate) fn sysv(f: &mut FnBuilder, lib: &'static str, sym: &'static str, args: Vec<V>) -> V {
@@ -95,20 +95,20 @@ pub(crate) fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
     r
 }
 
-fn clamp_byte(f: &mut FnBuilder, v: V) -> V {
-    let (r, zero, max, below, above, check_hi, done) =
-        (f.vreg(), k(f, 0), k(f, 255), f.block(), f.block(), f.block(), f.block());
+/// v, but at least lo and at most hi
+pub(crate) fn clamp(f: &mut FnBuilder, v: V, lo: i64, hi: i64) -> V {
+    let (r, lo, hi, below, above, check_hi, done) = (f.vreg(), k(f, lo), k(f, hi), f.block(), f.block(), f.block(), f.block());
     f.push(Copy(r, v));
-    let lt = cmp(f, Cond::L, v, zero);
+    let lt = cmp(f, Cond::L, v, lo);
     f.push(Branch(lt, below, check_hi));
     f.switch_to(below);
-    f.push(Copy(r, zero));
+    f.push(Copy(r, lo));
     f.push(Jump(done));
     f.switch_to(check_hi);
-    let gt = cmp(f, Cond::G, r, max);
+    let gt = cmp(f, Cond::G, r, hi);
     f.push(Branch(gt, above, done));
     f.switch_to(above);
-    f.push(Copy(r, max));
+    f.push(Copy(r, hi));
     f.push(Jump(done));
     f.switch_to(done);
     r
@@ -632,6 +632,13 @@ fn ui_attach_widget() -> Func {
     let vertical = u32_mask(&mut f, vertical);
     f.push(Branch(vertical, column, row));
     f.switch_to(row);
+    let (key, fixed, free) = (data(&mut f, "ui_width"), f.block(), f.block());
+    let width = sysv(&mut f, GOBJECT, "g_object_get_data", vec![cur, key]);
+    f.push(Branch(width, fixed, free));
+    f.switch_to(fixed); // by set_width: whatever is in it, it shares nothing
+    f.push(Copy(wide, zero));
+    f.push(Jump(next));
+    f.switch_to(free);
     f.push(Branch(wide, group, next));
     f.switch_to(column);
     f.push(Branch(high, group, next));
@@ -931,7 +938,7 @@ fn rt_ui_color() -> Func {
     let cr = call(&mut f, "ui_canvas_cr", vec![cv, loc]);
     let f255 = f64_k(&mut f, 255.0);
     let fargs: Vec<V> = [r, g, b].into_iter().map(|c| {
-        let c = clamp_byte(&mut f, c);
+        let c = clamp(&mut f, c, 0, 255);
         let cf = int_to_f(&mut f, c);
         fbin(&mut f, FOp::Div, cf, f255)
     }).collect();
@@ -1050,6 +1057,7 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
         m.data.push((n.into(), 8));
     }
     crate::ui_linux_widgets::add_widgets(m, threaded);
+    crate::ui_linux_apps::add_apps(m);
 }
 
 #[cfg(test)]

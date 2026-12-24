@@ -2717,7 +2717,7 @@ mod linux_ui_tests {
     /// The self-tests of the milestone 9 widgets, layout and timers.
     #[test]
     fn linux_ui_widget_self_tests() {
-        for name in ["ui_layout", "ui_widgets", "ui_timer", "ui_close_focus"] {
+        for name in ["ui_layout", "ui_widgets", "ui_timer", "ui_close_focus", "ui_sizes", "ui_timers2"] {
             let (out, txt) = run_winpack_self_test(name);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!((out.status.code(), &*err, &*txt), (Some(0), "", "ok"), "{name}");
@@ -2726,6 +2726,7 @@ mod linux_ui_tests {
             ("ui_closed_row", "the window is closed"),
             ("ui_panic_select", "index out of bounds"),
             ("ui_panic_timer", "timer needs at least 1 ms"),
+            ("ui_panic_set_ms", "timer needs at least 1 ms"),
         ] {
             let (out, _) = run_winpack_self_test(name);
             let err = String::from_utf8_lossy(&out.stderr);
