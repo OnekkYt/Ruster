@@ -1,0 +1,9 @@
+# panic: timer needs at least 1 ms
+use ui
+
+# Built with --leak-check: a timer needs at least one millisecond, as for win.every.
+fn main():
+    let win = ui.window("ui_panic_set_ms", 200, 100)
+    let timer = win.every(100, fn(): win.close())
+    timer.set_ms(0)
+    win.run()
