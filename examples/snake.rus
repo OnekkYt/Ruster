@@ -49,7 +49,7 @@ fn game_over(g: Game, why: str):
     g.state = State.Over(why: why)
     if g.score > g.best:
         g.best = g.score
-        g.state = State.Over(why: why + " But this is a new best score!")
+        g.state = State.Over(why: why + " New best score!")
         match fs.write(best_file(), g.best.to_str()):
             ok: return
             err e: g.state = State.Over(why: "Could not save the best score: " + e.message)
@@ -93,8 +93,9 @@ fn draw(cv: ui.Canvas, g: Game):
     cv.color(210, 40, 40)
     cv.fill_circle(left + g.apple.x * size + size / 2, top + g.apple.y * size + size / 2, size / 2 - 2)
 
-    for i in 0..g.snake.len():
-        if i == 0: cv.color(20, 90, 40)                              # the head is darker
+    for k in 0..g.snake.len():
+        let i = g.snake.len() - 1 - k                                # from the tail to the head, so the head is on top
+        if i == 0: cv.color(20, 90, 40)
         else: cv.color(60, 160, 80)
         cv.fill_rect(left + g.snake[i].x * size + 1, top + g.snake[i].y * size + 1, size - 2, size - 2)
 
