@@ -1,0 +1,24 @@
+# a bare `return` as the whole body of an inline closure ends before the enclosing `,` `)` `]` `}`
+fn each(f: fn(int), n: int):
+    f(n)
+    print(n)
+
+fn last(n: int, f: fn(int)):
+    f(n)
+    print(n)
+
+fn ok_all(f: fn() -> !):
+    match f():
+        ok: print("ok")
+        err e: print(e.message)
+
+fn main():
+    each(fn(x: int): return, 1)
+    last(2, fn(x: int): return)
+    let fs = [fn(x: int): return, fn(x: int): print(x)]
+    let m = {1: fn(x: int): return}
+    let f = fs[1]
+    f(fs.len() + m.len())
+    ok_all(fn() -> !: return)
+    let g = fn(): return
+    g()

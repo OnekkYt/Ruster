@@ -668,7 +668,11 @@ impl<'a> P<'a> {
             }
             Tok::Kw("return") => {
                 self.i += 1;
-                let v = if matches!(self.peek(), Tok::Newline | Tok::Dedent | Tok::Eof) { None } else { Some(self.expr()?) };
+                let v = match self.peek() {
+                    Tok::Newline | Tok::Dedent | Tok::Eof => None,
+                    Tok::Op(")" | "," | "]" | "}") if self.inline => None,
+                    _ => Some(self.expr()?),
+                };
                 self.newline()?;
                 StmtKind::Return(v)
             }
