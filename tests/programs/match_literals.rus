@@ -1,4 +1,6 @@
 # `match` on int, str and bool values with literal arms
+use fs
+
 struct U:
     name: str
     age: int
@@ -124,3 +126,14 @@ fn main():
     print(wrapped("y" + "x"))
     match "z":
         _: print("only _")
+    fs.write("match_literals.tmp", "").unwrap()
+    # every way to get a bool gives exactly true or false
+    let ints = {1: 2}
+    let strs = {"a": 2}
+    let has = [ints.contains(1), ints.contains(2), strs.contains("a"), strs.contains("b"), "ab".contains("b"), "ab".contains("c"),
+        [1, 2].contains(2), [1].contains(2), ["a", "b"].contains("b"), ["a"].contains("b"), [1.5].contains(1.5), [1.5].contains(2.5),
+        [true].contains(true), [true].contains(false), fs.exists("match_literals.tmp"), fs.exists("no such file"), not ints.contains(1),
+        ints.contains(2) or strs.contains("a"), ints.contains(1) and strs.contains("b"), ints.remove(1), ints.remove(1)]
+    var row = ""
+    for b in has: row += yes(b).slice(0, 1)
+    print(row)
