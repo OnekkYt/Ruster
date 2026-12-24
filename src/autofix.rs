@@ -228,7 +228,8 @@ pub fn tie_error(word: &str, opts: &[String]) -> String {
     format!("ambiguous typo '{word}': could be {}", format_options(opts))
 }
 
-/// Whether `src` begins with `use autofix` in its top `use` header (before declarations).
+/// Whether `src` begins with `use autofix` in its top `use` header (before declarations). A typo of `use` on
+/// an earlier line (`import fs`) does not end the header: no declaration is just two words.
 pub fn has_use_autofix(src: &str) -> bool {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     for line in src.lines() {
@@ -236,14 +237,13 @@ pub fn has_use_autofix(src: &str) -> bool {
         if head.is_empty() {
             continue;
         }
-        let mut parts = head.split_whitespace();
-        if parts.next() == Some("use") {
-            if parts.next() == Some("autofix") && parts.next().is_none() {
-                return true;
-            }
-            continue;
+        let words: Vec<&str> = head.split_whitespace().collect();
+        if words == ["use", "autofix"] {
+            return true;
         }
-        return false;
+        if words[0] != "use" && (words.len() != 2 || !matches!(best_match(words[0], &["use"], KW_ALIASES), Match::Fix(_))) {
+            return false;
+        }
     }
     false
 }
@@ -368,6 +368,8 @@ mod tests {
     fn autofix_directive_detection() {
         assert!(has_use_autofix("use autofix\nfn main():\n    print(1)\n"));
         assert!(has_use_autofix("\u{feff}# note\r\n\r\nuse fs\r\nuse autofix\r\nfn main():\n    print(1)\n"));
+        assert!(has_use_autofix("import fs\nues io\nuse autofix\n"));
+        assert!(!has_use_autofix("import autofix\nfn main():\n    print(1)\n"));
         assert!(!has_use_autofix("fn main():\n    print(1)\n"));
         assert!(!has_use_autofix("# use autofix\nfn main():\n    print(1)\n"));
         assert!(!has_use_autofix("fn main():\n    use autofix\n"));

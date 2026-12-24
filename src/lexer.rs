@@ -1,3 +1,4 @@
+use crate::autofix::{best_match, Match, KW_ALIASES};
 use crate::error::{err, CompileError};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +33,11 @@ const OPS: &[&str] = &[
 ];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
+    lex_with(src, false)
+}
+
+/// With `autofix`, `def(...):` ending a line inside brackets opens a block like `fn(...):`; the parser fixes the word.
+pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
     let c: Vec<char> = src.chars().collect();
     let mut out: Vec<Token> = Vec::new();
     let (mut i, mut line, mut ls) = (0usize, 1u32, 0usize); // ls = index where the line starts
@@ -182,7 +188,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                     _ => {}
                 }
                 i += op.len();
-                if *op == ":" && depth > 0 && rest_blank(&c, i) && ends_fn_header(&out) {
+                if *op == ":" && depth > 0 && rest_blank(&c, i) && ends_fn_header(&out, autofix) {
                     // `fn(...):` ending a line inside brackets opens a block, indented from this line.
                     let base = c[ls..].iter().take_while(|&&ch| ch == ' ').count();
                     outer.push((depth, std::mem::replace(&mut indents, vec![base])));
@@ -211,8 +217,8 @@ fn rest_blank(c: &[char], mut i: usize) -> bool {
     matches!(c.get(i), None | Some('\n') | Some('#'))
 }
 
-/// `toks` ends with `fn(...)` or `fn(...) -> T`.
-fn ends_fn_header(toks: &[Token]) -> bool {
+/// `toks` ends with `fn(...)` or `fn(...) -> T`; with `autofix`, also a typo of `fn`.
+fn ends_fn_header(toks: &[Token], autofix: bool) -> bool {
     let mut bal = 0i32;
     for k in (0..toks.len()).rev() {
         match toks[k].tok {
@@ -226,7 +232,7 @@ fn ends_fn_header(toks: &[Token]) -> bool {
                     match toks[j].tok {
                         Tok::Op(")" | "]" | "}") => b += 1,
                         Tok::Op("(" | "[" | "{") if b > 0 => b -= 1,
-                        Tok::Op("(") => return j > 0 && toks[j - 1].tok == Tok::Kw("fn"),
+                        Tok::Op("(") => return j > 0 && (toks[j - 1].tok == Tok::Kw("fn") || (autofix && fn_typo(toks, j - 1))),
                         _ => {}
                     }
                 }
@@ -239,6 +245,19 @@ fn ends_fn_header(toks: &[Token]) -> bool {
         }
     }
     false
+}
+
+/// `toks[w]` is a typo of `fn` in a place where `name(...):` cannot be valid: not where a map key can be.
+fn fn_typo(toks: &[Token], w: usize) -> bool {
+    let Tok::Ident(n) = &toks[w].tok else { return false };
+    let mut depth = 0;
+    let open = toks[..w].iter().rev().find_map(|t| match t.tok {
+        Tok::Op(")" | "]" | "}") => { depth += 1; None }
+        Tok::Op(o @ ("(" | "[" | "{")) if depth == 0 => Some(o),
+        Tok::Op("(" | "[" | "{") => { depth -= 1; None }
+        _ => None,
+    });
+    (open != Some("{") || toks[w - 1].tok == Tok::Op(":")) && matches!(best_match(n, &["fn"], KW_ALIASES), Match::Fix(_))
 }
 
 #[cfg(test)]

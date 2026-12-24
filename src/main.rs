@@ -1,12 +1,24 @@
 use ruster::codegen::Target;
-use ruster::{codegen, error::CompileError, lower, modules, types};
+use ruster::{autofix::Fix, codegen, error::CompileError, lower, modules, types};
 use std::process::exit;
 
 /// The checked program and its file names, or an error and the file it is in.
 fn front(file: &str) -> Result<(ruster::ast::Program, Vec<String>), (String, CompileError)> {
-    let (prog, files) = modules::load(std::path::Path::new(file))?;
-    types::check(&prog).map_err(|(i, e)| (files[i].clone(), e))?;
+    let (prog, files, fixes, _autofix) = modules::load(std::path::Path::new(file)).map_err(|(files, fixes, i, e)| {
+        print_fixes(&files, fixes);
+        (files[i].clone(), e)
+    })?;
+    let checked = types::check(&prog);
+    print_fixes(&files, fixes);
+    checked.map_err(|(i, e)| (files[i].clone(), e))?;
     Ok((prog, files))
+}
+
+fn print_fixes(files: &[String], mut fixes: Vec<Fix>) {
+    fixes.sort_by_key(|f| (f.file, f.line, f.col));
+    for f in fixes {
+        eprintln!("{}:{}:{}: fixed '{}' -> '{}'", files[f.file], f.line, f.col, f.from, f.to);
+    }
 }
 
 #[cfg(unix)]

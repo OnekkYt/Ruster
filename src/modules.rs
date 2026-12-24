@@ -1,8 +1,9 @@
 //! Multi-file programs: the entry file plus every file it `use`s (transitively), merged into one Program.
 //! Module `m`'s items are renamed `m.<item>`; the parser already qualifies `m.x` written by an importer.
 use crate::ast::*;
+use crate::autofix::{best_match, has_use_autofix, suggest_suffix, tie_error, Fix, Match};
 use crate::error::CompileError;
-use crate::lexer::{self, Token};
+use crate::lexer::{self, Tok, Token};
 use crate::parser;
 use std::collections::HashSet;
 use std::path::Path;
@@ -10,42 +11,79 @@ use std::path::Path;
 /// Std modules: no file; the checker provides their functions.
 pub const STD: &[&str] = &["fs", "io", "ui"];
 
-/// Parse `entry` and each used file once (cycles allowed) and merge them. Returns the program and the
-/// file names (index = `file` of a declaration; 0 = the entry), or a compile error and its file.
-pub fn load(entry: &Path) -> Result<(Program, Vec<String>), (String, CompileError)> {
+/// A failed `load`: the file names and fixes found so far, the index of the file with the error, and the error.
+pub type LoadError = (Vec<String>, Vec<Fix>, usize, CompileError);
+
+/// Parse `entry` and each used file once (cycles allowed) and merge them. Returns the program, the
+/// file names (index = `file` of a declaration; 0 = the entry), the typos fixed, and per file whether it
+/// has `use autofix`.
+pub fn load(entry: &Path) -> Result<(Program, Vec<String>, Vec<Fix>, Vec<bool>), LoadError> {
+    let (mut paths, mut fixes, mut autofix) = (vec![entry.to_string_lossy().into_owned()], vec![], vec![]);
+    match load_all(entry, &mut paths, &mut fixes, &mut autofix) {
+        Ok(prog) => Ok((prog, paths, fixes, autofix)),
+        Err((k, e)) => Err((paths, fixes, k, e)),
+    }
+}
+
+fn load_all(
+    entry: &Path, paths: &mut Vec<String>, fixes: &mut Vec<Fix>, autofix: &mut Vec<bool>,
+) -> Result<Program, (usize, CompileError)> {
     let dir = entry.parent().unwrap_or(Path::new(""));
-    // Per file: module name ("" for the entry), path, tokens, uses.
-    let (mut names, mut paths) = (vec![String::new()], vec![entry.to_string_lossy().into_owned()]);
+    // Per file: module name ("" for the entry), tokens, uses.
+    let mut names = vec![String::new()];
     let mut files: Vec<(Vec<Token>, Vec<String>)> = vec![];
     while files.len() < paths.len() {
-        let path = paths[files.len()].clone();
-        let fail = |e: CompileError| (path.clone(), e);
-        let src = std::fs::read_to_string(&path)
+        let k = files.len();
+        let fail = |e: CompileError| (k, e);
+        let src = std::fs::read_to_string(&paths[k])
             .map_err(|e| fail(CompileError { line: 0, col: 0, msg: format!("cannot read: {e}") }))?;
-        let toks = lexer::lex(src.strip_prefix('\u{feff}').unwrap_or(&src)).map_err(fail)?; // BOM from Windows editors
-        let uses = parser::uses(&toks).map_err(fail)?;
-        for (u, line, col) in &uses {
+        let src = src.strip_prefix('\u{feff}').unwrap_or(&src); // BOM from Windows editors
+        let fix = has_use_autofix(src);
+        autofix.push(fix);
+        let mut toks = lexer::lex_with(src, fix).map_err(fail)?;
+        if fix {
+            fixes.extend(parser::fix_starters(&mut toks).into_iter().map(|f| Fix { file: k, ..f }));
+        }
+        let mut uses = parser::uses(&mut toks).map_err(fail)?;
+        for (u, at) in &mut uses {
             if STD.contains(&u.as_str()) || names.contains(u) {
                 continue;
             }
-            let p = dir.join(format!("{u}.rus"));
+            let mut p = dir.join(format!("{u}.rus"));
             if !p.is_file() {
-                let msg = format!("cannot find module '{}' (looked for {})", u, p.display());
-                return Err(fail(CompileError { line: *line, col: *col, msg }));
+                let mods = module_names(dir, &paths[k]);
+                let (line, col) = (toks[*at].line, toks[*at].col);
+                match best_match(u, &mods.iter().map(String::as_str).collect::<Vec<_>>(), &[]) {
+                    Match::Fix(to) if fix => {
+                        fixes.push(Fix { file: k, line, col, from: std::mem::replace(u, to.clone()), to: to.clone() });
+                        toks[*at].tok = Tok::Ident(to);
+                    }
+                    Match::Tie(opts) if fix => return Err(fail(CompileError { line, col, msg: tie_error(u, &opts) })),
+                    m => {
+                        let msg = format!("cannot find module '{}' (looked for {}){}", u, p.display(), suggest_suffix(&m));
+                        return Err(fail(CompileError { line: toks[*at - 1].line, col: toks[*at - 1].col, msg }));
+                    }
+                }
+                if u == "autofix" || STD.contains(&u.as_str()) || names.contains(u) {
+                    continue;
+                }
+                p = dir.join(format!("{u}.rus"));
             }
             names.push(u.clone());
             paths.push(p.to_string_lossy().into_owned());
         }
-        files.push((toks, uses.into_iter().map(|(u, ..)| u).collect()));
+        files.push((toks, uses.into_iter().map(|(u, _)| u).filter(|u| u != "autofix").collect()));
     }
     let mut prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![] };
-    for (k, (toks, uses)) in files.iter().enumerate() {
-        let module_enums: Vec<String> = uses
+    for k in 0..files.len() {
+        let module_enums: Vec<String> = files[k].1
             .iter()
             .filter_map(|u| names.iter().position(|n| n == u).map(|j| (u, j)))
             .flat_map(|(u, j)| parser::enum_names(&files[j].0).into_iter().map(move |e| format!("{u}.{e}")))
             .collect();
-        let mut p = parser::parse(toks, &module_enums).map_err(|e| (paths[k].clone(), e))?;
+        let (p, fixed) = parser::parse(&mut files[k].0, &module_enums, autofix[k]);
+        fixes.extend(fixed.into_iter().map(|f| Fix { file: k, ..f }));
+        let mut p = p.map_err(|e| (k, e))?;
         if k > 0 {
             qualify(&mut p, &names[k]);
         }
@@ -55,9 +93,23 @@ pub fn load(entry: &Path) -> Result<(Program, Vec<String>), (String, CompileErro
         prog.structs.append(&mut p.structs);
         prog.enums.append(&mut p.enums);
         prog.fns.append(&mut p.fns);
-        prog.uses.push(uses.clone());
+        prog.uses.push(files[k].1.clone());
     }
-    Ok((prog, paths))
+    Ok(prog)
+}
+
+/// What `use` can name in a file at `path`: the std modules, `autofix`, and the other `.rus` files of `dir`.
+fn module_names(dir: &Path, path: &str) -> Vec<String> {
+    let mut v: Vec<String> = STD.iter().map(|s| s.to_string()).chain(["autofix".to_string()]).collect();
+    let own = Path::new(path).file_name();
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_file() && p.extension().is_some_and(|x| x == "rus") && p.file_name() != own {
+            v.extend(p.file_stem().and_then(|s| s.to_str()).map(str::to_string));
+        }
+    }
+    v
 }
 
 /// Rename module `m`'s items to `m.<item>`, and its own references to them (unless a local shadows a fn).

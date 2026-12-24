@@ -1,12 +1,14 @@
 use crate::ast::*;
+use crate::autofix::{best_match, distance, suggest_suffix, tie_error, Fix, Match, GENERIC_TYPE_ALIASES, KW_ALIASES};
 use crate::error::{err, CompileError};
-use crate::lexer::{Tok, Token};
+use crate::lexer::{Tok, Token, KEYWORDS};
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 type R<T> = Result<T, CompileError>;
 
 struct P<'a> {
-    t: &'a [Token],
+    t: &'a mut [Token],
     i: usize,
     /// Names declared by `enum`; only these make `Name.Variant` an enum literal.
     enums: Vec<String>,
@@ -15,39 +17,74 @@ struct P<'a> {
     /// Parsing a closure body written on the header's line: its statement ends before `,` `)` `]` `}`
     /// or the line end, which belong to the enclosing code.
     inline: bool,
+    /// Where the current statement (or declaration) starts.
+    stmt: usize,
+    /// Locals in scope, innermost last; and the file's own fns, structs and enums.
+    binds: Vec<String>,
+    decls: HashSet<String>,
+    autofix: bool,
+    /// Replaced tokens: (index, original word).
+    fixes: Vec<(usize, String)>,
+    /// A token was just replaced: parse the declaration again.
+    restart: bool,
+    /// The error just returned is final; look for no other typo.
+    stop: bool,
+    /// Without autofix: the first word that parses as a name but looks like a keyword typo.
+    hint: Option<CompileError>,
 }
 
-/// Names declared by `enum` in a file.
-pub fn enum_names(tokens: &[Token]) -> Vec<String> {
+/// Names declared by one of the keywords `kws` in a file.
+fn declared(tokens: &[Token], kws: &[&str]) -> Vec<String> {
     tokens.windows(2).filter_map(|w| match (&w[0].tok, &w[1].tok) {
-        (Tok::Kw("enum"), Tok::Ident(n)) => Some(n.clone()),
+        (Tok::Kw(k), Tok::Ident(n)) if kws.contains(k) => Some(n.clone()),
         _ => None,
     }).collect()
 }
 
-/// The `use name` lines at the top of a file: (name, line, col of `use`).
-pub fn uses(tokens: &[Token]) -> R<Vec<(String, u32, u32)>> {
-    P { t: tokens, i: 0, enums: vec![], modules: vec![], inline: false }.use_header()
+/// Names declared by `enum` in a file.
+pub fn enum_names(tokens: &[Token]) -> Vec<String> {
+    declared(tokens, &["enum"])
+}
+
+/// The `use name` lines at the top of a file, without `use autofix`: (name, index of its token).
+pub fn uses(tokens: &mut [Token]) -> R<Vec<(String, usize)>> {
+    P::new(tokens, &[], false).use_header()
+}
+
+/// Repair typos of `fn`/`struct`/`enum`/`use` where a top-level line starts: no other word is valid there.
+/// Runs before anything reads the file's `use` lines or enum names.
+pub fn fix_starters(tokens: &mut [Token]) -> Vec<Fix> {
+    let mut p = P::new(tokens, &[], true);
+    let mut level = 0;
+    for s in 0..p.t.len() {
+        match p.t[s].tok {
+            Tok::Indent => level += 1,
+            Tok::Dedent => level -= 1,
+            Tok::Ident(_) if level == 0 && (s == 0 || matches!(p.t[s - 1].tok, Tok::Newline | Tok::Dedent)) => {
+                p.i = s;
+                p.stmt = s;
+                if let Some((w, Match::Fix(to))) = p.repair(s) {
+                    p.set(w, &to);
+                }
+            }
+            _ => {}
+        }
+    }
+    p.into_fixes()
 }
 
 /// Parse one file; `module_enums` are the qualified enum names (`m.Shape`) of the modules it uses.
-pub fn parse(tokens: &[Token], module_enums: &[String]) -> R<Program> {
-    let mut enums = enum_names(tokens);
-    enums.extend_from_slice(module_enums);
-    let mut p = P { t: tokens, i: 0, enums, modules: vec![], inline: false };
-    p.modules = p.use_header()?.into_iter().map(|(n, ..)| n).collect();
-    let mut prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![p.modules.clone()] };
-    loop {
-        match p.peek().clone() {
-            Tok::Eof => return Ok(prog),
-            Tok::Newline => p.i += 1,
-            Tok::Kw("use") => return p.use_not_top(),
-            Tok::Kw("struct") => prog.structs.push(p.struct_decl()?),
-            Tok::Kw("enum") => prog.enums.push(p.enum_decl()?),
-            Tok::Kw("fn") => prog.fns.push(p.fn_decl()?),
-            _ => return p.unexpected("`fn`, `struct` or `enum`"),
-        }
-    }
+/// With `autofix`, typos of keywords are replaced in `tokens`; the fixes made are returned on errors too.
+pub fn parse(tokens: &mut [Token], module_enums: &[String], autofix: bool) -> (R<Program>, Vec<Fix>) {
+    let mut p = P::new(tokens, module_enums, autofix);
+    (p.program(), p.into_fixes())
+}
+
+/// Functions the checker provides.
+const BUILTINS: &[&str] = &["print", "error", "copy", "channel", "spawn"];
+
+fn names(params: &[(String, TypeExpr)]) -> Vec<String> {
+    params.iter().map(|(n, _)| n.clone()).collect()
 }
 
 fn mk(kind: ExprKind, line: u32, col: u32) -> Expr {
@@ -55,14 +92,251 @@ fn mk(kind: ExprKind, line: u32, col: u32) -> Expr {
 }
 
 impl<'a> P<'a> {
-    fn use_header(&mut self) -> R<Vec<(String, u32, u32)>> {
+    fn new(t: &'a mut [Token], module_enums: &[String], autofix: bool) -> Self {
+        let mut enums = enum_names(t);
+        enums.extend_from_slice(module_enums);
+        let decls = declared(t, &["fn", "struct", "enum"]).into_iter().collect();
+        P {
+            t, i: 0, enums, modules: vec![], inline: false, stmt: 0, binds: vec![], decls, autofix, fixes: vec![],
+            restart: false, stop: false, hint: None,
+        }
+    }
+
+    fn program(&mut self) -> R<Program> {
+        self.modules = self.use_header()?.into_iter().map(|(n, _)| n).collect();
+        let mut prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![self.modules.clone()] };
+        while *self.peek() != Tok::Eof {
+            let s = self.i;
+            while let Err(e) = self.decl_at(s, &mut prog) {
+                if self.stop {
+                    return Err(e);
+                }
+                match self.repair(s) {
+                    None => return Err(e),
+                    Some((_, m)) if !self.autofix => return err(e.line, e.col, e.msg + &suggest_suffix(&m)),
+                    Some((w, Match::Fix(to))) => self.set(w, &to),
+                    Some((w, m)) => return self.tie(w, &m),
+                }
+            }
+        }
+        match self.hint.take() {
+            Some(e) => Err(e),
+            None => Ok(prog),
+        }
+    }
+
+    /// Parse the declaration at token `s`, again after each word replaced on the way.
+    fn decl_at(&mut self, s: usize, prog: &mut Program) -> R<()> {
+        loop {
+            (self.i, self.stmt, self.inline, self.stop) = (s, s, false, false);
+            self.binds.clear();
+            let r = self.decl(prog);
+            if !std::mem::take(&mut self.restart) {
+                return r;
+            }
+        }
+    }
+
+    fn decl(&mut self, prog: &mut Program) -> R<()> {
+        match self.peek() {
+            Tok::Newline => self.i += 1,
+            Tok::Kw("use") => return self.use_not_top(),
+            Tok::Kw("struct") => prog.structs.push(self.struct_decl()?),
+            Tok::Kw("enum") => prog.enums.push(self.enum_decl()?),
+            Tok::Kw("fn") => prog.fns.push(self.fn_decl()?),
+            _ => return self.unexpected("`fn`, `struct` or `enum`"),
+        }
+        Ok(())
+    }
+
+    /// The word at token `w`, if it is a name.
+    fn word(&self, w: usize) -> Option<&str> {
+        match self.t.get(w).map(|t| &t.tok) {
+            Some(Tok::Ident(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn op_at(&self, w: usize, ops: &[&str]) -> bool {
+        matches!(self.t.get(w).map(|t| &t.tok), Some(Tok::Op(o)) if ops.contains(o))
+    }
+
+    /// Replace the word at token `w`.
+    fn set(&mut self, w: usize, to: &str) {
+        let tok = match KEYWORDS.iter().find(|k| **k == to) {
+            Some(k) => Tok::Kw(k),
+            None => Tok::Ident(to.to_string()),
+        };
+        if let Tok::Ident(from) = std::mem::replace(&mut self.t[w].tok, tok) {
+            self.fixes.push((w, from));
+        }
+    }
+
+    fn into_fixes(self) -> Vec<Fix> {
+        self.fixes.into_iter().map(|(w, from)| {
+            let t = &self.t[w];
+            let to = match &t.tok { Tok::Ident(n) => n.clone(), Tok::Kw(k) => k.to_string(), _ => unreachable!() };
+            Fix { file: 0, line: t.line, col: t.col, from, to }
+        }).collect()
+    }
+
+    fn tie<T>(&mut self, w: usize, m: &Match) -> R<T> {
+        self.stop = true;
+        let Match::Tie(opts) = m else { unreachable!() };
+        err(self.t[w].line, self.t[w].col, tie_error(self.word(w).unwrap(), opts))
+    }
+
+    /// `n` is declared where the parser stands (or built in), so it is no typo.
+    fn known(&self, n: &str) -> bool {
+        BUILTINS.contains(&n) || self.decls.contains(n) || self.binds.iter().chain(&self.modules).any(|b| b == n)
+    }
+
+    /// The name before the brackets that enclose token `at` or end right before it: `func` in `func(x: int)`.
+    fn callee(&self, s: usize, at: usize) -> Option<usize> {
+        let closed = self.op_at(at.wrapping_sub(1), &[")"]);
+        let mut depth = 0;
+        for j in (s..at).rev() {
+            match self.t[j].tok {
+                Tok::Op(")" | "]" | "}") => depth += 1,
+                Tok::Op("(" | "[" | "{") => {
+                    depth -= 1;
+                    if depth < 0 || (closed && depth == 0) {
+                        return j.checked_sub(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The declaration at `s` failed to parse at the current token: the word whose replacement by a close
+    /// match makes it parse furthest, if any does better. A program that parses never gets here.
+    fn repair(&mut self, s: usize) -> Option<(usize, Match)> {
+        let (at, done) = (self.i, self.fixes.len());
+        let prev = at.wrapping_sub(1);
+        let mut tries: Vec<(usize, String)> = vec![];
+        let mut aliases: Vec<(&str, &str)> = vec![];
+        if let Some(word) = self.word(prev).filter(|_| self.op_at(at, &["["])) {
+            // An expression can always go on with `[`, so this is a type.
+            let types = declared(self.t, &["struct", "enum"]);
+            let own = |n: &str| types.iter().any(|t| t == n);
+            if !own(word) && !self.op_at(prev.wrapping_sub(1), &["."]) {
+                aliases.extend(GENERIC_TYPE_ALIASES.iter().filter(|(a, _)| !own(a)));
+                tries.extend(["list", "map", "channel"].map(|c| (prev, c.to_string())));
+            }
+        } else if self.word(prev).is_some_and(|n| !self.known(n)) && self.op_at(at, &["."]) {
+            // The same for `.`: the module in `helprs.Point`.
+            tries.extend(self.modules.iter().map(|m| (prev, m.clone())));
+        } else {
+            // A one-letter slip of a three-letter alias (`get` ~ `ret`) says little, except at the top level.
+            // An alias that is a declared name is no alias.
+            aliases.extend(KW_ALIASES.iter().filter(|(a, _)| at == s || (a.len() > 3 && !self.known(a))));
+            let callee = self.callee(s, at);
+            let mut words = vec![at, prev, self.stmt];
+            words.extend(callee);
+            for (k, &w) in words.iter().enumerate() {
+                let Some(word) = self.word(w) else { continue };
+                if words[..k].contains(&w) || self.op_at(w.wrapping_sub(1), &["."]) || (w != s && self.known(word)) {
+                    continue;
+                }
+                aliases.extend(KW_ALIASES.iter().filter(|(a, _)| *a == word));
+                tries.extend(KEYWORDS.iter().filter(|k| match **k {
+                    "let" | "var" => self.op_at(w + 2, &["=", ":"]),
+                    "not" => w != self.stmt,
+                    _ => true,
+                }).map(|k| (w, k.to_string())));
+            }
+            // `Shpae.Circle(r: 1)`, `helprs.Point(x: 1)` and `point(x: 1)` parse only for a declared enum, a used
+            // module and an upper-case struct.
+            if let Some(c) = callee.filter(|&c| self.word(c).is_some() && self.op_at(at, &[":"])) {
+                let before = |w: usize| w.checked_sub(2).filter(|&p| self.op_at(p + 1, &["."]) && self.word(p).is_some());
+                let module = |w: usize| self.modules.iter().map(move |m| (w, m.clone()));
+                match (before(c), before(c).and_then(before)) {
+                    (Some(w), Some(m)) => {
+                        let pre = format!("{}.", self.word(m).unwrap());
+                        tries.extend(self.enums.iter().filter_map(|e| e.strip_prefix(&pre)).map(|e| (w, e.to_string())));
+                        if !self.known(self.word(m).unwrap()) {
+                            tries.extend(module(m));
+                        }
+                    }
+                    (Some(w), None) if !self.known(self.word(w).unwrap()) => {
+                        tries.extend(self.enums.iter().filter(|e| !e.contains('.')).map(|e| (w, e.clone())));
+                        tries.extend(module(w));
+                    }
+                    (None, _) if !self.known(self.word(c).unwrap()) => {
+                        tries.extend(declared(self.t, &["struct"]).into_iter().map(|n| (c, n)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        tries.retain(|(w, to)| matches!(best_match(self.word(*w).unwrap(), &[to], &aliases), Match::Fix(_)));
+        let (mut far, mut good) = (0, vec![]);
+        for (w, to) in tries {
+            self.set(w, &to);
+            let mut scratch = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![] };
+            let reach = if self.decl_at(s, &mut scratch).is_ok() { usize::MAX } else { self.i };
+            for (k, from) in self.fixes.drain(done..).rev() {
+                self.t[k].tok = Tok::Ident(from);
+            }
+            // The new word and the one after it must both fit.
+            if reach > at.max(w + 1) && reach >= far {
+                if reach > far {
+                    good.clear();
+                }
+                far = reach;
+                good.push((w, to));
+            }
+        }
+        (self.i, self.stop) = (at, false);
+        let w = good.first()?.0;
+        let names: Vec<&str> = good.iter().filter(|g| g.0 == w).map(|g| g.1.as_str()).collect();
+        Some((w, best_match(self.word(w).unwrap(), &names, &aliases)))
+    }
+
+    /// The undeclared name at token `w` parses, but only a keyword of `kws` makes sense: `braek` alone, `nto (x)`.
+    /// `what` is what the checker would call it. Declared names win if they are as close.
+    fn keyword_typo(&mut self, w: usize, kws: &[&str], what: &str) -> R<()> {
+        let Some(word) = self.word(w).filter(|n| !self.known(n)).map(str::to_string) else { return Ok(()) };
+        let mut names = kws.to_vec();
+        names.extend(self.binds.iter().chain(&self.decls).map(String::as_str).chain(BUILTINS.iter().copied()));
+        let aliases: Vec<_> = KW_ALIASES.iter().copied().filter(|(a, _)| *a == word).collect();
+        let m = best_match(&word, &names, &aliases);
+        let hit = match &m {
+            Match::Fix(k) => {
+                // `rerun(5)`, without a space, is a call unless it is all but certain.
+                let tight = self.op_at(w + 1, &["("]) && self.t[w + 1].col as usize == self.t[w].col as usize + word.len();
+                kws.contains(&k.as_str()) && (!tight || !aliases.is_empty() || word.len() > 4 && distance(&word, k) == 1)
+            }
+            Match::Tie(v) => what == "name" && v.iter().any(|k| kws.contains(&k.as_str())),
+            _ => false,
+        };
+        if !hit {
+            return Ok(());
+        }
+        let (l, c) = (self.t[w].line, self.t[w].col);
+        let e = CompileError { line: l, col: c, msg: format!("unknown {what} '{word}'{}", suggest_suffix(&m)) };
+        if !self.autofix {
+            self.hint.get_or_insert(e);
+            return Ok(());
+        }
+        let Match::Fix(to) = m else { return self.tie(w, &m) };
+        self.set(w, &to);
+        self.restart = true;
+        Err(e)
+    }
+
+    fn use_header(&mut self) -> R<Vec<(String, usize)>> {
         let mut v = vec![];
         loop {
-            let (line, col) = self.pos();
             if self.eat_kw("use") {
                 let n = self.ident()?;
+                let at = self.i - 1;
                 self.newline()?;
-                v.push((n, line, col));
+                if n != "autofix" {
+                    v.push((n, at));
+                }
             } else if *self.peek() == Tok::Newline {
                 self.i += 1;
             } else {
@@ -70,8 +344,10 @@ impl<'a> P<'a> {
             }
         }
     }
-    fn use_not_top<T>(&self) -> R<T> {
+    fn use_not_top<T>(&mut self) -> R<T> {
         let (l, c) = self.pos();
+        self.i += 1;
+        let _ = self.ident().and_then(|_| self.newline()); // how far `repair` got
         err(l, c, "use must be at the top of the file")
     }
     /// `m.name` after the name `n` of a used module `m`; any other name as is.
@@ -240,7 +516,7 @@ impl<'a> P<'a> {
         self.expect_kw("fn")?;
         let name = self.ident()?;
         let (params, ret) = self.signature()?;
-        let body = self.block()?;
+        let body = self.block(&names(&params))?;
         Ok(FnDecl { name, params, ret, body, line, col, file: 0 })
     }
 
@@ -268,8 +544,17 @@ impl<'a> P<'a> {
         })
     }
 
+    /// A block with `binds` in scope.
+    fn block(&mut self, binds: &[String]) -> R<Vec<Stmt>> {
+        let n = self.binds.len();
+        self.binds.extend_from_slice(binds);
+        let b = self.block_body()?;
+        self.binds.truncate(n);
+        Ok(b)
+    }
+
     /// `:` Newline Indent stmt+ Dedent, or `:` one simple statement on the same line
-    fn block(&mut self) -> R<Vec<Stmt>> {
+    fn block_body(&mut self) -> R<Vec<Stmt>> {
         self.expect_op(":")?;
         if !matches!(self.peek(), Tok::Newline) {
             if matches!(self.peek(), Tok::Kw("if" | "while" | "for" | "match")) {
@@ -290,10 +575,13 @@ impl<'a> P<'a> {
 
     fn stmt(&mut self) -> R<Stmt> {
         let (line, col) = self.pos();
+        let start = self.i;
+        self.stmt = start;
         let kind = match self.peek().clone() {
             Tok::Kw(k @ ("let" | "var")) => {
                 self.i += 1;
                 let name = self.ident()?;
+                self.binds.push(name.clone());
                 let ty = if self.eat_op(":") { Some(self.type_expr()?) } else { None };
                 self.expect_op("=")?;
                 let value = self.expr()?;
@@ -305,22 +593,22 @@ impl<'a> P<'a> {
                 let name = self.ident()?;
                 self.expect_op("=")?;
                 let value = self.expr()?;
-                let then = self.block()?;
-                let els = if self.eat_kw("else") { Some(self.block()?) } else { None };
+                let then = self.block(std::slice::from_ref(&name))?;
+                let els = if self.eat_kw("else") { Some(self.block(&[])?) } else { None };
                 StmtKind::IfLet { name, value, then, els }
             }
             Tok::Kw("if") => {
                 self.i += 1;
                 let mut branches = vec![];
                 let c = self.expr()?;
-                branches.push((c, self.block()?));
+                branches.push((c, self.block(&[])?));
                 let mut els = None;
                 loop {
                     if self.eat_kw("elif") {
                         let c = self.expr()?;
-                        branches.push((c, self.block()?));
+                        branches.push((c, self.block(&[])?));
                     } else if self.eat_kw("else") {
-                        els = Some(self.block()?);
+                        els = Some(self.block(&[])?);
                         break;
                     } else {
                         break;
@@ -331,18 +619,19 @@ impl<'a> P<'a> {
             Tok::Kw("while") => {
                 self.i += 1;
                 let cond = self.expr()?;
-                StmtKind::While { cond, body: self.block()? }
+                StmtKind::While { cond, body: self.block(&[])? }
             }
             Tok::Kw("for") => {
                 self.i += 1;
                 let var = self.ident()?;
+                let bind = [var.clone()];
                 self.expect_kw("in")?;
                 let a = self.expr()?;
                 if self.eat_op("..") {
                     let end = self.expr()?;
-                    StmtKind::ForRange { var, start: a, end, body: self.block()? }
+                    StmtKind::ForRange { var, start: a, end, body: self.block(&bind)? }
                 } else {
-                    StmtKind::ForIn { var, iter: a, body: self.block()? }
+                    StmtKind::ForIn { var, iter: a, body: self.block(&bind)? }
                 }
             }
             Tok::Kw("match") => {
@@ -366,7 +655,11 @@ impl<'a> P<'a> {
                         let name = self.ident()?;
                         self.variant_pattern(name)?
                     };
-                    arms.push(MatchArm { pat, body: self.block()?, line, col });
+                    let binds = match &pat {
+                        Pattern::Wildcard => vec![],
+                        p => crate::types::pattern_parts(p).1.to_vec(),
+                    };
+                    arms.push(MatchArm { pat, body: self.block(&binds)?, line, col });
                 }
                 self.eat_dedent();
                 StmtKind::Match { subject, arms }
@@ -398,6 +691,15 @@ impl<'a> P<'a> {
                     StmtKind::Expr(e)
                 };
                 self.newline()?;
+                if matches!(k, StmtKind::Expr(_)) {
+                    match self.t[start + 1].tok {
+                        Tok::Op("-" | "[") => self.keyword_typo(start, &["return"], "name")?,
+                        Tok::Newline | Tok::Eof | Tok::Op(")" | "," | "]" | "}") => {
+                            self.keyword_typo(start, &["break", "continue", "return"], "name")?
+                        }
+                        _ => {}
+                    }
+                }
                 k
             }
         };
@@ -582,7 +884,8 @@ impl<'a> P<'a> {
                 let (params, ret) = self.signature()?;
                 let saved = self.inline;
                 self.inline = !matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Newline));
-                let body = self.block();
+                let (at, body) = (self.stmt, self.block(&names(&params)));
+                self.stmt = at;
                 self.inline = saved;
                 Ok(mk(ExprKind::Closure { params, ret, body: body? }, line, col))
             }
@@ -615,6 +918,16 @@ impl<'a> P<'a> {
                 Ok(mk(ExprKind::MapLit(v), line, col))
             }
             Tok::Ident(name) => {
+                if self.op_at(self.i + 1, &["("]) && !self.op_at(self.i + 2, &[")"]) {
+                    let kws: &[&str] = if self.i == self.stmt {
+                        &["return", "try"]
+                    } else if self.op_at(self.i - 1, &["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="]) {
+                        &["try"]
+                    } else {
+                        &["not", "try"]
+                    };
+                    self.keyword_typo(self.i, kws, "function")?;
+                }
                 self.i += 1;
                 let name = self.qualified(name)?;
                 let upper = name.rsplit('.').next().unwrap().starts_with(|c: char| c.is_ascii_uppercase());
@@ -678,7 +991,7 @@ mod tests {
     use crate::lexer::lex;
 
     fn p(src: &str) -> R<Program> {
-        parse(&lex(src)?, &[])
+        parse(&mut lex(src)?, &[], false).0
     }
     fn body(src: &str) -> Vec<Stmt> {
         p(&format!("fn main():\n    {}\n", src)).unwrap().fns.remove(0).body

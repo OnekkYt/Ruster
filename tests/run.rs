@@ -698,7 +698,7 @@ mod ir_tests {
             "    let g = make_graph(e)\n",
             "    let g2 = copy(g)\n",
         )).unwrap();
-        let (prog, files) = ruster::modules::load(&src).unwrap();
+        let (prog, files, ..) = ruster::modules::load(&src).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         ruster::types::check(&prog).unwrap();
         let mut m = ruster::lower::lower(&prog, &files, true, codegen::Target::Linux);
@@ -2543,4 +2543,292 @@ fn main():
     assert_eq!(code, 0, "stderr: {err}");
     assert_eq!(err, "");
     assert_eq!(out, "empty\n60\n61\nhi thread\ntop\n");
+}
+
+// Typos of keywords, container types and modules, and of enum and struct names with a payload (parser and loader).
+
+const TYPO_BASE: &str = r#"use help
+use fs
+
+struct Node:
+    v: int
+    weak parent: Node
+
+enum Shape:
+    Circle(r: int)
+    Empty
+
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd")
+    return n / 2
+
+fn both(n: int) -> int!:
+    let a = try half(n)
+    let b = try (half(a))
+    return (a + b)
+
+fn neg() -> int:
+    return -1
+
+fn each(xs: list[int], f: fn(int) -> int) -> list[int]:
+    let out: list[int] = []
+    for x in xs:
+        out.push(f(x))
+    return out
+
+fn main():
+    var n = 0
+    const_ok()
+    while true:
+        n += 1
+        if n == 2:
+            continue
+        elif n > 4 and not (n == 9) or n == 100:
+            break
+        else:
+            print(n)
+    while (n < 7):
+        n += 1
+    let m: map[str, int] = {"a": 1}
+    let c: channel[int] = channel()
+    print(m.len())
+    let s = Shape.Circle(r: 3)
+    match s:
+        Circle(r): print(r)
+        Empty: print("e")
+    match both(8):
+        ok v: print(v)
+        err e: print(e.message)
+    let q = each([1, 2], fn(x: int) -> int:
+        let y = x * 2
+        return y
+    )
+    print(q[1])
+    print(each([1, 2], fn(x: int) -> int: return x + 1).len())
+    let root = Node(v: 1, parent: none)
+    let kid = Node(v: 2, parent: root)
+    if let p = kid.parent:
+        print(p.v + neg())
+    match help.Color.Mix(r: 4):
+        Red: print("red")
+        Mix(z): print(z + help.two())
+    let pt: help.Pt = help.Pt(x: 3)
+    print(pt.x)
+    if (n == 7):
+        return
+
+fn const_ok():
+    let k = 5
+    if not true:
+        print(k)
+"#;
+
+/// (text in TYPO_BASE, the same with a typo, what the typo is fixed to)
+const TYPOS: &[(&str, &str, &str)] = &[
+    ("fn neg", "def neg", "fn"),
+    ("struct Node", "class Node", "struct"),
+    ("enum Shape", "enmu Shape", "enum"),
+    ("use help", "import help", "use"),
+    ("use help", "use hlep", "help"),
+    ("use fs", "use fss", "fs"),
+    ("var n = 0", "vra n = 0", "var"),
+    ("var n = 0", "mut n = 0", "var"),
+    ("let k = 5", "const k = 5", "let"),
+    ("let k = 5", "val k = 5", "let"),
+    ("let k = 5", "lte k = 5", "let"),
+    ("while true", "whlie true", "while"),
+    ("while (n", "whiel (n", "while"),
+    ("elif n", "elseif n", "elif"),
+    ("        else:", "        esle:", "else"),
+    ("continue", "contineu", "continue"),
+    ("break", "braek", "break"),
+    ("if n % 2", "fi n % 2", "if"),
+    ("if (n ==", "fi (n ==", "if"),
+    ("for x in", "fro x in", "for"),
+    ("x in xs", "x ni xs", "in"),
+    ("4 and not", "4 adn not", "and"),
+    ("and not (n", "and nto (n", "not"),
+    ("9) or n", "9) ro n", "or"),
+    ("if not true", "if nto true", "not"),
+    ("match s:", "switch s:", "match"),
+    ("match s:", "swich s:", "match"),
+    ("try half", "tyr half", "try"),
+    ("try (half", "tyr (half", "try"),
+    ("return (a + b)", "reutrn (a + b)", "return"),
+    ("return (a + b)", "ret (a + b)", "return"),
+    ("return (a + b)", "ret(a + b)", "return"),
+    ("return -1", "reutrn -1", "return"),
+    ("return n / 2", "ret n / 2", "return"),
+    ("        return\n", "        retrun\n", "return"),
+    ("weak parent", "waek parent", "weak"),
+    ("ok v:", "okk v:", "ok"),
+    ("err e:", "er e:", "err"),
+    ("out: list[int]", "out: vec[int]", "list"),
+    ("m: map[", "m: dict[", "map"),
+    ("c: channel[", "c: chan[", "channel"),
+    ("xs: list[", "xs: lsit[", "list"),
+    ("fn(x: int) -> int:\n", "func(x: int) -> int:\n", "fn"),
+    ("fn(x: int) -> int: r", "fun(x: int) -> int: r", "fn"),
+    ("f: fn(int)", "f: func(int)", "fn"),
+    ("= Shape.Circle(", "= Shpae.Circle(", "Shape"),
+    ("help.Color.Mix(", "help.Colro.Mix(", "Color"),
+    ("= Node(v: 2", "= node(v: 2", "Node"),
+    ("pt: help.Pt", "pt: hepl.Pt", "help"),
+    ("= help.Pt(", "= hlep.Pt(", "help"),
+    ("match help.Color", "match halp.Color", "help"),
+    ("if let p", "if lte p", "let"),
+    ("fn half", "fnn half", "fn"),
+];
+
+/// Legal names that look like keyword typos.
+const TYPO_LIKE_NAMES: &str = r#"enum E:
+    retrun
+    braek
+    def(ret: int)
+
+struct S:
+    val: int
+    def: int
+
+fn ret(n: int):
+    print(n)
+
+fn braek() -> int:
+    return 7
+
+fn fun(x: int) -> int:
+    return x + 1
+
+fn main():
+    let def = 1
+    var val = 2
+    val = 3
+    val += 1
+    ret(5)
+    ret (6)
+    let count = 1
+    let record = 2
+    let string = 3
+    let size = 4
+    count
+    val
+    print(count + record + string + size + val + def)
+    let contineu = fn(nto: int) -> bool: return nto > 2
+    if contineu (3) and contineu(4):
+        print("ok")
+    val -1
+    let xs = [1, 2]
+    let retrun = xs
+    retrun [1]
+    retrun
+    print(braek())
+    let m = {fun(1):
+        2, fun(4): fun(5)}
+    print(m[2])
+    let s = S(val: 1, def: 2)
+    print(s.val + s.def)
+    let e = E.def(ret: 9)
+    match e:
+        retrun: print("r")
+        braek: print("b")
+        def(ret): print(ret)
+    let ff: list[fn(int) -> int] = [fun, fn(x: int) -> int: return fun(x)]
+    for fro in ff:
+        print(fro(1))
+    let autofix = 1
+    print(autofix)
+"#;
+
+const TYPO_HELP: (&str, &str) =
+    ("help.rus", "enum Color:\n    Red\n    Mix(r: int)\nfn two() -> int:\n    return 2\nstruct Pt:\n    x: int\n");
+
+/// Build the first of the files `(name, text)` in a fresh folder; returns (exit code, stderr, output file).
+fn build_files(dir: &str, files: &[(&str, &str)]) -> (i32, String, Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("ruster_m7_{dir}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let r = Command::new(env!("CARGO_BIN_EXE_ruster"))
+        .args(["build", files[0].0, "-o", "out", "--target", "linux"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let bin = std::fs::read(dir.join("out")).unwrap_or_default();
+    for (name, text) in files {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), *text, "{name} was modified");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(r.stdout.is_empty());
+    (r.status.code().unwrap_or(-1), String::from_utf8(r.stderr).unwrap(), bin)
+}
+
+#[test]
+fn each_typo_is_suggested_or_fixed() {
+    let fixed_base = format!("use autofix\n{TYPO_BASE}");
+    let (code, err, want) = build_files("typo", &[("main.rus", &fixed_base), TYPO_HELP]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let mut all = fixed_base.clone();
+    for (good, typo, to) in TYPOS {
+        let at = TYPO_BASE.find(good).unwrap();
+        let src = TYPO_BASE.replacen(good, typo, 1);
+        let (code, err, _) = build_files("typo", &[("main.rus", &src), TYPO_HELP]);
+        assert_eq!(code, 1, "{typo}");
+        assert!(err.ends_with(&format!(" (did you mean '{to}'?)\n")), "{typo}: {err}");
+
+        let (code, err, bin) = build_files("typo", &[("main.rus", &format!("use autofix\n{src}")), TYPO_HELP]);
+        assert_eq!(code, 0, "{typo}: {err}");
+        assert!(bin == want, "{typo}: other program");
+        // the typo is the first word of `typo` that `good` does not have
+        let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_string).collect::<Vec<_>>();
+        let from = words(typo).into_iter().find(|w| !words(good).contains(w)).unwrap();
+        let at = at + typo.find(&from).unwrap();
+        let line = src[..at].matches('\n').count() + 2;
+        let col = at - src[..at].rfind('\n').map_or(0, |n| n + 1) + 1;
+        assert_eq!(err, format!("main.rus:{line}:{col}: fixed '{from}' -> '{to}'\n"), "{typo}");
+        all = all.replacen(good, typo, 1);
+    }
+    let (code, err, bin) = build_files("typo", &[("main.rus", &all), TYPO_HELP]);
+    assert_eq!(code, 0, "{err}");
+    assert!(bin == want && err.lines().count() > 35, "{err}");
+    let pos: Vec<Vec<u32>> = err.lines().map(|l| l.split(':').skip(1).take(2).map(|n| n.parse().unwrap()).collect()).collect();
+    assert!(pos.is_sorted(), "{err}");
+}
+
+#[test]
+fn typo_like_names_are_left_alone() {
+    let with = |head: &str| build_files("typo_names", &[("main.rus", &format!("{head}\n{TYPO_LIKE_NAMES}"))]);
+    let (off, on) = (with("#"), with("use autofix"));
+    assert_eq!((off.0, off.1.as_str()), (0, ""));
+    assert!(off == on, "{}", on.1);
+}
+
+#[test]
+fn typo_errors() {
+    for (src, want) in [
+        // fixes are printed before a later error, whose column is that of the source
+        ("use autofix\nfn main():\n    whlie true adn 5 + \"a\" == 3:\n        braek\n",
+         "main.rus:3:5: fixed 'whlie' -> 'while'\nmain.rus:3:16: fixed 'adn' -> 'and'\nmain.rus:4:9: fixed 'braek' -> 'break'\nmain.rus:3:24: error: expected int, found str\n"),
+        ("use autofix\nfn main():\n    vra x = 1\n    print x\n",
+         "main.rus:3:5: fixed 'vra' -> 'var'\nmain.rus:4:11: error: expected end of line, found `x`\n"),
+        ("use autofix\nfn main():\n    import fs\n",
+         "main.rus:3:5: fixed 'import' -> 'use'\nmain.rus:3:5: error: use must be at the top of the file\n"),
+        // `use autofix` counts for its own file only
+        ("use autofix\nuse mod\ndef main():\n    print(mod.inc(1))\n",
+         "main.rus:3:1: fixed 'def' -> 'fn'\nmod.rus:1:1: error: expected `fn`, `struct` or `enum`, found `def` (did you mean 'fn'?)\n"),
+        // ties
+        ("use iu\nfn main():\n    print(1)\n", "main.rus:1:1: error: cannot find module 'iu' (looked for iu.rus) (did you mean 'io' or 'ui'?)\n"),
+        ("use autofix\nuse iu\nfn main():\n    print(1)\n", "main.rus:2:5: error: ambiguous typo 'iu': could be 'io' or 'ui'\n"),
+        ("fn main():\n    let brek1 = 1\n    while true:\n        brek\n", "main.rus:4:9: error: unknown name 'brek' (did you mean 'break' or 'brek1'?)\n"),
+        // no guess: an undeclared call, two names that are no declaration, declared names
+        ("use autofix\nfn main():\n    get(5)\n", "main.rus:3:5: error: unknown function 'get'\n"),
+        ("fn main():\n    count total\n", "main.rus:2:11: error: expected end of line, found `total`\n"),
+        ("use autofix\nfn main():\n    let mut = 3\n    mut x = 4\n", "main.rus:4:9: error: expected end of line, found `x`\n"),
+        ("use autofix\nfn switch(n: int):\n    print(n)\nfn main():\n    swich 4\n", "main.rus:5:11: error: expected end of line, found `4`\n"),
+        ("use autofx\nfn main():\n    print(1)\n", "main.rus:1:1: error: cannot find module 'autofx' (looked for autofx.rus) (did you mean 'autofix'?)\n"),
+    ] {
+        let (code, err, _) = build_files("typo_err", &[("main.rus", src), ("mod.rus", "def inc(n: int) -> int:\n    ret n + 1\n")]);
+        assert_eq!((code, err.as_str()), (1, want), "{src}");
+    }
 }
