@@ -1,5 +1,7 @@
-//! IR -> x86-64. Every vreg lives in a stack slot; rax/rcx/rdx are scratch.
-//! Calls: args pushed right-to-left, caller pops; callee reads arg i at [rbp+16+8i]; result in rax.
+//! IR -> x86-64. `opt::plan` says where each vreg lives: a register, a stack slot, or nowhere (a constant).
+//! rax/rcx/rdx are scratch. Internal calls: the first args in `opt::ARGS`, the rest pushed right-to-left and popped by
+//! the caller, so the callee reads arg i at [rbp+16+8(i-6)]; result in rax; rbx, rbp and r12-r15 are preserved.
+//! (`Mode::Slots` pushes every arg.)
 //! `CallImport`/`Abi::Win64` follow Microsoft x64; `CallSysV`/`Abi::SysV` follow System V AMD64.
 use crate::{elf, opt, pe};
 use crate::ir::{Abi, BinOp, BlockId, FCond, FOp, Inst, Module, V};
@@ -229,12 +231,14 @@ struct Emit<'a> {
 impl Emit<'_> {
     fn loc(&self, v: V) -> Loc { self.p.loc[v as usize] }
 
-    fn ld(&mut self, r: Reg, v: V) {
-        match self.loc(v) {
+    fn ld(&mut self, r: Reg, v: V) { self.ld_loc(r, self.loc(v)) }
+
+    fn ld_loc(&mut self, r: Reg, l: Loc) {
+        match l {
             Loc::Slot(n) => self.a.load(r, Rbp, n),
             Loc::Reg(s) => if s != r { self.a.mov_rr(r, s) },
             Loc::Imm(k) => self.a.mov_ri(r, k),
-            Loc::None => unreachable!("v{v} is read but has no place (compiler bug)"),
+            Loc::None => unreachable!("a vreg is read but has no place (compiler bug)"),
         }
     }
 
@@ -245,6 +249,27 @@ impl Emit<'_> {
             Loc::None => {}
             Loc::Imm(_) => unreachable!("v{v} is a constant but is written (compiler bug)"),
         }
+    }
+
+    /// Load all registers `to` as if at once: each source may be another one's target. `scratch` is neither.
+    fn move_all(&mut self, mut to: Vec<(Reg, Loc)>, scratch: Reg) {
+        to.retain(|&(r, l)| l != Loc::Reg(r));
+        while !to.is_empty() {
+            match (0..to.len()).find(|&i| to.iter().all(|&(_, l)| l != Loc::Reg(to[i].0))) {
+                Some(i) => { let (r, l) = to.remove(i); self.ld_loc(r, l) }
+                None => { // only cycles are left: open one
+                    let Loc::Reg(r) = to[0].1 else { unreachable!("a cycle of registers") };
+                    self.a.mov_rr(scratch, r);
+                    for (_, l) in &mut to { if *l == Loc::Reg(r) { *l = Loc::Reg(scratch) } }
+                }
+            }
+        }
+    }
+
+    /// Load the args of a call into `regs`, as many as there are; clobbers rax.
+    fn load_args(&mut self, regs: &[Reg], args: &[V]) {
+        let to = regs.iter().zip(args).map(|(&r, &v)| (r, self.loc(v))).collect();
+        self.move_all(to, Rax);
     }
 
     /// The register that holds `v`: its own, or `scratch` after loading it there.
@@ -272,34 +297,36 @@ impl Emit<'_> {
     fn is_imm(&self, v: V) -> bool { matches!(self.loc(v), Loc::Imm(_)) }
 
     fn prologue(&mut self) {
-        self.a.push(Rbp);
-        self.a.mov_rr(Rbp, Rsp);
         let mut frame = self.frame;
-        if frame > 4096 {
-            // Probe each page top-down so a stack overflow faults in the guard page instead of skipping it.
-            self.a.xor_rr(Rax, Rax);
-            while frame > 4096 {
-                self.a.sub_ri32(Rsp, 4096);
-                self.a.store(Rsp, 0, Rax);
-                frame -= 4096;
+        if !self.p.frameless {
+            self.a.push(Rbp);
+            self.a.mov_rr(Rbp, Rsp);
+            if frame > 4096 {
+                // Probe each page top-down so a stack overflow faults in the guard page instead of skipping it.
+                self.a.xor_rr(Rax, Rax);
+                while frame > 4096 {
+                    self.a.sub_ri32(Rsp, 4096);
+                    self.a.store(Rsp, 0, Rax);
+                    frame -= 4096;
+                }
             }
+            if frame > 0 { self.a.sub_ri32(Rsp, frame); }
         }
-        if frame > 0 || self.mode == Mode::Slots { self.a.sub_ri32(Rsp, frame); }
         for &(r, n) in &self.p.saved { self.a.store(Rbp, n, r); }
         let (regs, stack): (&[Reg], i32) = match self.abi {
-            Abi::Internal => (&[], 16),
+            Abi::Internal if self.mode == Mode::Slots => (&[], 16),
+            Abi::Internal => (&opt::ARGS, 16),
             Abi::Win64 => (&WIN64_ARGS, 48), // past the return address and the shadow space
             Abi::SysV => (&SYSV_ARGS, 16),
         };
-        for (i, &v) in self.p.f.params.iter().enumerate() {
-            if self.loc(v) == Loc::None { continue }
-            match regs.get(i) {
-                Some(&r) => self.st(v, r),
-                None => {
-                    let (n, r) = (stack + 8 * (i - regs.len()) as i32, self.dst(v));
-                    if self.loc(v) != Loc::Slot(n) { self.a.load(r, Rbp, n); self.st(v, r); }
-                }
-            }
+        let mut to = vec![];
+        for (&v, &r) in self.p.f.params.iter().zip(regs) {
+            match self.loc(v) { Loc::Reg(d) => to.push((d, Loc::Reg(r))), _ => self.st(v, r) }
+        }
+        self.move_all(to, Rax);
+        for (i, &v) in self.p.f.params.iter().enumerate().skip(regs.len()) {
+            let (n, r) = (stack + 8 * (i - regs.len()) as i32, self.dst(v));
+            if self.loc(v) != Loc::Slot(n) && self.loc(v) != Loc::None { self.a.load(r, Rbp, n); self.st(v, r); }
         }
     }
 
@@ -542,16 +569,11 @@ impl Emit<'_> {
             Inst::TlsFs0(d) => { let r = self.dst(*d); self.a.load_fs0(r); self.st(*d, r) }
             Inst::LinuxClone(d, flags, stack_top, ctid, tls, entry, arg) => {
                 // Child starts on a 16-aligned child stack (stack_top - 16 holds entry, arg) with no parent frame.
-                self.ld(Rsi, *stack_top);
-                self.a.sub_ri32(Rsi, 16);
-                self.ld(Rax, *entry);
-                self.a.store(Rsi, 0, Rax);
-                self.ld(Rax, *arg);
-                self.a.store(Rsi, 8, Rax);
-                self.ld(Rdi, *flags);
-                self.ld(Rdx, *ctid);
-                self.a.mov_rr(R10, Rdx);
-                self.ld(R8, *tls);
+                self.ld(Rcx, *stack_top);
+                self.a.sub_ri32(Rcx, 16);
+                for (n, v) in [(0, *entry), (8, *arg)] { let r = self.reg(v, Rax); self.a.store(Rcx, n, r); }
+                let to = vec![(Rsi, Loc::Reg(Rcx)), (Rdi, self.loc(*flags)), (Rdx, self.loc(*ctid)), (R10, self.loc(*ctid)), (R8, self.loc(*tls))];
+                self.move_all(to, Rax);
                 self.a.mov_ri(Rax, 56);
                 self.a.syscall();
                 self.a.test_rr(Rax, Rax);
@@ -569,15 +591,15 @@ impl Emit<'_> {
                 self.called(Some(*d));
             }
             Inst::Call(d, name, args) => {
-                self.push_args(args);
+                let pushed = self.pass_args(args);
                 self.fx.funcs.push((self.a.call_rel32(), name.clone()));
-                self.finish_call(*d, args.len());
+                self.finish_call(*d, pushed);
             }
             Inst::CallInd(d, f, args) => {
-                self.push_args(args);
-                let f = self.reg(*f, Rax);
-                self.a.call_reg(f);
-                self.finish_call(*d, args.len());
+                self.ld(Rcx, *f); // before an argument takes its register
+                let pushed = self.pass_args(args);
+                self.a.call_reg(Rcx);
+                self.finish_call(*d, pushed);
             }
             Inst::CallImport(d, dll, sym, args) => {
                 // Microsoft x64: rsp 16-aligned at the call, 32 bytes of shadow space, then args 5.. on the stack.
@@ -588,7 +610,7 @@ impl Emit<'_> {
                     self.ld(Rax, *v);
                     self.a.store(Rsp, 32 + 8 * (i as i32 - 4), Rax);
                 }
-                for (r, v) in WIN64_ARGS.iter().zip(args) { self.ld(*r, *v); }
+                self.load_args(&WIN64_ARGS, args);
                 self.fx.imports.push((self.a.call_rip_mem(), *dll, *sym));
                 // back to the frame: outside a Call's arg pushes rsp is always rbp - frame size
                 self.a.mov_rr(Rsp, Rbp);
@@ -613,7 +635,7 @@ impl Emit<'_> {
                     self.ld(Rax, *v);
                     self.a.movq_xr(i as u8, Rax);
                 }
-                for (r, v) in SYSV_ARGS.iter().zip(iargs) { self.ld(*r, *v); }
+                self.load_args(&SYSV_ARGS, iargs);
                 self.a.mov_ri(Rax, fargs.len() as i64);
                 self.fx.sysv_imports.push((self.a.call_rip_mem(), *lib, *sym));
                 self.a.mov_rr(Rsp, Rbp);
@@ -624,8 +646,9 @@ impl Emit<'_> {
             Inst::AddrData(d, name) => { let r = self.dst(*d); let at = self.a.lea_rip(r); self.fx.data.push((at, name.clone())); self.st(*d, r) }
             Inst::Syscall(d, args) => {
                 assert!((1..=7).contains(&args.len()), "syscall takes nr and at most 6 args");
-                for (r, v) in SYS_ARGS.iter().zip(&args[1..]) { self.ld(*r, *v); }
-                self.ld(Rax, args[0]);
+                self.ld(Rcx, args[0]); // rcx: lost in the syscall anyway
+                self.load_args(&SYS_ARGS, &args[1..]);
+                self.a.mov_rr(Rax, Rcx);
                 self.a.syscall();
                 self.called(Some(*d));
             }
@@ -639,7 +662,7 @@ impl Emit<'_> {
             Inst::Ret(v) => {
                 if let Some(v) = v { self.ld(Rax, *v); }
                 for &(r, n) in &self.p.saved { self.a.load(r, Rbp, n); }
-                self.a.leave();
+                if !self.p.frameless { self.a.leave(); }
                 self.a.ret();
             }
         }
@@ -653,8 +676,13 @@ impl Emit<'_> {
         if let Some(d) = d { self.st(d, Rax); }
     }
 
-    fn push_args(&mut self, args: &[V]) {
-        for v in args.iter().rev() { let r = self.reg(*v, Rax); self.a.push(r); }
+    /// Put the args of an internal call where the callee expects them; returns how many were pushed. Keeps rcx.
+    fn pass_args(&mut self, args: &[V]) -> usize {
+        let regs: &[Reg] = if self.mode == Mode::Slots { &[] } else { &opt::ARGS };
+        let pushed = &args[regs.len().min(args.len())..];
+        for v in pushed.iter().rev() { let r = self.reg(*v, Rax); self.a.push(r); }
+        self.load_args(regs, args);
+        pushed.len()
     }
 
     fn finish_call(&mut self, d: Option<V>, n: usize) {

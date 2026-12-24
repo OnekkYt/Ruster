@@ -29,6 +29,8 @@ pub struct Plan {
     pub keep_old: Vec<bool>,
     /// Bytes of frame below rbp.
     pub frame: i32,
+    /// Nothing is addressed through rbp and rsp needs no reset: the function can leave both alone.
+    pub frameless: bool,
     /// Callee-saved registers this function writes and the rbp offsets that keep them.
     pub saved: Vec<(Reg, i32)>,
 }
@@ -42,6 +44,7 @@ pub fn all_slots(f: &Func) -> Plan {
         loc: (0..f.nvregs as i32).map(|v| Loc::Slot(-8 * (v + 1))).collect(),
         uses: vec![],
         keep_old: vec![],
+        frameless: false,
         frame: 8 * (f.nvregs as i32 + saved.len() as i32),
         saved,
         f: f.clone(),
@@ -51,6 +54,7 @@ pub fn all_slots(f: &Func) -> Plan {
 pub fn plan(f: &Func) -> Plan {
     let mut f = f.clone();
     thread_jumps(&mut f);
+    drop_rc_pairs(&mut f);
     let (mut loc, uses) = fold(&mut f);
     let order = order(&mut f);
     let live = Liveness::of(&mut f, &order, &uses);
@@ -58,17 +62,21 @@ pub fn plan(f: &Func) -> Plan {
     assign(&f, &order, &live, &mut loc, &mut saved);
     let mut frame = 0;
     let mut slot = || { frame += 8; -frame };
-    let saved = saved.into_iter().map(|r| (r, slot())).collect();
+    let saved: Vec<_> = saved.into_iter().map(|r| (r, slot())).collect();
     for v in 0..f.nvregs as usize {
         if loc[v] != Loc::None || uses[v] == 0 { continue }
-        let param = f.params.iter().position(|&p| p as usize == v).filter(|_| f.abi == Abi::Internal);
-        loc[v] = Loc::Slot(match param { Some(i) => 16 + 8 * i as i32, None => slot() }); // a param can stay where it was pushed
+        let pushed = f.params.iter().position(|&p| p as usize == v).filter(|&i| i >= ARGS.len() && f.abi == Abi::Internal);
+        loc[v] = Loc::Slot(match pushed { Some(i) => 16 + 8 * (i - ARGS.len()) as i32, None => slot() }); // it can stay where it is
     }
-    Plan { f, order, loc, uses, keep_old: live.keep_old, frame, saved }
+    let frameless = frame == 0 && f.params.len() <= ARGS.len()
+        && !f.blocks.iter().flatten().any(|i| matches!(i, Inst::CallImport(..) | Inst::CallSysV(..)));
+    Plan { f, order, loc, uses, keep_old: live.keep_old, frameless, frame, saved }
 }
 
 /// Registers a call may change. (On Windows rsi and rdi survive one, but internal functions write them.)
 pub const CALLER_SAVED: [Reg; 6] = [Rsi, Rdi, R8, R9, R10, R11];
+/// Where the first arguments of internal calls go.
+pub const ARGS: [Reg; 6] = CALLER_SAVED;
 /// Registers every function gives back as it got them, in all three conventions.
 pub const CALLEE_SAVED: [Reg; 5] = [Rbx, R12, R13, R14, R15];
 
@@ -166,13 +174,9 @@ impl Liveness {
     }
 }
 
-/// Does the instruction change the caller-saved registers, and does it (`true`) load argument registers before that?
-fn clobbers(i: &Inst) -> Option<bool> {
-    match i {
-        Inst::Call(..) | Inst::CallInd(..) => Some(false),
-        Inst::CallImport(..) | Inst::CallSysV(..) | Inst::Syscall(..) | Inst::LinuxClone(..) => Some(true),
-        _ => None,
-    }
+/// Does the instruction change the caller-saved registers?
+fn clobbers(i: &Inst) -> bool {
+    matches!(i, Inst::Call(..) | Inst::CallInd(..) | Inst::CallImport(..) | Inst::CallSysV(..) | Inst::Syscall(..) | Inst::LinuxClone(..))
 }
 
 /// Estimated runs of each block per run of the function: 8 per loop level, half for each side of a branch, 0 if cold.
@@ -204,9 +208,10 @@ fn frequency(f: &mut Func, order: &[BlockId]) -> Vec<f32> {
 fn assign(f: &Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: &mut Vec<Reg>) {
     let freq = frequency(&mut f.clone(), order);
     let n = f.nvregs as usize;
-    let (mut weight, mut hint) = (vec![0f32; n], vec![V::MAX; n]);
-    // Positions of calls, and of those that load argument registers one by one from where the vregs are.
-    let (mut calls, mut loads, mut at) = (vec![], vec![], 1u32);
+    // Registers that would save a move: that of another vreg, or the one an argument travels in.
+    let (mut weight, mut hint, mut arg) = (vec![0f32; n], vec![V::MAX; n], vec![None; n]);
+    let (mut calls, mut at) = (vec![], 1u32);
+    if f.abi == Abi::Internal { for (&p, r) in f.params.iter().zip(ARGS) { arg[p as usize] = Some(r) } }
     for &b in order {
         let w = freq[b as usize];
         for i in &f.blocks[b as usize] {
@@ -216,34 +221,31 @@ fn assign(f: &Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: 
                 Inst::Copy(d, s) => { hint[d as usize] = s; hint[s as usize] = d; }
                 Inst::Bin(_, d, x, _) | Inst::AddO(d, x, ..) | Inst::SubO(d, x, ..) | Inst::MulO(d, x, ..) =>
                     if hint[d as usize] == V::MAX { hint[d as usize] = x; },
+                Inst::Call(_, _, ref args) | Inst::CallInd(_, _, ref args) => for (&v, r) in args.iter().zip(ARGS) { arg[v as usize] = Some(r) },
                 _ => {}
             }
-            if let Some(args) = clobbers(i) { calls.push(at); if args { loads.push(at); } }
+            if clobbers(i) { calls.push(at); }
             at += 1;
         }
     }
-    // A param has to be loaded first, or is written to its slot if it came in a register: only the first counts against one.
-    if f.abi == Abi::Internal { for &p in &f.params { weight[p as usize] -= 1.0; } }
+    if f.abi == Abi::Internal { for &p in f.params.iter().skip(ARGS.len()) { weight[p as usize] -= 1.0; } } // has to be loaded
     let mut by_weight: Vec<V> = (0..n as V).filter(|&v| {
         let (s, e) = live.range[v as usize];
-        s <= e && weight[v as usize] > 0.0 && loc[v as usize] == Loc::None && !live.memory[v as usize]
+        s <= e && weight[v as usize] >= 0.0 && loc[v as usize] == Loc::None && !live.memory[v as usize]
     }).collect();
     by_weight.sort_by(|&a, &b| weight[b as usize].total_cmp(&weight[a as usize]));
     let mut taken: Vec<BTreeMap<u32, u32>> = vec![BTreeMap::new(); 16]; // per register: start -> end of the ranges that have it
     for v in by_weight {
         let (s, e) = live.range[v as usize];
         // the first call whose result is written after `s`
-        let next = |c: &[u32]| c.get(c.partition_point(|&i| 2 * i + 1 <= s)).copied();
-        let across = next(&calls).is_some_and(|i| 2 * i + 1 < e)
-            || next(&loads).is_some_and(|i| 2 * i <= e)
-            || f.abi != Abi::Internal && f.params.contains(&v); // comes in an argument register: moving it must not hit another
+        let across = calls.get(calls.partition_point(|&i| 2 * i + 1 <= s)).is_some_and(|&i| 2 * i + 1 < e);
         let free = |r: Reg| taken[r as usize].range(..=e).next_back().is_none_or(|(_, &end)| end < s);
         let usable = |r: &Reg| {
             // Another callee-saved register costs a store and a load.
             free(*r) && if CALLEE_SAVED.contains(r) { saved.contains(r) || weight[v as usize] > 2.0 } else { !across }
         };
         let hinted = loc.get(hint[v as usize] as usize).and_then(|l| match l { Loc::Reg(r) => Some(*r), _ => None });
-        let Some(r) = hinted.into_iter().chain(CALLER_SAVED).chain(CALLEE_SAVED).find(usable) else { continue };
+        let Some(r) = hinted.into_iter().chain(arg[v as usize]).chain(CALLER_SAVED).chain(CALLEE_SAVED).find(usable) else { continue };
         loc[v as usize] = Loc::Reg(r);
         taken[r as usize].insert(s, e);
         if CALLEE_SAVED.contains(&r) && !saved.contains(&r) { saved.push(r); }
@@ -309,6 +311,34 @@ fn thread_jumps(f: &mut Func) {
             }
             _ => {}
         }
+    }
+}
+
+/// A read of `p.x` or `xs[i]` takes a reference to the object and gives it back. When nothing in between can release
+/// anything, the count ends where it was and the object cannot die meanwhile, so neither call is needed.
+fn drop_rc_pairs(f: &mut Func) {
+    use Inst::*;
+    /// Runtime functions that change no count and call nothing that does.
+    const NO_RC: [&str; 6] = ["rt_list_get", "rt_list_set", "rt_list_push", "rt_list_len", "rt_str_len", "rt_str_eq"];
+    let cold: Vec<bool> = (0..f.blocks.len()).map(|b| cold(f, b as BlockId)).collect();
+    for b in &mut f.blocks {
+        let (mut open, mut drop): (Vec<(V, usize)>, _) = (vec![], vec![false; b.len()]); // rt_inc calls waiting for their rt_dec
+        for (k, i) in b.iter_mut().enumerate() {
+            if let Some(d) = i.def() { open.retain(|o| o.0 != d) }
+            match i {
+                Call(_, n, a) if n == "rt_inc" => open.push((a[0], k)),
+                Call(_, n, a) if n == "rt_dec" => match open.iter().rposition(|o| o.0 == a[0]) {
+                    Some(o) => { drop[open.remove(o).1] = true; drop[k] = true; }
+                    None => open.clear(),
+                },
+                Call(_, n, _) if NO_RC.contains(&n.as_str()) => {}
+                Call(..) | CallInd(..) | CallImport(..) | CallSysV(..) | Syscall(..) | LinuxClone(..) => open.clear(),
+                // an object pointer never leaves by one of these; a jump to a panic ends the program
+                _ => if i.targets().iter().any(|t| !cold[**t as usize]) { open.clear() },
+            }
+        }
+        let mut k = 0;
+        b.retain(|_| { k += 1; !drop[k - 1] });
     }
 }
 
@@ -442,7 +472,6 @@ mod tests {
         let mut entry: State = [None; 16];
         for &v in &p.f.params {
             let Some(r) = reg(v) else { continue };
-            assert!(p.f.abi == Abi::Internal || CALLEE_SAVED.contains(&r), "{name}: param v{v} in {r:?}");
             assert!(entry[r as usize].replace(v).is_none(), "{name}: two params in {r:?}");
         }
         let mut at: Vec<Option<State>> = vec![None; p.f.blocks.len()];
@@ -453,9 +482,8 @@ mod tests {
             for i in &p.f.blocks[b as usize] {
                 i.uses(|v| if let Some(r) = reg(v) {
                     assert_eq!(s[r as usize], Some(v), "{name}: block {b}: {i:?} reads v{v} from {r:?}");
-                    assert!(clobbers(i) != Some(true) || CALLEE_SAVED.contains(&r), "{name}: {i:?} loads {r:?} after overwriting it");
                 });
-                if clobbers(i).is_some() { for r in CALLER_SAVED { s[r as usize] = None } }
+                if clobbers(i) { for r in CALLER_SAVED { s[r as usize] = None } }
                 let (d, mut left) = (i.def(), s);
                 if let Some(d) = d {
                     // A checked operation may work in its result's register before it jumps.
