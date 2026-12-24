@@ -2166,7 +2166,7 @@ mod linux_ui_tests {
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _guard = XVFB_LOCK.lock().unwrap();
         let mut out = Command::new("xvfb-run")
-            .args(["-a", "sh", "-c", "./app 2>__stderr.txt"])
+            .args(["-a", "sh", "-c", "./app 2>__stderr.txt; echo $? >__code.txt"])
             .current_dir(dir)
             .stdin(Stdio::null())
             .output()
@@ -2174,6 +2174,12 @@ mod linux_ui_tests {
         if let Ok(err) = std::fs::read(&err_path) {
             out.stderr = err;
             let _ = std::fs::remove_file(&err_path);
+        }
+        // The program's own exit code: xvfb-run now and then fails to delete its temp folder and exits 5 instead.
+        let code_path = dir.join("__code.txt");
+        if let Ok(code) = std::fs::read_to_string(&code_path) {
+            out.status = std::os::unix::process::ExitStatusExt::from_raw(code.trim().parse::<i32>().unwrap() << 8);
+            let _ = std::fs::remove_file(&code_path);
         }
         out
     }
