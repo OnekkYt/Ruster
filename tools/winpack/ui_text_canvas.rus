@@ -1,0 +1,86 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check: text_size, text_width and line_width of a canvas (limits, reset for each paint),
+# set_size and set_color of a label (the layout follows). Result in ui_text_canvas.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_text_canvas.txt", msg):
+        ok: return
+        err e: return
+
+fn between(what: str, got: int, lo: int, hi: int) -> str:
+    if got >= lo and got <= hi: return ""
+    return what + " is " + got.to_str() + ", not " + lo.to_str() + " to " + hi.to_str() + "; "
+
+fn main():
+    let win = ui.window("ui_text_canvas", 500, 400)
+    let label = win.label("Score")
+    let cv = win.canvas()
+    let word = "Żółty miś 😀"
+    let normal = cv.text_width(word)
+    var paints = 0
+    var bad = between("width before run", normal, 40, 200)
+    var high = 0
+    cv.on_draw(fn():
+        paints += 1
+        bad = bad + between("width at the start of a paint", cv.text_width(word), normal, normal)
+        if cv.text_width("") != 0: bad = bad + "the empty text is wide; "
+        # clamped: this one covers everything
+        cv.line_width(5000)
+        cv.line(0, 0, 10, 10)
+        cv.color(200, 0, 0)
+        cv.text_size(40)
+        let w40 = cv.text_width("Hello")
+        cv.text(10, 10, "Hello")
+        cv.text_size(80)
+        let w80 = cv.text_width("Hello")
+        cv.text(10, 60, "Hello")
+        bad = bad + between("width at size 40", w40, 60, 130)
+        bad = bad + between("width at size 80", w80, w40 * 2 - 8, w40 * 2 + 8)
+        cv.text_size(1000)
+        let most = cv.text_width("i")
+        cv.text_size(5000)
+        bad = bad + between("width at size 5000", cv.text_width("i"), most, most)
+        cv.text_size(1)
+        let least = cv.text_width("Hello Hello Hello")
+        cv.text_size(-3)
+        bad = bad + between("width at size -3", cv.text_width("Hello Hello Hello"), least, least)
+        for w in [-1, 1, 2, 7, 20]:
+            cv.line_width(w)
+            cv.line(20, 20, 200, 100)
+            cv.line(50, 150, 50, 150)
+            cv.rect(100, 100, 80, 60)
+            cv.circle(200, 200, 40)
+        match paints:
+            1:
+                high = cv.height()
+                label.set_size(60)
+                label.set_color(300, -5, 0)     # clamped
+                label.set_text("Score 1")
+                cv.redraw()
+            2:
+                bad = bad + between("the canvas above a label of 60", high - cv.height(), 30, 100)
+                label.set_color(0, 90, 0)       # the size stays
+                label.set_text("Score 2")
+                high = cv.height()
+                cv.redraw()
+            3:
+                bad = bad + between("the canvas after a new colour", cv.height(), high - 2, high + 2)
+                label.set_size(10)
+                cv.redraw()
+            4:
+                bad = bad + between("the canvas above a label of 10", cv.height() - high, 35, 110)
+                bad = bad + between("the label's text", label.text().len(), 7, 7)
+            _: return
+    )
+    var ticks = 0
+    win.every(20, fn():
+        ticks += 1
+        if ticks > 500: bad = bad + "only " + paints.to_str() + " paints; "
+        if ticks > 500 or paints >= 4:
+            bad = bad + between("width after a paint", cv.text_width(word), normal, normal)
+            win.close()
+    )
+    win.run()
+    if bad == "": report("ok")
+    else: report(bad)
