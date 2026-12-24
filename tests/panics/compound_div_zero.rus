@@ -1,0 +1,6 @@
+# panic: :6: division by zero
+fn main():
+    var n = 5
+    let zero = 0
+    print("go")
+    n /= zero

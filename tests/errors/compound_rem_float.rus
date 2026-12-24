@@ -1,0 +1,4 @@
+# error: :4:5: error: cannot apply compound assignment to float
+fn main():
+    var f = 5.0
+    f %= 2.0

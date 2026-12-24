@@ -1,0 +1,5 @@
+# panic: :5: integer overflow
+fn main():
+    var n = -9223372036854775808
+    let m = -1
+    n /= m

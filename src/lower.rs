@@ -1057,6 +1057,7 @@ impl<'a> Cx<'a> {
                 r
             }
             Some(op) if *t == Type::Float => self.fbin(op, cur, v),
+            Some(op @ (B::Div | B::Rem)) => self.divide(op, cur, v, line),
             Some(op) => self.arith(op, cur, v, line),
         }
     }

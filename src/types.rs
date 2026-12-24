@@ -788,7 +788,8 @@ impl<'a> C<'a> {
                 match op {
                     None => {}
                     Some(BinOp::Add) if matches!(tt, Type::Int | Type::Float | Type::Str) => {}
-                    Some(BinOp::Sub) if matches!(tt, Type::Int | Type::Float) => {}
+                    Some(BinOp::Sub | BinOp::Mul | BinOp::Div) if matches!(tt, Type::Int | Type::Float) => {}
+                    Some(BinOp::Rem) if tt == Type::Int => {}
                     _ => return err(s.line, s.col, format!("cannot apply compound assignment to {}", self.show(&tt))),
                 }
             }

@@ -1,0 +1,7 @@
+# panic: :7: division by zero
+struct P:
+    x: int
+fn main():
+    let p = P(x: 3)
+    let zero = 0
+    p.x %= zero

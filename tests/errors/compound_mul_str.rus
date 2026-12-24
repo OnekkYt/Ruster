@@ -1,0 +1,4 @@
+# error: :4:5: error: cannot apply compound assignment to str
+fn main():
+    var s = "a"
+    s *= "b"

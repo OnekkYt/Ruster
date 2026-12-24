@@ -1,0 +1,4 @@
+# panic: :4: key not found
+fn main():
+    let m = {"a": 1}
+    m["b"] *= 2

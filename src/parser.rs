@@ -679,6 +679,9 @@ impl<'a> P<'a> {
                     Tok::Op("=") => Some(None),
                     Tok::Op("+=") => Some(Some(BinOp::Add)),
                     Tok::Op("-=") => Some(Some(BinOp::Sub)),
+                    Tok::Op("*=") => Some(Some(BinOp::Mul)),
+                    Tok::Op("/=") => Some(Some(BinOp::Div)),
+                    Tok::Op("%=") => Some(Some(BinOp::Rem)),
                     _ => None,
                 };
                 let k = if let Some(op) = op {

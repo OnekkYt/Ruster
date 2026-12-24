@@ -1,0 +1,5 @@
+# panic: :5: integer overflow
+fn main():
+    let xs = [9223372036854775807]
+    print("go")
+    xs[0] *= 2

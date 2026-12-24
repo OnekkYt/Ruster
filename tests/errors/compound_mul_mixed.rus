@@ -1,0 +1,4 @@
+# error: :4:10: error: expected int, found float
+fn main():
+    var n = 5
+    n *= 2.0

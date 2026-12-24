@@ -1,0 +1,4 @@
+# error: :4:5: error: cannot assign to let variable 'n'
+fn main():
+    let n = 5
+    n /= 2
