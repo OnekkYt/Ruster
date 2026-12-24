@@ -11,7 +11,7 @@ their own PC. Read this whole file before changing anything.
 | Path | What it is |
 |---|---|
 | `docs/superpowers/specs/2026-12-10-ruster-language-design.md` | The design spec: language, memory model, OS access, milestones. The authority. |
-| `docs/superpowers/plans/*.md` | One plan per milestone (M1–M7). Each has Global Constraints and a **Decisions** section that fixes syntax/semantics the spec left open — binding. |
+| `docs/superpowers/plans/*.md` | One plan per milestone (M1–M8). Each has Global Constraints and a **Decisions** section that fixes syntax/semantics the spec left open — binding. |
 | `README.md` | User-facing usage: UI, threads, typo fixer, limits. |
 | `src/lexer.rs` → `parser.rs` → `ast.rs` | Source → tokens (INDENT/DEDENT, bracket depth) → AST. Parser pre-scans `enum <Name>` so `Name.Variant` is an enum literal only for declared enums. |
 | `src/modules.rs` | `use x` loading (entry folder), qualified names `x.item`; `use fs`/`io`/`ui` are compiler-built std modules. |
@@ -22,6 +22,7 @@ their own PC. Read this whole file before changing anything.
 | `src/ir.rs` | IR: 64-bit vregs, blocks, `Call`, `CallInd`, `CallImport` (Win64 DLL call), `Syscall` (Linux only), `Abi::{Internal, Win64}`. |
 | `src/runtime.rs` | Runtime written as IR built from Rust: allocator, rc, strings, lists, panics, printing, floats, `_start`. |
 | `src/map.rs`, `src/fs.rs` | Map runtime; files + stdin runtime. |
+| `src/everyday.rs` | Runtime of the everyday `str`/`list` methods: case, trim, replace, comparison, text to float, sorting. Added by `lower` (not `add_runtime`); a table or text only they use goes into its `add_rodata`, which adds it only to programs that kept the function. |
 | `src/thread.rs` | Threads and channels runtime: `spawn`, `join`, `channel[T]`. The OS threads, locks and thread-local slots are in the `os_*` layer. |
 | `src/os_linux.rs`, `src/os_windows.rs` | The `os_*` layer (write/read/exit/alloc/free/open/close/exists/init). Errors are **negative Linux errno numbers on both targets**. |
 | `src/ui_windows.rs` | Win32 UI runtime: window, message loop, EDIT/BUTTON, canvas + GDI, window procedures (Win64-entered IR functions). |
@@ -87,8 +88,8 @@ cargo build --release --target x86_64-unknown-linux-musl  # portable Linux compi
 
 ## Status and what's next
 
-- Done: M1 Linux console core, M2 core language (floats, enums/match, `T?`, `T!`/try, maps, closures, modules, files/stdin, weak, copy), M3 Windows `.exe` output + `ruster.exe`, M4 Windows UI (window, text box, buttons, canvas), M5 Linux UI (GTK 3, dynamic ELF; plan `docs/superpowers/plans/2026-12-15-m5-linux-ui.md`), M6 threads + channels and M7 typo fixer (`use autofix`), both only on this branch.
-- **Not yet run on Windows:** M6 and M7, and the runtime changes that came with them. Next: the owner runs the Windows pack, then `main` is fast-forwarded. No further milestone is planned.
+- Done: M1 Linux console core, M2 core language (floats, enums/match, `T?`, `T!`/try, maps, closures, modules, files/stdin, weak, copy), M3 Windows `.exe` output + `ruster.exe`, M4 Windows UI (window, text box, buttons, canvas), M5 Linux UI (GTK 3, dynamic ELF; plan `docs/superpowers/plans/2026-12-15-m5-linux-ui.md`), M6 threads + channels and M7 typo fixer (`use autofix`), M8 everyday library (`print` with several values, more `str`/`list` methods, `min`/`max`/`abs`, exponent floats; plan `docs/superpowers/plans/2026-12-24-m8-everyday-library.md`), all three only on this branch.
+- **Not yet run on Windows:** M6, M7 and M8, and the runtime changes that came with them. Next: the owner runs the Windows pack, then `main` is fast-forwarded. No further milestone is planned.
 - Known limits are listed in README "Limits" and the plans' deferred items (e.g. Windows paths > 260 chars, decimal printing 15 digits, canvas width/height truncation at fractional DPI, Enter on a focused button does nothing).
 
 ## Notes from the M5 handoff (M5 is done; kept for reference)

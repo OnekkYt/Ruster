@@ -41,10 +41,10 @@ min(a, b); max(a, b); abs(x)
 
 ## Tasks (one commit each, tests first)
 
-- [ ] 1. `print` with any number of values.
-- [ ] 2. `str`: comparison, `upper`, `lower`, `trim`, `replace`, `starts_with`, `ends_with`.
-- [ ] 3. Exponent literals and `to_float()`.
-- [ ] 4. `list`: `sort`, `sort_by`, `reverse`, `insert`, `remove`.
-- [ ] 5. `min`, `max`, `abs`.
-- [ ] 6. Typo fixer aliases, never-fix words and hints (names of tasks 2–5 join the pools as they appear).
-- [ ] 7. README, `instructions-ai.md`; byte comparison with 2c071e6; Windows builds.
+- [x] 1. `print` with any number of values.
+- [x] 2. `str`: comparison, `upper`, `lower`, `trim`, `replace`, `starts_with`, `ends_with`.
+- [x] 3. Exponent literals and `to_float()`.
+- [x] 4. `list`: `sort`, `sort_by`, `reverse`, `insert`, `remove`.
+- [x] 5. `min`, `max`, `abs`.
+- [x] 6. Typo fixer aliases, never-fix words and hints (names of tasks 2–5 join the pools as they appear).
+- [x] 7. README, `instructions-ai.md`; byte comparison with 2c071e6; Windows builds.
