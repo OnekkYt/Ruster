@@ -1,0 +1,27 @@
+use os
+
+struct Node:
+    name: str
+    next: Node?
+
+fn stop(keep: list[Node]):
+    print("last line")
+    os.exit(0)
+    print("not reached")
+    print(keep.len())
+
+fn main():
+    # the test scripts pass no arguments
+    let args = os.args()
+    print(args.len())
+    args.push("mine")
+    print(os.args().len())
+    if let path = os.env("PATH"):
+        print(path.len() > 0)
+    for name in ["RUSTER_NO_SUCH_VARIABLE", "", "=", "PATH=", "PAT", "zażółć"]:
+        match os.env(name):
+            some v: print("set: " + v)
+            none: print("none")
+    # objects still in use are no leak
+    let n = Node(name: "a" + "b", next: Node(name: "c", next: none))
+    stop([n, n])

@@ -8,7 +8,8 @@
 //! `cpath` is a NUL-terminated UTF-8 buffer, converted to UTF-16 for the `...W` calls.
 //! BOOL/DWORD results leave rax's upper 32 bits undefined: every one is masked before use.
 use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{bin, call, cmp, data, k, load, rt_slot, TLS_IS_MAIN, TLS_OS_GUARANTEE, TLS_OS_SCRATCH, TLS_PAGE, TLS_SELF};
+use crate::fs::result;
+use crate::runtime::{bin, bytes, call, cmp, data, k, load, rt_slot, str_new, TLS_IS_MAIN, TLS_OS_GUARANTEE, TLS_OS_SCRATCH, TLS_PAGE, TLS_SELF};
 use crate::sys::fraction;
 use crate::x86::Cond;
 
@@ -772,9 +773,85 @@ fn os_random_seed() -> Func {
     f.finish()
 }
 
+/// os_win_str(w) -> new str from a NUL-terminated UTF-16 string.
+fn os_win_str() -> Func {
+    let mut f = FnBuilder::new("os_win_str", 1);
+    let (w, utf8, zero, all, one) = (f.param(0), k(&mut f, 65001), k(&mut f, 0), k(&mut f, -1), k(&mut f, 1));
+    let size = imp(&mut f, "WideCharToMultiByte", vec![utf8, zero, w, all, zero, zero, zero, zero]);
+    let size = dword(&mut f, size); // the NUL included
+    let s = str_new(&mut f, size);
+    let dst = bytes(&mut f, s);
+    f.push(CallImport(None, K32, "WideCharToMultiByte", vec![utf8, zero, w, all, dst, size, zero, zero]));
+    let len = bin(&mut f, BinOp::Sub, size, one);
+    f.push(Store(s, 16, len));
+    f.push(Ret(Some(s)));
+    f.finish()
+}
+
+/// rt_os_args(loc) -> list[str]: the command line split by Windows' own rules, without the program name.
+fn rt_os_args() -> Func {
+    let mut f = FnBuilder::new("rt_os_args", 1);
+    let (zero, one, three, size) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 3), k(&mut f, 8));
+    let list = call(&mut f, "rt_list_new", vec![zero, one]);
+    let (line, count) = (imp(&mut f, "GetCommandLineW", vec![]), call(&mut f, "rt_mem_alloc", vec![size]));
+    f.push(Store(count, 0, zero)); // stays 0 if the call fails
+    let argv = f.vreg();
+    f.push(CallImport(Some(argv), "shell32.dll", "CommandLineToArgvW", vec![line, count]));
+    let (n, i) = (f.vreg(), f.vreg());
+    f.push(Load32(n, count, 0)); // an int
+    f.push(Call(None, "rt_mem_free".into(), vec![count]));
+    f.push(Copy(i, one));
+    let (head, body, done) = (f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, i, n);
+    f.push(Branch(more, body, done));
+    f.switch_to(body);
+    let off = bin(&mut f, BinOp::Shl, i, three);
+    let at = bin(&mut f, BinOp::Add, argv, off);
+    let w = load(&mut f, at, 0);
+    let s = call(&mut f, "os_win_str", vec![w]);
+    f.push(Call(None, "rt_list_push".into(), vec![list, s]));
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(CallImport(None, K32, "LocalFree", vec![argv]));
+    f.push(Ret(Some(list)));
+    f.finish()
+}
+
+/// rt_os_env(name, loc) -> `str?`. Asked for the size first: 0 is "not set", an empty value has size 1 (its NUL).
+fn rt_os_env() -> Func {
+    let mut f = FnBuilder::new("rt_os_env", 2);
+    let (name, zero, one, none) = (f.param(0), k(&mut f, 0), k(&mut f, 1), data(&mut f, "opt_none"));
+    let p = call(&mut f, "rt_fs_cpath", vec![name]);
+    ret_if(&mut f, Cond::L, p, zero, none); // a NUL in the name
+    let w = call(&mut f, "rt_utf8_to_utf16", vec![p]);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    ret_if(&mut f, Cond::E, w, zero, none);
+    let size = imp(&mut f, "GetEnvironmentVariableW", vec![w, zero, zero]);
+    let size = dword(&mut f, size);
+    let (set, unset) = (f.block(), f.block());
+    f.push(Branch(size, set, unset));
+    f.switch_to(unset);
+    f.push(Call(None, "rt_mem_free".into(), vec![w]));
+    f.push(Ret(Some(none)));
+    f.switch_to(set);
+    let units = bin(&mut f, BinOp::Shl, size, one);
+    let value = call(&mut f, "rt_mem_alloc", vec![units]);
+    store16(&mut f, value, 0, zero);
+    f.push(CallImport(None, K32, "GetEnvironmentVariableW", vec![w, value, size]));
+    f.push(Call(None, "rt_mem_free".into(), vec![w]));
+    let s = call(&mut f, "os_win_str", vec![value]);
+    f.push(Call(None, "rt_mem_free".into(), vec![value]));
+    let r = result(&mut f, 1, s);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
 /// The Win32 calls behind `time`, `random` and `os` (see sys.rs).
 pub fn add_std_os(m: &mut Module) {
-    m.funcs.extend([rt_time_now(), rt_time_ticks(), rt_time_sleep(), os_random_seed()]);
+    m.funcs.extend([rt_time_now(), rt_time_ticks(), rt_time_sleep(), os_random_seed(), os_win_str(), rt_os_args(), rt_os_env()]);
 }
 
 pub fn add_os_windows(m: &mut Module, threaded: bool) {

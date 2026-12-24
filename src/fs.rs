@@ -27,7 +27,7 @@ fn close(f: &mut FnBuilder, fd: V) {
 }
 
 /// New result object `tag` holding owned `payload`.
-fn result(f: &mut FnBuilder, tag: i64, payload: V) -> V {
+pub(crate) fn result(f: &mut FnBuilder, tag: i64, payload: V) -> V {
     let (size, drop, t) = (k(f, 32), f.vreg(), k(f, tag));
     f.push(AddrFunc(drop, "rt_drop_payload".into()));
     let o = call(f, "rt_alloc", vec![size, drop]);

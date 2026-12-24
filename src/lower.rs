@@ -161,7 +161,7 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     }
     let threaded = uses_threads(prog);
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
-    crate::sys::add_sys_runtime(&mut m, prog, target);
+    crate::sys::add_sys_runtime(&mut m, prog, target, threaded);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
     crate::ir::retain_reachable(&mut m, "_start");
     m

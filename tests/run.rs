@@ -1680,6 +1680,9 @@ mod pe_tests {
             ("random", "print(random.int(1, 6))", &["bcrypt.dll!BCryptGenRandom", "kernel32.dll!QueryPerformanceCounter"]),
             ("random", "print(random.float())", &["bcrypt.dll!BCryptGenRandom", "kernel32.dll!QueryPerformanceCounter"]),
             ("random", "random.seed(1)", &[]),
+            ("os", "print(os.args().len())", &["kernel32.dll!GetCommandLineW", "kernel32.dll!LocalFree", "kernel32.dll!WideCharToMultiByte", "shell32.dll!CommandLineToArgvW"]),
+            ("os", "print(os.env(\"A\").unwrap().len())", &["kernel32.dll!GetEnvironmentVariableW", "kernel32.dll!WideCharToMultiByte"]),
+            ("os", "os.exit(1)", &[]),
         ] {
             let imports = |src: String| -> std::collections::BTreeSet<String> {
                 std::fs::write(dir.join("main.rus"), src).unwrap();
@@ -3695,4 +3698,50 @@ fn unseeded_random_differs_between_runs() {
     let runs = ["rnd1", "rnd2"].map(|tag| project_output(tag, "main.rus", &[("main.rus", src)]).unwrap());
     let (a, b): (Vec<&str>, Vec<&str>) = (runs[0].lines().collect(), runs[1].lines().collect());
     assert!(a.len() == 2 && b.len() == 2 && a[0] != b[0] && a[1] != b[1], "{runs:?}");
+}
+
+/// `os.args`, `os.env` and `os.exit`, through `ruster run x.rus -- ...`, static and with threads.
+#[test]
+fn args_env_and_exit_code() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack/args.rus")).unwrap();
+    // a string kept alive, so an exit that ran the leak check would report it
+    let in_thread = src.replace("fn main():\n", "fn main():\n    let t = spawn(show)\n    t.join()\n    print(\"not reached\")\n\nfn show():\n    let kept = \"a\" + os.args().len().to_str()\n")
+        .replace("os.exit(7)", "os.exit(7)\n    print(kept)");
+    let dir = temp_project("osargs", &[("args.rus", &src), ("thread.rus", &in_thread)]);
+    let args = ["a", "b c", "", "--leak-check", "-o", "--", "\"q\\\"", "zażółć"];
+    let shown: String = args.iter().map(|a| format!("[{a}]\n")).collect();
+    for file in ["args.rus", "thread.rus"] {
+        let run = |env: &[(&str, &str)], args: &[&str]| {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_ruster"));
+            c.args(["run", file, "--leak-check"]).args(args).current_dir(&dir).env_remove("RUSTER_TEST").envs(env.iter().copied());
+            let r = c.output().unwrap();
+            (r.status.code(), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+        };
+        let env = [("RUSTER_TEST", "x=1 żółw"), ("RUSTER_TEST_2", "no"), ("RUSTER_EMPTY", "")];
+        assert_eq!(run(&env, &[&["--"], &args[..]].concat()), (Some(7), format!("{shown}RUSTER_TEST=x=1 żółw\n0\n"), String::new()), "{file}");
+        assert_eq!(run(&[], &[]), (Some(7), "RUSTER_TEST is not set\nRUSTER_EMPTY is not set\n".into(), String::new()), "{file}");
+    }
+    let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["build", "args.rus", "--", "a"]).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r.stderr).starts_with("usage: "));
+}
+
+/// The exit code is the low 8 bits on every system.
+#[test]
+fn exit_codes() {
+    let dir = temp_project("exitcodes", &[]);
+    for (code, want) in [("0", 0), ("3", 3), ("255", 255), ("256", 0), ("-1", 255)] {
+        std::fs::write(dir.join("main.rus"), format!("use os\n\nfn main():\n    let x = [1]\n    os.exit({code})\n    print(x)\n").replace("print(x)", "print(x.len())")).unwrap();
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "main.rus", "--leak-check"]).current_dir(&dir).output().unwrap();
+        assert_eq!((r.status.code(), r.stdout.len(), r.stderr.len()), (Some(want), 0, 0), "{code}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `os` was fixed to `fs` before it was a module.
+#[test]
+fn use_os_is_not_a_typo() {
+    let src = "use autofix\nuse os\n\nfn main():\n    print(os.args().len())\n";
+    assert_eq!(project_output("useos", "main.rus", &[("main.rus", src)]).as_deref(), Ok("0\n"));
 }
