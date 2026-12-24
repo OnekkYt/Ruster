@@ -118,9 +118,9 @@ value, and `x.to_str()` gives the same text as a `str`:
 | On | Methods |
 |---|---|
 | every value | `to_str()`, the text that `print` writes |
-| `str` | `len()`, `slice(a, b)`, `split(sep)`, `find(s) -> int?`, `contains(s)`, `starts_with(s)`, `ends_with(s)`, `replace(old, new)`, `trim()`, `upper()`, `lower()`, `to_int() -> int?`, `to_float() -> float?` |
-| `list[T]` | `len()`, `push(v)`, `pop()`, `insert(i, v)`, `remove(i) -> T`, `reverse()`, `sort()`, `sort_by(f)`, `slice(a, b)`, `contains(v)`, `join(sep)` (`list[str]`) |
-| `map[K, V]` | `len()`, `keys()`, `contains(k)`, `get(k) -> V?`, `remove(k) -> bool` |
+| `str` | `len()`, `slice(a, b)`, `split(sep)`, `find(s) -> int?`, `count(s) -> int`, `repeat(n)`, `contains(s)`, `starts_with(s)`, `ends_with(s)`, `replace(old, new)`, `trim()`, `upper()`, `lower()`, `to_int() -> int?`, `to_float() -> float?` |
+| `list[T]` | `len()`, `push(v)`, `pop()`, `insert(i, v)`, `remove(i) -> T`, `reverse()`, `sort()`, `sort_by(f)`, `slice(a, b)`, `contains(v)`, `find(v) -> int?`, `count(v) -> int`, `extend(ys)`, `clear()`, `sum()` (`int` and `float`), `join(sep)` (`list[str]`); `xs + ys` is a new list |
+| `map[K, V]` | `len()`, `keys()`, `values()`, `clear()`, `contains(k)`, `get(k) -> V?`, `remove(k) -> bool` |
 | `int`, `float` | `int.to_float()`, `float.to_int()` |
 | `int`, `float` | functions `min(a, b)`, `max(a, b)`, `abs(x)`; a function or variable of yours with such a name is used instead |
 
@@ -130,6 +130,8 @@ value, and `x.to_str()` gives the same text as a `str`:
 - `<`, `<=`, `>` and `>=` on `str` compare by character code: `"Z" < "a" < "ą"`. That is not the order of a dictionary: `sort()`
   puts `Łukasz` after `Zoe`.
 - `to_float` takes what a float literal looks like, or a whole number: `"-2.5"`, `"3"`, `"1e-3"`, but not `"+1"`, `" 1"` or `".5"`.
+- `find` and `count` compare like `==`. `str.count` does not count overlaps (`"aaa".count("aa")` is 1) and panics for `""`;
+  `repeat` of 0 or a negative number gives `""`. `sum()` of an empty list is 0 and panics on overflow.
 - `list.remove(i)` takes an **index** and gives the item back; it does not look for a value as in Python.
 - `sort()` works on `int`, `float` and `str`, in place, smallest first; NaNs go last. For anything else, or another order, say
   what comes first: `people.sort_by(fn(a: Person, b: Person) -> bool: return a.age < b.age)`. Equal items keep their order. Changes that the function

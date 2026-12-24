@@ -1546,6 +1546,10 @@ impl<'a> Cx<'a> {
                 let zero = self.konst(0);
                 self.cmp(Cond::E, r, zero)
             }
+            ExprKind::Binary(_, a, b) if matches!(ty(a), Type::List(_)) => {
+                let v = self.vals(&[a, b]);
+                self.call_rt("rt_list_concat", v)
+            }
             ExprKind::Binary(op, a, b) if ty(a) == Type::Str => {
                 let v = self.vals(&[a, b]);
                 let (x, y) = (v[0], v[1]);
@@ -1777,6 +1781,12 @@ impl<'a> Cx<'a> {
                 let r = match name.as_str() {
                     "len" => self.call("rt_map_len", vec![m]),
                     "keys" => self.call("rt_map_keys", vec![m]),
+                    "values" => self.call("rt_map_values", vec![m]),
+                    "clear" => {
+                        self.push(Call(None, "rt_map_clear".into(), vec![m]));
+                        self.dec(m);
+                        return None;
+                    }
                     "remove" => self.call("rt_map_remove", vec![m, vs[1]]),
                     "get" => {
                         let slot = self.call("rt_map_slot", vec![m, vs[1]]);
@@ -1811,6 +1821,8 @@ impl<'a> Cx<'a> {
                     "slice" => self.call("rt_str_slice", vec![vs[0], vs[1], vs[2], line]),
                     "split" => self.call("rt_str_split", vec![vs[0], vs[1], line]),
                     "find" => self.call("rt_str_find", vs.clone()),
+                    "count" => self.call("rt_str_count", vec![vs[0], vs[1], line]),
+                    "repeat" => self.call("rt_str_repeat", vs.clone()),
                     "to_int" => self.call("rt_str_to_int", vs.clone()),
                     "to_float" => self.call("rt_str_to_float", vs.clone()),
                     "upper" => self.call("rt_str_upper", vs.clone()),
@@ -1910,6 +1922,26 @@ impl<'a> Cx<'a> {
                         let line = self.loc(e.line);
                         self.push(Call(None, "rt_list_insert".into(), vec![l, vs[1], vs[2], line])); // like push
                         None
+                    }
+                    "extend" => {
+                        self.push(Call(None, "rt_list_extend".into(), vec![l, vs[1]]));
+                        self.dec(vs[1]);
+                        None
+                    }
+                    "clear" => {
+                        self.push(Call(None, "rt_list_clear".into(), vec![l]));
+                        None
+                    }
+                    "sum" => {
+                        let line = self.loc(e.line);
+                        Some(self.call(if ty(e) == Type::Float { "rt_list_sum_float" } else { "rt_list_sum" }, vec![l, line]))
+                    }
+                    "find" | "count" => {
+                        let Type::List(et) = ty(recv) else { unreachable!() };
+                        let search = crate::equal::search_fn(self.prog, self.out, name, &et);
+                        let r = self.call(&search, vec![l, vs[1]]);
+                        if et.is_ref() { self.dec(vs[1]); }
+                        Some(r)
                     }
                     "reverse" => {
                         self.push(Call(None, "rt_list_reverse".into(), vec![l]));

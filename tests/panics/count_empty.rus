@@ -1,0 +1,3 @@
+# panic: cannot count an empty str
+fn main():
+    print("abc".count(""))

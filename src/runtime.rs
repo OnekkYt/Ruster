@@ -336,7 +336,7 @@ const ZOMBIE: i64 = i64::MIN + 1;
 const WEAK_ONE: i64 = 1 << 32;
 
 /// The drop fn address in p's header word `[8]` (0 for none).
-fn drop_addr(f: &mut FnBuilder, p: V) -> V {
+pub(crate) fn drop_addr(f: &mut FnBuilder, p: V) -> V {
     let (w, mask) = (load(f, p, 8), k(f, 0xffff_ffff));
     bin(f, BinOp::And, w, mask)
 }

@@ -379,16 +379,17 @@ fn main():
 | `input()`, `sys.argv[1:]` | `io.read_line()`, `os.args()` |
 | `for i in range(0, n, 2)` | `var i = 0`, `while i < n:`, and `i += 2` at the end of the body |
 | `for i, x in enumerate(xs)` | `for i in 0..xs.len():` and `let x = xs[i]` |
-| `for k, v in d.items()` | `for k in d:` and `let v = d[k]` |
+| `for k, v in d.items()`, `list(d.values())` | `for k in d:` and `let v = d[k]`, `d.values()` |
 | `d.get(k, 0)` | `if let v = d.get(k): n = v` after `var n = 0` |
 | `d[k] = d.get(k, 0) + 1` | `if k in d: d[k] += 1` and `else: d[k] = 1` |
 | `k in d`, `x not in xs`, `"a" in s`, `p == q`, `print(p)` | the same |
-| `xs.append(x)`, `xs + ys`, `del xs[i]`, `xs.remove(v)`, `del d[k]` | `xs.push(x)`, a loop with `push`, `xs.remove(i)`, `xs.remove(index_of(xs, v).unwrap())`, `d.remove(k)` |
+| `xs.append(x)`, `xs + ys`, `del xs[i]`, `xs.remove(v)`, `del d[k]` | `xs.push(x)`, `xs + ys`, `xs.remove(i)`, `xs.remove(xs.find(v).unwrap())`, `d.remove(k)` |
+| `xs += ys`, `xs.index(v)`, `sum(xs)`, `[0] * n` | `xs.extend(ys)`, `xs.find(v)` (`int?`), `xs.sum()`, a loop with `push` |
 | `sorted(xs)`, `xs.sort(reverse=True)` | `let ys = copy(xs)` and `ys.sort()`; then `ys.reverse()` |
 | `xs.sort(key=lambda p: p.age)` | `xs.sort_by(fn(a: P, b: P) -> bool: return a.age < b.age)` |
 | `[f(x) for x in xs if c]` | `let out: list[T] = []`, a loop with `out.push(...)` |
 | `s.split()`, `s.strip()`, `s.lower()`, `", ".join(xs)` | `s.split(" ")` and skip empty parts, `s.trim()`, `s.lower()`, `xs.join(", ")` |
-| `"-" * 20`, `s[::-1]`, `chr`, `ord` | a loop; no `chr` or `ord`, see below |
+| `"-" * 20`, `s[::-1]`, `chr`, `ord` | `"-".repeat(20)`, a loop; no `chr` or `ord`, see below |
 | `a if c else b` | `var x = b` then `if c: x = a` |
 | `try/except`, `raise ValueError("m")` | `match f():` with `ok`/`err`, `return error("m")` |
 | `(a, b)` as a result, `a, b = b, a` | a `struct`; `let t = a`, `a = b`, `b = t` |
@@ -416,23 +417,13 @@ input without Enter in the console.
 Small helpers to copy into a program:
 
 ```ruster
-fn index_of(xs: list[str], x: str) -> int?:
-    for i in 0..xs.len():
-        if xs[i] == x: return i
-    return none
-
 fn words(s: str) -> list[str]:                   # like Python's s.split()
     let out: list[str] = []
     for w in s.replace("\t", " ").split(" "):
         if w != "": out.push(w)
     return out
 
-fn repeat(s: str, n: int) -> str:
-    let parts: list[str] = []
-    for i in 0..n: parts.push(s)
-    return parts.join("")
-
-fn pad_left(s: str, width: int) -> str: return repeat(" ", width - s.len()) + s
+fn pad_left(s: str, width: int) -> str: return " ".repeat(width - s.len()) + s    # a negative number of times is none
 
 fn letter_number(c: str) -> int?:                # a: 0, b: 1, ...; instead of ord
     if c == "": return none                      # the empty text is found everywhere
@@ -447,8 +438,8 @@ fn money(cents: int) -> str:                     # 1005 -> 10.05
 fn mod(a: int, b: int) -> int: return (a % b + b) % b                            # like Python's % for b > 0
 
 fn main():
-    print(index_of(["a", "b"], "b").unwrap(), words(" two  words ").len(), repeat("-", 5), pad_left("42", 5))
-    # -> 1 2 -----    42
+    print(words(" two  words ").len(), pad_left("42", 5))
+    # -> 2    42
     print(letter_number("c").unwrap(), is_digit("7"), mod(-1, 5))
     # -> 2 true 4
     print(letter_number("") == none, money(1005))
@@ -848,6 +839,8 @@ Methods of `str` (positions are **byte** positions, from 0):
 | `len()` | `int` | number of bytes |
 | `slice(from, to)` | `str` | the bytes from `from` up to, not including, `to`; can cut a letter like `ż` in half; panics unless `0 <= from <= to <= len` |
 | `find(part)` | `int?` | position of the first occurrence |
+| `count(part)` | `int` | how often it occurs, without overlaps; an empty `part` panics |
+| `repeat(n)` | `str` | the text `n` times; `""` for `n` below 1 |
 | `contains(part)`, `starts_with(part)`, `ends_with(part)` | `bool` | the empty text is in every text: `"" in s` is `true` |
 | `replace(old, new)` | `str` | every occurrence; an empty `old` panics |
 | `split(sep)` | `list[str]` | always at least one part; an empty `sep` panics; there is no `split()` for words |
@@ -872,6 +865,9 @@ s.slice(4, s.len())                    # -> two,,three
 " 12".trim().to_int()                  # -> 12
 "12a".to_int()                         # -> none
 "abc".slice(2, 9)                      # -> panic: index out of bounds
+"banana".count("an")                   # -> 2
+"=".repeat(5)                          # -> =====
+"abc".count("")                        # -> panic: cannot count an empty str
 "abc".split("")                        # -> panic: empty separator
 "abc".replace("", "x")                 # -> panic: cannot replace an empty str
 "x".to_int().unwrap()                  # -> panic: unwrapped a missing value
@@ -888,26 +884,25 @@ Methods of `list[T]`:
 | `remove(i)` | `T` | removes and gives the item at **index** `i` |
 | `slice(from, to)` | `list[T]` | a new list; panics like the one of `str` |
 | `contains(v)` | `bool` | the same as `v in xs` |
+| `find(v)` | `int?` | index of the first item equal to `v` |
+| `count(v)` | `int` | how many items are equal to `v`; the number of all items is `len()` |
+| `sum()` | `T` | only `int` (panics on overflow) and `float`; 0 for an empty list |
+| `extend(ys)` | | adds all items of `ys` at the end |
+| `clear()` | | removes all items, for everyone who holds the list |
 | `join(sep)` | `str` | only for `list[str]` |
 | `reverse()` | | in place |
 | `sort()` | | in place, smallest first; only `int`, `float`, `str`; text by character code: `"Z" < "a" < "ą"` |
 | `sort_by(f)` | | in place; `f: fn(T, T) -> bool` says whether the first belongs before the second; equal items keep their order |
 
-Lists have no `find`, `count`, `sum`, `map`, `filter`, `extend` or `clear`, and `+` does not join lists. The loops for them, with `xs` and `ys` of type `list[int]`:
+`xs + ys` is a new list with the items of both; there is no `+=` for lists. There is no `map` or `filter`; the loop for them:
 
 <!-- check: body -->
 ```ruster
 let xs = [1, 2, 3, 4]
-let ys = [5, 6]
-for y in ys: xs.push(y)                  # extend
-var sum = 0
-for x in xs: sum += x                    # sum
 let even: list[int] = []
 for x in xs:                             # filter; map: push(f(x)) without the `if`
     if x % 2 == 0: even.push(x)
-print(sum, even)                         # -> 21 [2, 4, 6]
-while ys.len() > 0: ys.pop()             # clear; for a `var`, `ys = []` is enough if nobody else holds the list
-print(ys)                                # -> []
+print(xs.sum(), even)                    # -> 10 [2, 4]
 ```
 
 <!-- check: values -->
@@ -921,6 +916,12 @@ xs.pop()                               # -> 9
 xs.insert(1, 4)
 xs.slice(1, xs.len()).len()            # -> 2
 xs.contains(4)                         # -> true
+xs.extend([4, 3])
+xs + [1]                               # -> [3, 4, 5, 4, 3, 1]
+xs.find(4)                             # -> 1
+xs.find(9)                             # -> none
+xs.count(4)                            # -> 2
+xs.sum()                               # -> 19
 ["a", "b"].join(", ")                  # -> a, b
 let words = ["pear", "fig", "apple"]
 words.sort_by(fn(a: str, b: str) -> bool: return a.len() < b.len())
@@ -941,10 +942,11 @@ Methods of `map[K, V]`, besides `m[k]` (panics `key not found` if the key is mis
 | `len()` | `int` | |
 | `contains(k)` | `bool` | |
 | `get(k)` | `V?` | not on a map whose values are `T?` or `T!` |
-| `keys()` | `list[K]` | a new list in order of insertion |
+| `keys()`, `values()` | `list[K]`, `list[V]` | a new list in order of insertion |
+| `clear()` | | removes all entries |
 | `remove(k)` | `bool` | whether the key was there |
 
-There is no `values()` or `items()`: `for k in m:` and `m[k]`. `m[k] += 1` needs the key to exist.
+There is no `items()`: `for k in m:` and `m[k]`. `m[k] += 1` needs the key to exist.
 
 <!-- check: values -->
 ```ruster
@@ -954,6 +956,7 @@ stock["pen"]                           # -> 5
 stock.get("cup")                       # -> 1
 stock.get("bag")                       # -> none
 stock.keys().join(",")                 # -> pen,cup
+stock.values().sum()                   # -> 6
 stock.remove("cup")                    # -> true
 stock.remove("cup")                    # -> false
 stock.len()                            # -> 1
@@ -1224,7 +1227,7 @@ match half(4):
     ok v: hi()
     err: hi()  # error: expected a name, found `:`  # fix: err _: hi()
 let z: int  # error: expected `=`, found end of line  # fix: let z = 0
-let w = xs + xs  # error: cannot add list[int]
+print(word * 3)  # error: cannot multiply str and int (write 's.repeat(n)')  # fix: print(word.repeat(3))
 var n = 0
 let th = spawn(fn(): n += 1)  # error: spawn closure cannot capture var 'n'
 ```

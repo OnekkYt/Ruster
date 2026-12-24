@@ -20,7 +20,7 @@ const ENTRY: i64 = 24;
 pub fn add_map_runtime(m: &mut Module) {
     m.funcs.extend([
         rt_map_new(), rt_map_drop(), rt_map_hash(), rt_map_find(), rt_map_slot(), rt_map_place(),
-        rt_map_rebuild(), rt_map_insert(), rt_map_remove(), rt_map_len(), rt_map_keys(),
+        rt_map_rebuild(), rt_map_insert(), rt_map_remove(), rt_map_len(), rt_map_items("rt_map_keys", 1, 0), rt_map_items("rt_map_values", 2, 8), rt_map_clear(),
     ]);
 }
 
@@ -345,23 +345,40 @@ fn rt_map_len() -> Func {
     f.finish()
 }
 
-/// rt_map_keys(m) -> new list of the keys in insertion order (str keys inc'd).
-fn rt_map_keys() -> Func {
-    let mut f = FnBuilder::new("rt_map_keys", 1);
+/// rt_map_clear(m): m swaps its contents with a new map, which is released.
+fn rt_map_clear() -> Func {
+    let mut f = FnBuilder::new("rt_map_clear", 1);
     let m = f.param(0);
-    let (len, flags, one) = (load(&mut f, m, LEN), load(&mut f, m, FLAGS), k(&mut f, 1));
-    let is_str = bin(&mut f, BinOp::And, flags, one);
-    let l = call(&mut f, "rt_list_new", vec![len, is_str]);
+    let flags = load(&mut f, m, FLAGS);
+    let empty = call(&mut f, "rt_map_new", vec![flags]);
+    for off in [LEN, USED, ENTRIES, INDEX, CAP] {
+        let (a, b) = (load(&mut f, m, off), load(&mut f, empty, off));
+        f.push(Store(m, off, b));
+        f.push(Store(empty, off, a));
+    }
+    f.push(Call(None, "rt_dec".into(), vec![empty]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_map_keys(m) -> new list of the keys in insertion order, rt_map_values(m) of the values (refs inc'd): the word at
+/// `at` of each entry; `bit` of the flags says whether they are refs.
+fn rt_map_items(name: &str, bit: i64, at: i32) -> Func {
+    let mut f = FnBuilder::new(name, 1);
+    let m = f.param(0);
+    let (len, flags, bit) = (load(&mut f, m, LEN), load(&mut f, m, FLAGS), k(&mut f, bit));
+    let refs = bin(&mut f, BinOp::And, flags, bit);
+    let l = call(&mut f, "rt_list_new", vec![len, refs]);
     let (ents, used) = (load(&mut f, m, ENTRIES), load(&mut f, m, USED));
     each_live(&mut f, ents, used, |f, e| {
         let (inc, push) = (f.block(), f.block());
-        let key = load(f, e, 0);
-        f.push(Branch(is_str, inc, push));
+        let v = load(f, e, at);
+        f.push(Branch(refs, inc, push));
         f.switch_to(inc);
-        f.push(Call(None, "rt_inc".into(), vec![key]));
+        f.push(Call(None, "rt_inc".into(), vec![v]));
         f.push(Jump(push));
         f.switch_to(push);
-        f.push(Call(None, "rt_list_push".into(), vec![l, key]));
+        f.push(Call(None, "rt_list_push".into(), vec![l, v]));
     });
     f.push(Ret(Some(l)));
     f.finish()

@@ -216,7 +216,7 @@ Runtime functions are IR built by Rust code with `ir.rs::FnBuilder`. You choose 
 | `str_new(f, len)`, `bytes(f, s)` | a new `str` of that length to be filled, the address of its bytes |
 | `fs.rs::result` | a new `ok`, `err` or `some` object |
 
-A complete one, with everything typical in it (`"ab".repeat(3)`):
+A complete one, with everything typical in it (`"ab".repeat(3)`; the real one in `everyday.rs` gives `""` for a negative `n` instead of the panic shown here):
 
 ```rust
 /// rt_str_repeat(s, n, line) -> new str: s, n times; a negative `n` panics.

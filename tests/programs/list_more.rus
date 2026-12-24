@@ -1,0 +1,103 @@
+struct P:
+    name: str
+    tags: list[str]
+
+struct Node:
+    kids: list[Node]
+
+enum Shape:
+    Dot
+    Circle(r: int)
+
+fn numbers(log: list[str], what: str) -> list[int]:
+    log.push(what)
+    return [1, 2]
+
+fn shared(xs: list[list[int]]) -> int:
+    xs[0].push(9)
+    return xs.len()
+
+fn main():
+    # extend
+    let xs = [1, 2, 3]
+    xs.extend([4])
+    xs.extend(xs)
+    let none_yet: list[int] = []
+    xs.extend(none_yet)
+    none_yet.extend(none_yet)
+    print(xs, none_yet)
+    let words = ["a", "b" + "c"]
+    words.extend(words)
+    words.extend(words + words)
+    words[0] = "changed"
+    print(words)
+
+    # + makes a new list, whose items are shared as in every list
+    let a = [[1], [2]]
+    let b = a + [[3]] + a
+    b.push([4])
+    print(shared(b), a, b, a + [] == a, [] + a == a, (a + a).len())
+    let log: list[str] = []
+    print(numbers(log, "x") + numbers(log, "y"), log)
+    let fs = [fn() -> int: return 1] + [fn() -> int: return 2]
+    let f = fs[1]
+    print(f())
+    let maybe: list[int?] = [1, none]
+    print(maybe + [none, 2])
+
+    # clear
+    let kept = words
+    words.clear()
+    words.clear()
+    print(words, kept.len())
+    words.push("again")
+    print(kept)
+    for x in xs:
+        print(x)
+        if x == 2: xs.clear()
+    print(xs)
+    let n = Node(kids: [])
+    n.kids.push(n)
+    n.kids.clear()
+
+    # find and count look at the content
+    let ps = [P(name: "x", tags: ["1"]), P(name: "y", tags: []), P(name: "x", tags: ["1"])]
+    print(ps.find(P(name: "y", tags: [])), ps.count(P(name: "x", tags: ["1"])), ps.find(P(name: "z", tags: [])))
+    print([3, 5, 5].find(5), [3, 5, 5].count(5), [3].find(4), none_yet.count(1), none_yet.find(1).to_str())
+    print(["ab", "c"].find("a" + "b"), ["ab", "c", "ab"].count("ab"), [true, false, true].count(true), [true].find(false))
+    let zero = 0.0
+    let nan = zero / zero
+    print([1.5, nan, -0.0, 0.0].find(0.0), [nan, 0.0, -0.0].count(0.0), [nan].count(nan), [1.5, 2.5].find(2.5))
+    print([Shape.Dot, Shape.Circle(r: 1)].find(Shape.Circle(r: 1)), maybe.count(none), maybe.find(none), [[1], [2], [1]].count([1]))
+    match [7, 8].find(8):
+        some i: print("at", i)
+        none: print("nowhere")
+
+    # sum
+    print([1, 2, 3].sum(), none_yet.sum(), [0.1, 0.2, 0.3].sum(), [1.5].sum())
+    let no_floats: list[float] = []
+    print(no_floats.sum(), [9223372036854775807, -1, 1].sum())
+
+    # map: values, clear
+    let m = {"b": [1], "a": [2, 3]}
+    let vs = m.values()
+    vs[0].push(7)
+    m.remove("b")
+    m["c"] = [4]
+    print(m.values(), vs, m)
+    m.clear()
+    m.clear()
+    print(m, m.len(), m.keys(), m.values(), "a" in m)
+    for i in 0..50: m[i.to_str()] = [i]
+    print(m.len(), m["49"])
+    let ages = {3: 1.5, 1: 2.5}
+    print(ages.values().sum())
+    for k in ages:
+        ages.clear()
+        ages[k] = 1.0
+    print(ages.len())
+
+    # str: repeat, count
+    print("ab".repeat(3) + "|" + "-".repeat(1) + "|" + "x".repeat(0) + "|" + "x".repeat(-5) + "|" + "".repeat(1000000) + "|")
+    print("ż".repeat(20).len(), "0123456789".repeat(100000).len())
+    print("aaaa".count("aa"), "one two".count("o"), "".count("x"), "abc".count("abcd"), "żółw żółw".count("żółw"))

@@ -4726,3 +4726,38 @@ fn math_names() {
     let own = ("math.rus", "fn sin(x: int) -> str:\n    return \"mine\"\n");
     assert_eq!(project_output("ownmath", "main.rus", &[("main.rus", "use math\n\nfn main():\n    print(math.sin(1))\n"), own]).as_deref(), Ok("mine\n"));
 }
+
+/// The list, map and str methods of milestone 10: habits of other languages get the way to write it here, and no fix
+/// changes the meaning.
+#[test]
+fn new_methods_and_habits() {
+    for (body, want) in [
+        ("print([1].index(1))", "3:11: error: no method 'index' on list[int] (did you mean 'find'?)"),
+        ("print([1].concat([2]))", "3:11: error: no method 'concat' on list[int] (write 'xs + ys' for a new list, or 'xs.extend(ys)')"),
+        ("print([1].count())", "3:11: error: expected 1 argument, found 0 (write 'x.len()' for the length)"),
+        ("print(\"a\".count())", "3:11: error: expected 1 argument, found 0 (write 'x.len()' for the length)"),
+        ("print(sum([1]))", "3:11: error: unknown function 'sum' (write 'xs.sum()')"),
+        ("print(\"ab\" * 3)", "3:11: error: cannot multiply str and int (write 's.repeat(n)')"),
+        ("print([0] * 3)", "3:11: error: cannot multiply list[int] and int (write a loop with 'push')"),
+        ("var xs = [1]\n    xs += [2]", "4:5: error: cannot apply compound assignment to list[int] (write 'xs.extend(ys)')"),
+        ("for k in {1: 2}.items(): print(k)", "3:14: error: no method 'items' on map[int, int] (write 'for k in m:' and 'm[k]')"),
+        ("print([1].is_empty())", "3:11: error: no method 'is_empty' on list[int] (write 'x.len() == 0')"),
+        ("[1].clean()", "3:5: error: no method 'clean' on list[int] (did you mean 'clear'?)"),
+        ("print([\"a\"].sum())", "3:11: error: cannot sum list[str]"),
+        ("print([1] + [\"a\"])", "3:18: error: expected int, found str"),
+        ("print([1] + 2)", "3:17: error: expected list[int], found int"),
+        ("print({1: 2} + {1: 2})", "3:11: error: cannot add map[int, int]"),
+        ("print([error(\"x\")].find(error(\"x\")))", "3:11: error: cannot search list[error]"),
+        ("print({1: 2}.sum())", "3:11: error: no method 'sum' on map[int, int]"),
+        ("[1].extend(2)", "3:16: error: expected list[int], found int"),
+    ] {
+        for head in ["# plain", "use autofix"] {
+            let src = format!("{head}\nfn main():\n    {body}\n");
+            let (code, err, _) = build_files("habits", &[("main.rus", &src)]);
+            assert!(code == 1 && err.ends_with(&format!("main.rus:{want}\n")), "{body}: {err}");
+        }
+    }
+    let src = "use autofix\n\nfn main():\n    let xs = [1]\n    xs.addAll([2])\n    xs.push_all([3])\n    xs.extned([4])\n    let m = {1: 2}\n    print(xs, m.valeus(), m.count(), m.size())\n";
+    let (code, err, _) = build_files("habits2", &[("main.rus", src)]);
+    assert_eq!((code, err.matches("fixed '").count()), (0, 6), "{err}");
+}

@@ -498,17 +498,18 @@ pub const NUMBER_FNS: &[(&str, usize)] = &[("min", 2), ("max", 2), ("abs", 1)];
 fn methods(t: &Type) -> Vec<&'static str> {
     let mut all = match t {
         Type::List(e) => {
-            let mut v = vec!["len", "pop", "push", "slice", "insert", "remove", "reverse", "sort_by"];
+            let mut v = vec!["len", "pop", "push", "slice", "insert", "remove", "reverse", "sort_by", "extend", "clear", "find", "count"];
+            if matches!(**e, Type::Int | Type::Float) { v.push("sum"); }
             if matches!(**e, Type::Int | Type::Float | Type::Str) { v.push("sort"); }
             v.push("contains");
             if **e == Type::Str { v.push("join"); }
             v
         }
-        Type::Str => vec!["len", "slice", "contains", "find", "to_int", "to_float", "split", "upper", "lower", "trim", "replace", "starts_with", "ends_with"],
+        Type::Str => vec!["len", "slice", "contains", "find", "to_int", "to_float", "split", "upper", "lower", "trim", "replace", "starts_with", "ends_with", "repeat", "count"],
         Type::Int => vec!["to_float"],
         Type::Float => vec!["to_int"],
-        Type::Map(_, v) if matches!(**v, Type::Option(_) | Type::Result(_)) => vec!["len", "keys", "contains", "remove"],
-        Type::Map(..) => vec!["len", "keys", "contains", "remove", "get"],
+        Type::Map(_, v) if matches!(**v, Type::Option(_) | Type::Result(_)) => vec!["len", "keys", "values", "contains", "remove", "clear"],
+        Type::Map(..) => vec!["len", "keys", "values", "contains", "remove", "clear", "get"],
         Type::Ui(k) => crate::ui::METHODS.iter().copied().filter(|m| crate::ui::method(*k, m).is_some()).collect(),
         Type::Channel(_) => vec!["send", "recv", "try_recv", "close"],
         Type::Thread => vec!["join"],
@@ -890,6 +891,9 @@ impl<'a> C<'a> {
                     Some(BinOp::Add) if matches!(tt, Type::Int | Type::Float | Type::Str) => {}
                     Some(BinOp::Sub | BinOp::Mul | BinOp::Div) if matches!(tt, Type::Int | Type::Float) => {}
                     Some(BinOp::Rem) if tt == Type::Int => {}
+                    Some(BinOp::Add) if matches!(tt, Type::List(_)) => {
+                        return err(s.line, s.col, format!("cannot apply compound assignment to {} (write 'xs.extend(ys)')", self.show(&tt)));
+                    }
                     _ => return err(s.line, s.col, format!("cannot apply compound assignment to {}", self.show(&tt))),
                 }
             }
@@ -1142,7 +1146,8 @@ impl<'a> C<'a> {
             ExprKind::Binary(op, a, b) => {
                 // `none == x`: the other side tells the type of these
                 let bare = matches!(&a.kind, ExprKind::None) || matches!(&a.kind, ExprKind::List(v) if v.is_empty()) || matches!(&a.kind, ExprKind::MapLit(v) if v.is_empty());
-                let (ta, tb) = if bare && matches!(op, BinOp::Eq | BinOp::Ne) {
+                let list = matches!(a.kind, ExprKind::List(_));
+                let (ta, tb) = if bare && (matches!(op, BinOp::Eq | BinOp::Ne) || (list && *op == BinOp::Add)) {
                     let tb = self.expr(b, None)?;
                     (self.expr(a, Some(&tb))?, tb)
                 } else {
@@ -1150,6 +1155,10 @@ impl<'a> C<'a> {
                     let tb = self.expr(b, Some(&ta))?;
                     (ta, tb)
                 };
+                if (op, &tb) == (&BinOp::Mul, &Type::Int) && matches!(ta, Type::Str | Type::List(_)) {
+                    let how = if ta == Type::Str { "'s.repeat(n)'" } else { "a loop with 'push'" };
+                    return err(l, c, format!("cannot multiply {} and int (write {how})", self.show(&ta)));
+                }
                 let opt = matches!(ta, Type::Option(_)) || matches!(tb, Type::Option(_));
                 if ta != tb && (opt || matches!((&ta, &tb), (Type::Int, Type::Float) | (Type::Float, Type::Int))) {
                     let verb = match op {
@@ -1164,7 +1173,7 @@ impl<'a> C<'a> {
                 }
                 self.want(&ta, &tb, b.line, b.col)?;
                 match op {
-                    BinOp::Add if matches!(ta, Type::Int | Type::Float | Type::Str) => ta,
+                    BinOp::Add if matches!(ta, Type::Int | Type::Float | Type::Str | Type::List(_)) => ta,
                     BinOp::Add => return err(l, c, format!("cannot add {}", self.show(&ta))),
                     BinOp::Sub | BinOp::Mul | BinOp::Div if ta == Type::Float => ta,
                     BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
@@ -1376,6 +1385,21 @@ impl<'a> C<'a> {
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
                     (Type::Str, "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; Type::Str }
+                    (Type::List(_) | Type::Str, "count") if args.is_empty() => {
+                        return err(l, c, format!("{} (write 'x.len()' for the length)", arg_count(1, 0)));
+                    }
+                    (Type::List(_), "find" | "count") => {
+                        let [x] = args.as_slice() else { return err(l, c, arg_count(1, args.len())) };
+                        self.searched(&tr, x, l, c)?;
+                        if m == "count" { Type::Int } else { Type::Option(Box::new(Type::Int)) }
+                    }
+                    (Type::List(_), "extend") => { self.args(&[tr.clone()], args, l, c)?; Type::Void }
+                    (Type::List(_) | Type::Map(..), "clear") => { self.args(&[], args, l, c)?; Type::Void }
+                    (Type::List(t), "sum") if matches!(**t, Type::Int | Type::Float) => { self.args(&[], args, l, c)?; (**t).clone() }
+                    (Type::List(_), "sum") => return err(l, c, format!("cannot sum {}", self.show(&tr))),
+                    (Type::Str, "count") => { self.args(&[Type::Str], args, l, c)?; Type::Int }
+                    (Type::Str, "repeat") => { self.args(&[Type::Int], args, l, c)?; Type::Str }
+                    (Type::Map(_, v), "values") => { self.args(&[], args, l, c)?; Type::List(v.clone()) }
                     (Type::Str, "find") => { self.args(&[Type::Str], args, l, c)?; Type::Option(Box::new(Type::Int)) }
                     (Type::Str, "to_int") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Int)) }
                     (Type::Str, "to_float") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Float)) }
@@ -1431,7 +1455,8 @@ impl<'a> C<'a> {
                         if !["to_s", "str"].contains(&m) && autofix::distance(m, "to_str") > 1 && autofix::distance(m, "to_string") > 2 {
                             self.edit.borrow_mut().take_if(|e| e.to == "to_str");
                         }
-                        return r;
+                        let hint = autofix::METHOD_HINTS.iter().find(|(n, _)| *n == m && matches!(tr, Type::List(_) | Type::Map(..) | Type::Str));
+                        return r.map_err(|e| CompileError { msg: e.msg + &hint.map_or(String::new(), |(_, h)| format!(" (write {h})")), ..e });
                     }
                 }
             }

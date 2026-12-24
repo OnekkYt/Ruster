@@ -8,7 +8,7 @@
 use crate::ast::Program;
 use crate::ir::{BinOp, BlockId, Cond, FCond, FnBuilder, Func, Inst::*, Module, V};
 use crate::lower::{payload_off, Out};
-use crate::runtime::{bin, call, cmp, count_loop, elem_at, k, load};
+use crate::runtime::{bin, call, cmp, count_loop, data, elem_at, fcmp, k, load, ret_int_opt};
 use crate::types::{resolve, Type};
 
 /// The types of what `==` compares inside a value of type `t`: `None` for the target of a weak field.
@@ -72,6 +72,41 @@ pub(crate) fn has_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     f.push(Ret(Some(zero)));
     f.switch_to(found);
     f.push(Ret(Some(one)));
+    out.funcs.push(f.finish());
+    name
+}
+
+/// Name of `find#<t>(l, x) -> int?` or `count#<t>(l, x) -> int` (generated on first use): the index of the first element of
+/// `l` that equals `x`, or how many do.
+pub(crate) fn search_fn(prog: &Program, out: &mut Out, what: &str, t: &Type) -> String {
+    let name = format!("{what}#{t:?}");
+    if !out.made.insert(name.clone()) { return name; }
+    let mut f = FnBuilder::new(&name, 2);
+    let (l, x, total, at, one) = (f.param(0), f.param(1), k(&mut f, 0), f.vreg(), k(&mut f, 1));
+    let (n, found) = (load(&mut f, l, 16), f.block());
+    count_loop(&mut f, n, 1, |f, i| {
+        let e = elem_at(f, l, i);
+        let e = load(f, e, 0);
+        let same = match t {
+            Type::Int | Type::Bool => cmp(f, Cond::E, e, x),
+            Type::Float => fcmp(f, FCond::Eq, e, x),
+            Type::Str => call(f, "rt_str_eq", vec![e, x]),
+            t => equal(f, prog, out, t, e, x),
+        };
+        if what == "count" { return f.push(Bin(BinOp::Add, total, total, same)); }
+        let next = f.block();
+        f.push(Copy(at, i));
+        f.push(Branch(same, found, next));
+        f.switch_to(next);
+    });
+    if what == "count" {
+        f.push(Ret(Some(total)));
+    } else {
+        let none = data(&mut f, "opt_none");
+        f.push(Ret(Some(none)));
+        f.switch_to(found);
+        ret_int_opt(&mut f, at, one);
+    }
     out.funcs.push(f.finish());
     name
 }

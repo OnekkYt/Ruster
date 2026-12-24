@@ -1,6 +1,6 @@
 //! Runtime of the everyday `str` and `list` methods: changing case, trimming, replacing, comparing, text to float, sorting.
 use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{bin, call, cmp, count_loop, data, elem_addr, elem_at, fcmp, k, load, lp, panic_if, pow10, ret_int_opt, str_new};
+use crate::runtime::{bin, bytes, call, cmp, count_loop, data, drop_addr, elem_addr, elem_at, fcmp, k, load, lp, panic_if, pow10, ret_int_opt, str_new};
 use crate::x86::Cond;
 
 /// Letters of U+0000..U+017F as `rt_str_upper` / `rt_str_lower` map them, one u32 each; a letter whose other form is
@@ -560,7 +560,131 @@ fn rt_float_nearest() -> Func {
     f.finish()
 }
 
+/// rt_str_repeat(s, n) -> new str: s n times, "" for n < 1.
+fn rt_str_repeat() -> Func {
+    let mut f = FnBuilder::new("rt_str_repeat", 2);
+    let (s, n, zero, size) = (f.param(0), f.param(1), k(&mut f, 0), f.vreg());
+    let len = load(&mut f, s, 16);
+    let (none, some, large, go) = (f.block(), f.block(), f.block(), f.block());
+    let c = cmp(&mut f, Cond::L, n, zero);
+    f.push(Branch(c, none, some));
+    f.switch_to(none);
+    f.push(Copy(n, zero));
+    f.push(Jump(some));
+    f.switch_to(some);
+    f.push(MulO(size, len, n, large));
+    let max = k(&mut f, 1 << 60);
+    let c = cmp(&mut f, Cond::G, size, max);
+    f.push(Branch(c, large, go));
+    f.switch_to(large);
+    f.push(Call(None, "rt_oom".into(), vec![]));
+    f.push(Jump(large)); // rt_oom never returns
+    f.switch_to(go);
+    let r = str_new(&mut f, size);
+    let (from, to) = (bytes(&mut f, s), bytes(&mut f, r));
+    count_loop(&mut f, n, 1, |f, _| {
+        f.push(Call(None, "rt_memcpy".into(), vec![to, from, len]));
+        f.push(Bin(BinOp::Add, to, to, len));
+    });
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_str_count(s, t, line) -> how often t is in s, without overlaps; an empty t panics.
+fn rt_str_count() -> Func {
+    let mut f = FnBuilder::new("rt_str_count", 3);
+    let (s, t, line) = (f.param(0), f.param(1), f.param(2));
+    let (len, zero, one, n, at) = (load(&mut f, t, 16), k(&mut f, 0), k(&mut f, 1), k(&mut f, 0), k(&mut f, 0));
+    let empty = cmp(&mut f, Cond::E, len, zero);
+    panic_if(&mut f, empty, "msg_count_empty", line);
+    let (head, hit, done) = (f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let i = call(&mut f, "rt_str_find_from", vec![s, t, at]);
+    let c = cmp(&mut f, Cond::Ge, i, zero);
+    f.push(Branch(c, hit, done));
+    f.switch_to(hit);
+    f.push(Bin(BinOp::Add, n, n, one));
+    f.push(Bin(BinOp::Add, at, i, len));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Ret(Some(n)));
+    f.finish()
+}
+
 // ---- lists ----
+
+/// Whether the elements of list l are refs: its drop function tells.
+fn has_refs(f: &mut FnBuilder, l: V) -> V {
+    let (drop, refs) = (drop_addr(f, l), f.vreg());
+    f.push(AddrFunc(refs, "rt_list_drop_refs".into()));
+    cmp(f, Cond::E, drop, refs)
+}
+
+/// rt_list_extend(l, from): the elements that `from` has now are added to l, which may be the same list.
+fn rt_list_extend() -> Func {
+    let mut f = FnBuilder::new("rt_list_extend", 2);
+    let (l, from) = (f.param(0), f.param(1));
+    let (n, refs) = (load(&mut f, from, 16), has_refs(&mut f, l));
+    count_loop(&mut f, n, 1, |f, i| {
+        let (inc, push, p) = (f.block(), f.block(), elem_at(f, from, i)); // `push` may move the elements
+        let e = load(f, p, 0);
+        f.push(Branch(refs, inc, push));
+        f.switch_to(inc);
+        f.push(Call(None, "rt_inc".into(), vec![e]));
+        f.push(Jump(push));
+        f.switch_to(push);
+        f.push(Call(None, "rt_list_push".into(), vec![l, e]));
+    });
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_list_concat(a, b) -> new list of the elements of both.
+fn rt_list_concat() -> Func {
+    let mut f = FnBuilder::new("rt_list_concat", 2);
+    let (a, b) = (f.param(0), f.param(1));
+    let (la, lb, refs) = (load(&mut f, a, 16), load(&mut f, b, 16), has_refs(&mut f, a));
+    let n = bin(&mut f, BinOp::Add, la, lb);
+    let r = call(&mut f, "rt_list_new", vec![n, refs]);
+    for l in [a, b] { f.push(Call(None, "rt_list_extend".into(), vec![r, l])); }
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_list_clear(l): l swaps its contents with a new list, which is released.
+fn rt_list_clear() -> Func {
+    let mut f = FnBuilder::new("rt_list_clear", 1);
+    let (l, zero) = (f.param(0), k(&mut f, 0));
+    let refs = has_refs(&mut f, l);
+    let empty = call(&mut f, "rt_list_new", vec![zero, refs]);
+    for off in [16, 24, 32] {
+        let (a, b) = (load(&mut f, l, off), load(&mut f, empty, off));
+        f.push(Store(l, off, b));
+        f.push(Store(empty, off, a));
+    }
+    f.push(Call(None, "rt_dec".into(), vec![empty]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_list_sum(l, line) -> int, panics on overflow; rt_list_sum_float(l, line) -> float. 0 for an empty list.
+fn rt_list_sum(name: &str, float: bool) -> Func {
+    let mut f = FnBuilder::new(name, 2);
+    let (l, line, sum, over) = (f.param(0), f.param(1), k(&mut f, 0), f.block());
+    let n = load(&mut f, l, 16);
+    count_loop(&mut f, n, 1, |f, i| {
+        let p = elem_at(f, l, i);
+        let e = load(f, p, 0);
+        f.push(if float { FBin(FOp::Add, sum, sum, e) } else { AddO(sum, sum, e, over) });
+    });
+    f.push(Ret(Some(sum)));
+    f.switch_to(over);
+    let one = k(&mut f, 1);
+    panic_if(&mut f, one, "msg_overflow", line);
+    f.push(Ret(None));
+    f.finish()
+}
 
 /// rt_list_insert(l, i, v, line): v moves in before element i, or at the end if i = len.
 fn rt_list_insert() -> Func {
@@ -742,6 +866,7 @@ pub fn add_everyday_runtime(m: &mut Module) {
         str_case("rt_str_upper", "case_upper"), str_case("rt_str_lower", "case_lower"), rt_str_trim(), rt_str_replace(),
         rt_str_has_at(), rt_str_cmp(), rt_str_byte(), rt_str_to_float(), rt_float_nearest(), rt_dec_double(), rt_dec_halve(), rt_dec_whole(),
         rt_list_insert(), rt_list_remove(), rt_list_reverse(), rt_list_sort(),
+        rt_str_repeat(), rt_str_count(), rt_list_extend(), rt_list_concat(), rt_list_clear(), rt_list_sum("rt_list_sum", false), rt_list_sum("rt_list_sum_float", true),
     ]);
     m.funcs.extend(before_fns());
 }
@@ -754,6 +879,7 @@ pub fn add_rodata(m: &mut Module) {
     add("rt_str_upper", "case_upper", || case_table(true));
     add("rt_str_lower", "case_lower", || case_table(false));
     add("rt_str_replace", "msg_replace_empty", || lp(b"cannot replace an empty str"));
+    add("rt_str_count", "msg_count_empty", || lp(b"cannot count an empty str"));
     add("rt_show_open", "show_dots", || crate::fs::str_object("..."));
     add("rt_fs_list", "fs_msg_notdir", || crate::fs::str_object(": not a directory"));
     add("rt_fs_fail_dir", "fs_msg_no_folder", || crate::fs::str_object(": not a directory"));
