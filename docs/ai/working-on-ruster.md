@@ -4,7 +4,7 @@ For an AI that changes this repository. Read `instructions-ai.md` first: it is s
 "rule 12" instead of repeating them. This guide explains how the compiler works, how to add things, how to test and how to find bugs. To *write* Ruster programs, read
 `docs/ai/writing-ruster.md`, which is also the most exact description of the language.
 
-`lower.rs::val` means the item `val` in `src/lower.rs`. A test (`run.rs::named_code_exists`) checks that every such name exists. Commands and outputs below were run; addresses
+`lower.rs::val` means the item `val` in `src/lower.rs`. A test (`run.rs::named_code_exists`) checks that every such name exists. Commands and outputs below were run (not those of the Windows pack); addresses
 will differ.
 
 Contents: 1 pipeline · 2 the IR · 3 memory layouts · 4 ownership · 5 calls and registers · 6 writing runtime functions · 7 optimizer · 8 operating system layer · 9 windows (ui) ·
