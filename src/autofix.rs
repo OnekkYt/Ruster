@@ -74,6 +74,9 @@ pub const CALL_HINTS: &[(&str, &str)] = &[
     ("int", "'x.to_int()'"),
     ("input", "'io.read_line()', with 'use io' at the top"),
     ("range", "'for i in 0..n'"),
+    ("float", "'x.to_float()'"),
+    ("sorted", "'xs.sort()', which sorts the list itself"),
+    ("reversed", "'xs.reverse()', which turns the list itself around"),
 ];
 
 pub const TYPE_ALIASES: &[(&str, &str)] = &[
@@ -134,14 +137,32 @@ pub const METHOD_ALIASES: &[(&str, &str)] = &[
     ("parse_int", "to_int"),
     ("to_i", "to_int"),
     ("to_f", "to_float"),
+    ("parse_float", "to_float"),
+    ("strip", "trim"),
+    ("startswith", "starts_with"),
+    ("startsWith", "starts_with"),
+    ("has_prefix", "starts_with"),
+    ("endswith", "ends_with"),
+    ("endsWith", "ends_with"),
+    ("has_suffix", "ends_with"),
+    ("to_upper", "upper"),
+    ("toUpperCase", "upper"),
+    ("uppercase", "upper"),
+    ("to_lower", "lower"),
+    ("toLowerCase", "lower"),
+    ("lowercase", "lower"),
+    ("replace_all", "replace"),
+    ("replaceAll", "replace"),
 ];
 
 /// Words that have a meaning of their own in other languages (`a xor b`, `xs.top()`, `eprintln(x)`; `substr` takes a
-/// length, not an end), and undeclared functions that look like `print`: what they are close to is never a fix.
+/// length, not an end; `sorted` makes a new list, `lstrip` trims one end, `isupper` asks), and undeclared functions that
+/// look like `print`: what they are close to is never a fix.
 const OTHER_MEANING: &[&str] = &[
     "xor", "nor", "nand", "band", "bor", "bnot", // operators
     "splice", "substr", "Substring", "top", "rfind", "clone", "cloned", "closed", "check", "weight", "right", "set", // methods
-    "eprint", "eprintln", "sprint", "sprintf", "perror", "paint", "point", "front", "prime", "min", "max", "sum", // functions
+    "sorted", "reversed", "reserve", "lstrip", "rstrip", "ltrim", "rtrim", "isupper", "islower", // methods
+    "eprint", "eprintln", "sprint", "sprintf", "perror", "paint", "point", "front", "prime", "min", "max", "abs", "sum", // functions
     "catch", "retry", // statements
 ];
 

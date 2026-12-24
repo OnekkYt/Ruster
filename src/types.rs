@@ -1335,7 +1335,12 @@ impl<'a> C<'a> {
                     (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => {
                         let (pool, msg) = (plain(methods(&tr)), format!("no method '{}' on {}", name, self.show(&tr)));
-                        return self.unknown(addr(name), name, pool, autofix::METHOD_ALIASES, (l, c, Place::Member), msg);
+                        let r = self.unknown(addr(name), name, pool, autofix::METHOD_ALIASES, (l, c, Place::Member), msg);
+                        // `xs.delete(3)` may mean the element 3, not the one at index 3: only a typo of `remove` itself is fixed.
+                        if matches!(tr, Type::List(_)) && autofix::distance(m, "remove") > 2 {
+                            self.edit.borrow_mut().take_if(|e| e.to == "remove");
+                        }
+                        return r;
                     }
                 }
             }

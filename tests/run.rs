@@ -3626,3 +3626,61 @@ fn printed_values_of_many_threads_stay_on_their_line() {
     want.sort();
     assert_eq!(got, want);
 }
+
+/// New everyday names: offered where they fit, fixed only when the word means the same.
+#[test]
+fn everyday_names_in_the_typo_fixer() {
+    // (statement, error without autofix, word -> fix or "" if it stays an error with autofix)
+    for (body, want, to) in [
+        ("print(mni(1, 2))", "3:11: error: unknown function 'mni' (did you mean 'min'?)", "min"),
+        ("print(asb(-1))", "3:11: error: unknown function 'asb' (did you mean 'abs'?)", "abs"),
+        // functions you may have forgotten to write
+        ("print(mid(1, 2))", "3:11: error: unknown function 'mid' (did you mean 'min'?)", ""),
+        ("print(tax(1, 2))", "3:11: error: unknown function 'tax' (did you mean 'max'?)", ""),
+        ("print(fabs(1.5))", "3:11: error: unknown function 'fabs' (did you mean 'abs'?)", ""),
+        ("print(mx(1))", "3:11: error: unknown function 'mx'", ""), // not with one value
+        ("let mins = 5\n    print(min)", "4:11: error: unknown name 'min' (did you mean 'mins'?)", ""),
+        // aliases with the same meaning
+        ("print(\" a \".strip())", "3:11: error: no method 'strip' on str (did you mean 'trim'?)", "trim"),
+        ("print(\"a\".startswith(\"a\"))", "3:11: error: no method 'startswith' on str (did you mean 'starts_with'?)", "starts_with"),
+        ("print(\"a\".endsWith(\"a\"))", "3:11: error: no method 'endsWith' on str (did you mean 'ends_with'?)", "ends_with"),
+        ("print(\"a\".toUpperCase())", "3:11: error: no method 'toUpperCase' on str (did you mean 'upper'?)", "upper"),
+        ("print(\"a\".to_lower())", "3:11: error: no method 'to_lower' on str (did you mean 'lower'?)", "lower"),
+        ("print(\"a\".replaceAll(\"a\", \"b\"))", "3:11: error: no method 'replaceAll' on str (did you mean 'replace'?)", "replace"),
+        ("print(\"1\".to_f().unwrap())", "3:11: error: no method 'to_f' on str (did you mean 'to_float'?)", "to_float"),
+        ("print(\"1\".parse_float().unwrap())", "3:11: error: no method 'parse_float' on str (did you mean 'to_float'?)", "to_float"),
+        ("let xs = [2, 1]\n    xs.srot()", "4:5: error: no method 'srot' on list[int] (did you mean 'sort'?)", "sort"),
+        ("let xs = [2, 1]\n    xs.revers()", "4:5: error: no method 'revers' on list[int] (did you mean 'reverse'?)", "reverse"),
+        ("let xs = [2, 1]\n    xs.isnert(0, 3)", "4:5: error: no method 'isnert' on list[int] (did you mean 'insert'?)", "insert"),
+        ("let xs = [2, 1]\n    xs.remvoe(0)", "4:5: error: no method 'remvoe' on list[int] (did you mean 'remove'?)", "remove"),
+        ("let m = {1: 2}\n    m.delete(1)", "4:5: error: no method 'delete' on map[int, int] (did you mean 'remove'?)", "remove"),
+        // near, but something else: one end only, a question, a new list, room for more, by value
+        ("print(\" a \".lstrip())", "3:11: error: no method 'lstrip' on str (did you mean 'trim'?)", ""),
+        ("print(\" a \".rtrim())", "3:11: error: no method 'rtrim' on str (did you mean 'trim'?)", ""),
+        ("print(\"a\".isupper())", "3:11: error: no method 'isupper' on str (did you mean 'upper'?)", ""),
+        ("print(\"a\".islower())", "3:11: error: no method 'islower' on str (did you mean 'lower'?)", ""),
+        ("let xs = [2, 1]\n    xs.sorted()", "4:5: error: no method 'sorted' on list[int] (did you mean 'sort'?)", ""),
+        ("let xs = [2, 1]\n    xs.reversed()", "4:5: error: no method 'reversed' on list[int] (did you mean 'reverse'?)", ""),
+        ("let xs = [2, 1]\n    xs.reserve()", "4:5: error: no method 'reserve' on list[int] (did you mean 'reverse'?)", ""),
+        ("let xs = [2, 1]\n    xs.delete(1)", "4:5: error: no method 'delete' on list[int] (did you mean 'remove'?)", ""),
+        ("let xs = [2, 1]\n    xs.del(1)", "4:5: error: no method 'del' on list[int] (did you mean 'remove'?)", ""),
+        // functions of Python that are methods here
+        ("print(float(\"1\"))", "3:11: error: unknown function 'float' (write 'x.to_float()')", ""),
+        ("let xs = sorted([2, 1])", "3:14: error: unknown function 'sorted' (write 'xs.sort()', which sorts the list itself)", ""),
+        ("let xs = reversed([2, 1])", "3:14: error: unknown function 'reversed' (write 'xs.reverse()', which turns the list itself around)", ""),
+    ] {
+        let build = |head: &str| build_files("everyday", &[("main.rus", &format!("{head}\nfn main():\n    {body}\n"))]);
+        let (code, err, _) = build("# plain");
+        assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{body}");
+        let (code, err, _) = build("use autofix");
+        if to.is_empty() {
+            assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{body}");
+        } else {
+            assert!(code == 0 && err.ends_with(&format!("' -> '{to}'\n")) && err.lines().count() == 1, "{body}: {err}");
+        }
+    }
+    // a function of the program keeps its name, and a typo of it is no typo of a built-in one
+    let src = "use autofix\nfn mix(a: int, b: int) -> int:\n    return a + b\nfn main():\n    print(mix(1, 2), mixx(1, 2))\n";
+    let (code, err, _) = build_files("everyday", &[("main.rus", src)]);
+    assert_eq!((code, err.as_str()), (0, "main.rus:5:22: fixed 'mixx' -> 'mix'\n"));
+}
