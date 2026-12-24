@@ -161,8 +161,10 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     }
     let threaded = uses_threads(prog);
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
+    crate::everyday::add_everyday_runtime(&mut m);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
     crate::ir::retain_reachable(&mut m, "_start");
+    crate::everyday::add_rodata(&mut m);
     m
 }
 
@@ -1491,7 +1493,12 @@ impl<'a> Cx<'a> {
                         let (eq, zero) = (self.call_rt("rt_str_eq", vec![x, y]), self.konst(0));
                         self.cmp(Cond::E, eq, zero)
                     }
-                    _ => unreachable!("checker allows only + == != on str"),
+                    B::Lt | B::Le | B::Gt | B::Ge => {
+                        let (d, zero) = (self.call_rt("rt_str_cmp", vec![x, y]), self.konst(0));
+                        let c = match op { B::Lt => Cond::L, B::Le => Cond::Le, B::Gt => Cond::G, _ => Cond::Ge };
+                        self.cmp(c, d, zero)
+                    }
+                    _ => unreachable!("checker allows only + and comparisons on str"),
                 }
             }
             ExprKind::Binary(op, a, b) if ty(a) == Type::Float => {
@@ -1709,6 +1716,19 @@ impl<'a> Cx<'a> {
                     "split" => self.call("rt_str_split", vec![vs[0], vs[1], line]),
                     "find" => self.call("rt_str_find", vs.clone()),
                     "to_int" => self.call("rt_str_to_int", vs.clone()),
+                    "upper" => self.call("rt_str_upper", vs.clone()),
+                    "lower" => self.call("rt_str_lower", vs.clone()),
+                    "trim" => self.call("rt_str_trim", vs.clone()),
+                    "replace" => self.call("rt_str_replace", vec![vs[0], vs[1], vs[2], line]),
+                    "starts_with" => {
+                        let from = self.konst(0);
+                        self.call("rt_str_has_at", vec![vs[0], vs[1], from])
+                    }
+                    "ends_with" => {
+                        let (ls, lt) = (self.call("rt_str_len", vec![vs[0]]), self.call("rt_str_len", vec![vs[1]]));
+                        let from = self.bin(BinOp::Sub, ls, lt);
+                        self.call("rt_str_has_at", vec![vs[0], vs[1], from])
+                    }
                     "contains" => {
                         let (from, zero) = (self.konst(0), self.konst(0));
                         let i = self.call("rt_str_find_from", vec![vs[0], vs[1], from]);

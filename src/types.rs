@@ -467,7 +467,7 @@ fn methods(t: &Type) -> Vec<&'static str> {
             if **e == Type::Str { v.push("join"); }
             v
         }
-        Type::Str => vec!["len", "slice", "contains", "find", "to_int", "split"],
+        Type::Str => vec!["len", "slice", "contains", "find", "to_int", "split", "upper", "lower", "trim", "replace", "starts_with", "ends_with"],
         Type::Bool => vec!["to_str"],
         Type::Int => vec!["to_float", "to_str"],
         Type::Float => vec!["to_int", "to_str"],
@@ -1105,7 +1105,7 @@ impl<'a> C<'a> {
                         Type::Bool
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        if ta != Type::Float { self.want(&Type::Int, &ta, a.line, a.col)?; }
+                        if !matches!(ta, Type::Float | Type::Str) { self.want(&Type::Int, &ta, a.line, a.col)?; }
                         Type::Bool
                     }
                     BinOp::And | BinOp::Or => {
@@ -1274,6 +1274,9 @@ impl<'a> C<'a> {
                     (Type::Str, "contains") => { self.args(&[Type::Str], args, l, c)?; Type::Bool }
                     (Type::Str, "find") => { self.args(&[Type::Str], args, l, c)?; Type::Option(Box::new(Type::Int)) }
                     (Type::Str, "to_int") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Int)) }
+                    (Type::Str, "upper" | "lower" | "trim") => { self.args(&[], args, l, c)?; Type::Str }
+                    (Type::Str, "replace") => { self.args(&[Type::Str, Type::Str], args, l, c)?; Type::Str }
+                    (Type::Str, "starts_with" | "ends_with") => { self.args(&[Type::Str], args, l, c)?; Type::Bool }
                     (Type::Str, "split") => { self.args(&[Type::Str], args, l, c)?; Type::List(Box::new(Type::Str)) }
                     (Type::List(t), "join") if **t == Type::Str => { self.args(&[Type::Str], args, l, c)?; Type::Str }
                     (Type::List(_), "join") => return err(l, c, "join needs list[str]"),

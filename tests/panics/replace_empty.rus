@@ -1,0 +1,3 @@
+# panic: :3: cannot replace an empty str
+fn main():
+    print("abc".replace("", "-"))

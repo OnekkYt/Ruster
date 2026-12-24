@@ -1,0 +1,48 @@
+fn show(s: str):
+    print("[" + s + "]")
+
+fn main():
+    # upper, lower
+    show("Hello, World 42!".upper())
+    show("Hello, World 42!".lower())
+    show("zażółć gęślą jaźń".upper())
+    show("ZAŻÓŁĆ GĘŚLĄ JAŹŃ".lower())
+    show("ÀÉÎÕÜÇÑÅØÆŠČŘŽĐŐŸŒĞŅ".lower())
+    show("àéîõüçñåøæščřžđőÿœğņ".upper())
+    show("ß ıİ ŉſĸ µ ÷× Жж 日本 €".upper())
+    show("ß ıİ ŉſĸ µ ÷× Жж 日本 €".lower())
+    show("".upper())
+    print("żółw".upper().len(), "żółw".len())
+    # half a character
+    print("ż".slice(0, 1).upper() == "ż".slice(0, 1), "ż".slice(1, 2).lower().len())
+    print(("aż".slice(0, 2) + "b").upper() == "Aż".slice(0, 2) + "B")
+
+    # trim
+    show("  a b \t\r\n".trim())
+    show("ab".trim())
+    show(" \n\t ".trim())
+    show("".trim())
+    show(" ż ".trim())
+
+    # replace
+    show("a-b-c".replace("-", ", "))
+    show("aaaa".replace("aa", "b"))
+    show("aaa".replace("aa", "b"))
+    show("abc".replace("x", "y"))
+    show("abc".replace("abc", ""))
+    show("aaa".replace("a", "aa"))
+    show("".replace("a", "b"))
+    show("kot żółw".replace("ó", "o"))
+    show("a.b".replace(".", "") + "a.b".replace("b", "."))
+
+    # starts_with, ends_with
+    let s = "żółw.txt"
+    print(s.starts_with("żó"), s.starts_with("zo"), s.starts_with(""), s.starts_with(s), s.starts_with(s + "x"))
+    print(s.ends_with(".txt"), s.ends_with(".tx"), s.ends_with(""), s.ends_with(s), s.ends_with("x" + s))
+    print("".starts_with(""), "".ends_with("a"))
+
+    # order
+    print("a" < "b", "b" < "a", "a" < "a", "a" <= "a", "a" > "b", "b" > "a", "a" >= "a", "a" >= "b")
+    print("" < "a", "ab" < "abc", "abc" < "ab", "Z" < "a", "a" < "ą", "z" < "ż", "ż" < "日")
+    print("12345678a" < "12345678b", "12345678ą" > "12345678z", "1234567890123456" <= "1234567890123456")
+    print("10" < "9")
