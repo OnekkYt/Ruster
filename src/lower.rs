@@ -1347,6 +1347,34 @@ impl<'a> Cx<'a> {
         slot
     }
 
+    /// Whether `x` is in the list, the str or the keys of map `c`, a value of type `t`; both are released.
+    fn contains(&mut self, t: &Type, c: V, x: V) -> V {
+        if let Type::List(et) = t {
+            let kind = match **et { Type::Str => Some(1), Type::Float => Some(2), Type::Int | Type::Bool => Some(0), _ => None };
+            let r = if let Some(kind) = kind {
+                let kind = self.konst(kind);
+                self.call("rt_list_contains", vec![c, x, kind])
+            } else {
+                let has = crate::equal::has_fn(self.prog, self.out, et);
+                self.call(&has, vec![c, x])
+            };
+            if et.is_ref() { self.dec(x); }
+            self.dec(c);
+            return r;
+        }
+        let (r, is_ref) = if let Type::Map(kt, _) = t {
+            let (slot, zero) = (self.call("rt_map_slot", vec![c, x]), self.konst(0));
+            (self.cmp(Cond::Ne, slot, zero), kt.is_ref())
+        } else {
+            let (from, zero) = (self.konst(0), self.konst(0));
+            let i = self.call("rt_str_find_from", vec![c, x, from]);
+            (self.cmp(Cond::Ge, i, zero), true)
+        };
+        self.dec(c);
+        if is_ref { self.dec(x); }
+        r
+    }
+
     /// `m[k] = v` on map `m` (borrowed, of type `mt`) with `k` and `v` owned: overwrite in place,
     /// releasing the old value and the spare key, or insert (both move in).
     fn map_store(&mut self, m: V, k: V, v: V, mt: &Type) {
@@ -1496,6 +1524,10 @@ impl<'a> Cx<'a> {
                 self.goto(end);
                 r
             }
+            ExprKind::Binary(B::In, x, c) => {
+                let v = self.vals(&[x, c]);
+                self.contains(&ty(c), v[1], v[0])
+            }
             ExprKind::Binary(op @ (B::Eq | B::Ne), a, b) if ty(a).is_ref() && ty(a) != Type::Str => {
                 let is = |e: &Expr| matches!(e.kind, ExprKind::None);
                 let r = if is(a) || is(b) { // only the tag counts, whatever is in the optional
@@ -1553,7 +1585,7 @@ impl<'a> Cx<'a> {
                     B::Le => self.cmp(Cond::Le, x, y),
                     B::Gt => self.cmp(Cond::G, x, y),
                     B::Ge => self.cmp(Cond::Ge, x, y),
-                    B::And | B::Or => unreachable!(),
+                    B::In | B::And | B::Or => unreachable!(),
                 }
             }
             ExprKind::Call { name, args } if self.local(name).is_some() => {
@@ -1730,6 +1762,10 @@ impl<'a> Cx<'a> {
                 self.goto(ok);
                 return self.take_payload(r, &ty(e));
             }
+            ExprKind::Method { recv, name, args } if name == "contains" => {
+                let v = self.vals(&[&**recv, &args[0]]);
+                self.contains(&ty(recv), v[0], v[1])
+            }
             ExprKind::Method { recv, name, args } if matches!(ty(recv), Type::Map(..)) => {
                 let Type::Map(_, vt) = ty(recv) else { unreachable!() };
                 let mut parts = vec![&**recv];
@@ -1740,10 +1776,6 @@ impl<'a> Cx<'a> {
                     "len" => self.call("rt_map_len", vec![m]),
                     "keys" => self.call("rt_map_keys", vec![m]),
                     "remove" => self.call("rt_map_remove", vec![m, vs[1]]),
-                    "contains" => {
-                        let (slot, zero) = (self.call("rt_map_slot", vec![m, vs[1]]), self.konst(0));
-                        self.cmp(Cond::Ne, slot, zero)
-                    }
                     "get" => {
                         let slot = self.call("rt_map_slot", vec![m, vs[1]]);
                         let (r, hit, miss, end) = (self.f.vreg(), self.f.block(), self.f.block(), self.f.block());
@@ -1791,11 +1823,6 @@ impl<'a> Cx<'a> {
                         let (ls, lt) = (self.call("rt_str_len", vec![vs[0]]), self.call("rt_str_len", vec![vs[1]]));
                         let from = self.bin(BinOp::Sub, ls, lt);
                         self.call("rt_str_has_at", vec![vs[0], vs[1], from])
-                    }
-                    "contains" => {
-                        let (from, zero) = (self.konst(0), self.konst(0));
-                        let i = self.call("rt_str_find_from", vec![vs[0], vs[1], from]);
-                        self.cmp(Cond::Ge, i, zero)
                     }
                     _ => unreachable!("checker rejects other str methods"),
                 };
@@ -1863,13 +1890,6 @@ impl<'a> Cx<'a> {
                     "slice" => {
                         let line = self.loc(e.line);
                         Some(self.call("rt_list_slice", vec![l, vs[1], vs[2], line]))
-                    }
-                    "contains" => {
-                        let Type::List(et) = ty(recv) else { unreachable!() };
-                        let kind = self.konst(match *et { Type::Str => 1, Type::Float => 2, _ => 0 });
-                        let r = self.call("rt_list_contains", vec![l, vs[1], kind]);
-                        if et.is_ref() { self.dec(vs[1]); }
-                        Some(r)
                     }
                     "len" => Some(self.call("rt_list_len", vec![l])),
                     "pop" => {

@@ -500,7 +500,7 @@ fn methods(t: &Type) -> Vec<&'static str> {
         Type::List(e) => {
             let mut v = vec!["len", "pop", "push", "slice", "insert", "remove", "reverse", "sort_by"];
             if matches!(**e, Type::Int | Type::Float | Type::Str) { v.push("sort"); }
-            if matches!(**e, Type::Int | Type::Bool | Type::Float | Type::Str) { v.push("contains"); }
+            v.push("contains");
             if **e == Type::Str { v.push("join"); }
             v
         }
@@ -712,8 +712,8 @@ impl<'a> C<'a> {
         }
     }
 
-    /// Error unless `==` works on type `t`.
-    fn comparable(&self, t: &Type, line: u32, col: u32) -> R<()> {
+    /// Why `==` does not work on type `t`, as the end of an error message; `None` if it does.
+    fn incomparable(&self, t: &Type) -> Option<String> {
         let (mut seen, mut todo) = (vec![t.clone()], vec![t.clone()]);
         while let Some(u) = todo.pop() {
             let parts: Vec<Type> = match &u {
@@ -724,10 +724,7 @@ impl<'a> C<'a> {
                     self.structs[*i].iter().zip(weak).filter(|(_, w)| !w).map(|((_, t), _)| t.clone()).collect()
                 }
                 Type::Enum(i) => self.enums[*i].iter().flat_map(|(_, fs)| fs).map(|(_, t)| t.clone()).collect(),
-                _ => {
-                    let why = if u == *t { String::new() } else { format!(" (there is {} in it)", self.show(&u)) };
-                    return err(line, col, format!("cannot compare {}{why}", self.show(t)));
-                }
+                _ => return Some(if u == *t { String::new() } else { format!(" (there is {} in it)", self.show(&u)) }),
             };
             for p in parts {
                 if !seen.contains(&p) {
@@ -736,7 +733,22 @@ impl<'a> C<'a> {
                 }
             }
         }
-        Ok(())
+        None
+    }
+
+    /// Check `x` where it is looked for in a value of type `t`, at `line:col`.
+    fn searched(&self, t: &Type, x: &Expr, line: u32, col: u32) -> R<Type> {
+        let elem = match t {
+            Type::List(e) => &**e,
+            Type::Map(k, _) => &**k,
+            Type::Str => t,
+            _ => return err(line, col, format!("cannot search {}", self.show(t))),
+        };
+        if let Some(why) = self.incomparable(elem) {
+            return err(line, col, format!("cannot search {}{why}", self.show(t)));
+        }
+        self.coerce(elem, x)?;
+        Ok(Type::Bool)
     }
 
     fn check_channels_in(&self, t: &Type, line: u32, col: u32) -> R<()> {
@@ -1119,6 +1131,10 @@ impl<'a> C<'a> {
                 self.want(&want, &t, x.line, x.col)?;
                 want
             }
+            ExprKind::Binary(BinOp::In, a, b) => {
+                let tb = self.expr(b, None)?;
+                self.searched(&tb, a, b.line, b.col)?
+            }
             ExprKind::Binary(op, a, b) => {
                 // `none == x`: the other side tells the type of these
                 let bare = matches!(&a.kind, ExprKind::None) || matches!(&a.kind, ExprKind::List(v) if v.is_empty()) || matches!(&a.kind, ExprKind::MapLit(v) if v.is_empty());
@@ -1154,13 +1170,16 @@ impl<'a> C<'a> {
                     BinOp::Eq | BinOp::Ne => {
                         // Whether there is a value takes no comparing.
                         let none = |e: &Expr| matches!(e.kind, ExprKind::None);
-                        if !none(a) && !none(b) { self.comparable(&ta, l, c)?; }
+                        if let Some(why) = self.incomparable(&ta).filter(|_| !none(a) && !none(b)) {
+                            return err(l, c, format!("cannot compare {}{why}", self.show(&ta)));
+                        }
                         Type::Bool
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         if !matches!(ta, Type::Float | Type::Str) { self.want(&Type::Int, &ta, a.line, a.col)?; }
                         Type::Bool
                     }
+                    BinOp::In => unreachable!("handled above"),
                     BinOp::And | BinOp::Or => {
                         self.want(&Type::Bool, &ta, a.line, a.col)?;
                         Type::Bool
@@ -1353,7 +1372,6 @@ impl<'a> C<'a> {
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
                     (Type::Str, "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; Type::Str }
-                    (Type::Str, "contains") => { self.args(&[Type::Str], args, l, c)?; Type::Bool }
                     (Type::Str, "find") => { self.args(&[Type::Str], args, l, c)?; Type::Option(Box::new(Type::Int)) }
                     (Type::Str, "to_int") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Int)) }
                     (Type::Str, "to_float") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Float)) }
@@ -1377,14 +1395,13 @@ impl<'a> C<'a> {
                         Type::Void
                     }
                     (Type::List(_), "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; tr.clone() }
-                    (Type::List(t), "contains") if matches!(**t, Type::Int | Type::Bool | Type::Float | Type::Str) => {
-                        self.args(&[(**t).clone()], args, l, c)?;
-                        Type::Bool
-                    }
-                    (Type::List(_), "contains") => return err(l, c, format!("cannot search {}", self.show(&tr))),
+                    (Type::List(_) | Type::Map(..) | Type::Str, "contains") => match args.as_slice() {
+                        [x] => self.searched(&tr, x, l, c)?,
+                        _ => return err(l, c, arg_count(1, args.len())),
+                    },
                     (Type::Map(..), "len") => { self.args(&[], args, l, c)?; Type::Int }
                     (Type::Map(k, _), "keys") => { self.args(&[], args, l, c)?; Type::List(k.clone()) }
-                    (Type::Map(k, _), "contains" | "remove") => { self.args(&[(**k).clone()], args, l, c)?; Type::Bool }
+                    (Type::Map(k, _), "remove") => { self.args(&[(**k).clone()], args, l, c)?; Type::Bool }
                     (Type::Map(_, v), "get") if matches!(**v, Type::Option(_) | Type::Result(_)) => {
                         return err(l, c, format!("get on {} would nest an optional; use contains and [ ]", self.show(&tr)));
                     }

@@ -93,6 +93,22 @@ value, and `x.to_str()` gives the same text as a `str`:
 - Values print up to 1000 deep inside each other, then `...` stands for the rest (a chain of 200,000 nodes shows its first
   1000). A list may be as long as you like.
 
+`==` and `!=` compare lists, maps, structs, enums and optionals by what is in them, and `in` looks for a value:
+
+    if Point(x: 1, y: 2) == p and p in points: print("found")
+    if "ab" in "cable" and "k" not in {"key": 1}: print("a part of a str, a key of a map")
+    if "x".to_int() == none: print("not a number")
+
+- Two maps are equal if they have the same keys with equal values, in any order. Fields that are `weak` are equal if they
+  point at the same object (or both at none).
+- `x == none` and `x != none` work on every optional. To compare an optional with a plain value, compare it with another
+  optional, or use `if let`: `"5".to_int() == 5` is an error.
+- Values that contain functions, threads, channels, window parts, errors or `T!` cannot be compared.
+- Values that contain themselves are equal if no difference can be reached from them. A list, map, struct or enum value is
+  always equal to itself, even with a NaN in it.
+- `in` and `not in` stand on the level of the comparisons: `a + b in xs and c not in ys`. `x in xs` and `xs.contains(x)` are
+  the same, but `x in xs` works out `x` first.
+
 | On | Methods |
 |---|---|
 | every value | `to_str()`, the text that `print` writes |

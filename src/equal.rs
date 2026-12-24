@@ -1,4 +1,4 @@
-//! `==` of lists, maps, structs, enums and optionals, by content. Per type an `eq#T(a, b, ctx) -> bool`, which compares
+//! `==` of lists, maps, structs, enums and optionals, by content, also for `x in xs`. Per type an `eq#T(a, b, ctx) -> bool`, which compares
 //! the plain parts and puts pairs of values with parts of their own on the worklist in `ctx`; `rt_eq` runs it, so nothing
 //! recurses. `ctx` is a plain list: `[classes]`, then per pair `(a, b, eq#T)`.
 //!
@@ -52,6 +52,28 @@ pub(crate) fn equal(f: &mut FnBuilder, prog: &Program, out: &mut Out, t: &Type, 
     let code = f.vreg();
     f.push(AddrFunc(code, name));
     call(f, "rt_eq", vec![a, b, code])
+}
+
+/// Name of `has#<t>(l, x) -> bool` (generated on first use): whether an element of `l` equals `x`.
+pub(crate) fn has_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
+    let name = format!("has#{t:?}");
+    if !out.made.insert(name.clone()) { return name; }
+    let mut f = FnBuilder::new(&name, 2);
+    let (l, x, found) = (f.param(0), f.param(1), f.block());
+    let n = load(&mut f, l, 16);
+    count_loop(&mut f, n, 1, |f, i| {
+        let (e, next) = (elem_at(f, l, i), f.block());
+        let e = load(f, e, 0);
+        let same = equal(f, prog, out, t, e, x);
+        f.push(Branch(same, found, next));
+        f.switch_to(next);
+    });
+    let (zero, one) = (k(&mut f, 0), k(&mut f, 1));
+    f.push(Ret(Some(zero)));
+    f.switch_to(found);
+    f.push(Ret(Some(one)));
+    out.funcs.push(f.finish());
+    name
 }
 
 /// To block `no` if `ok` is 0.

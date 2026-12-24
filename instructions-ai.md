@@ -24,6 +24,7 @@ their own PC. Read this whole file before changing anything.
 | `src/map.rs`, `src/fs.rs` | Map runtime; files + stdin runtime. |
 | `src/everyday.rs` | Runtime of the everyday `str`/`list` methods: case, trim, replace, comparison, text to float, sorting. Added by `lower` (not `add_runtime`); a table or text only they use goes into its `add_rodata`, which adds it only to programs that kept the function. |
 | `src/show.rs` | `print` and `to_str` of whole values: `text#T` and `show#T` per type, made only for the types a program prints, and their runtime `rt_show_*`. A stack of frames instead of recursion; it is also the search for a value inside itself, so it is cut at `MAX_DEPTH` (1000). |
+| `src/equal.rs` | `==` by content (`eq#T`, `rt_eq*`) and the search of `in`/`contains` in lists of such values (`has#T`): a worklist, with a union-find for types that can contain themselves. |
 | `src/sys.rs` | `time`, `random`, `os`: signatures and runtime (`rt_time_*`, `rt_random_*`, `rt_os_*`); their system calls are in `add_std_os` of the `os_*` files. Data is added only for a module in use, because unused data is not dropped. With `use os` on Linux, `_start` is `start_with_args` and the usual one is `rt_start`. |
 | `src/thread.rs` | Threads and channels runtime: `spawn`, `join`, `channel[T]`. The OS threads, locks and thread-local slots are in the `os_*` layer. |
 | `src/os_linux.rs`, `src/os_windows.rs` | The `os_*` layer (write/read/exit/alloc/free/open/close/delete/exists/init). Errors are **negative Linux errno numbers on both targets**. |

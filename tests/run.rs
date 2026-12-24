@@ -4215,3 +4215,14 @@ fn list_folders() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `x is y` of other languages means `==`: `is` must never become the operator `in`, only the `in` of a loop.
+#[test]
+fn is_does_not_become_in() {
+    let src = "use autofix\nfn main():\n    let x = [1]\n    if 1 is x: print(1)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert_eq!((code, err.as_str()), (1, "main.rus:4:10: error: expected `:`, found `is`\n"));
+    let src = "use autofix\nfn main():\n    for i is [1]:\n        if i im [1]: print(i)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert_eq!((code, err.as_str()), (0, "main.rus:3:11: fixed 'is' -> 'in'\nmain.rus:4:14: fixed 'im' -> 'in'\n"));
+}
