@@ -1223,8 +1223,13 @@ impl<'a> C<'a> {
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
                         let hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));
-                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name))
-                            .map_err(|e| CompileError { msg: e.msg + &hint, ..e });
+                        let r = self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name));
+                        // `mid(a, b)` may be a function still to be written, not the built-in `min`; `printf("%d", n)` has a format.
+                        self.edit.borrow_mut().take_if(|e| {
+                            let built_in = NUMBER_FNS.iter().any(|(n, _)| *n == e.to) && !self.fns.contains_key(e.to.as_str()) && self.lookup(&e.to).is_none();
+                            (built_in && !autofix::swapped(name, &e.to)) || (name == "printf" && e.to == "print" && args.len() > 1)
+                        });
+                        return r.map_err(|e| CompileError { msg: e.msg + &hint, ..e });
                     };
                     self.args(ps, args, l, c)?;
                     ret.clone()

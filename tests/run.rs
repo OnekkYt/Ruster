@@ -3659,6 +3659,9 @@ fn everyday_names_in_the_typo_fixer() {
         ("print(\" a \".rtrim())", "3:11: error: no method 'rtrim' on str (did you mean 'trim'?)", ""),
         ("print(\"a\".isupper())", "3:11: error: no method 'isupper' on str (did you mean 'upper'?)", ""),
         ("print(\"a\".islower())", "3:11: error: no method 'islower' on str (did you mean 'lower'?)", ""),
+        ("print(\"a\".is_upper())", "3:11: error: no method 'is_upper' on str (did you mean 'upper'?)", ""),
+        ("print(\"a\".isLowerCase())", "3:11: error: no method 'isLowerCase' on str (did you mean 'lower'?)", ""),
+        ("printf(\"%d\", 5)", "3:5: error: unknown function 'printf' (did you mean 'print'?)", ""),
         ("let xs = [2, 1]\n    xs.sorted()", "4:5: error: no method 'sorted' on list[int] (did you mean 'sort'?)", ""),
         ("let xs = [2, 1]\n    xs.reversed()", "4:5: error: no method 'reversed' on list[int] (did you mean 'reverse'?)", ""),
         ("let xs = [2, 1]\n    xs.reserve()", "4:5: error: no method 'reserve' on list[int] (did you mean 'reverse'?)", ""),
@@ -3683,4 +3686,9 @@ fn everyday_names_in_the_typo_fixer() {
     let src = "use autofix\nfn mix(a: int, b: int) -> int:\n    return a + b\nfn main():\n    print(mix(1, 2), mixx(1, 2))\n";
     let (code, err, _) = build_files("everyday", &[("main.rus", src)]);
     assert_eq!((code, err.as_str()), (0, "main.rus:5:22: fixed 'mixx' -> 'mix'\n"));
+    // typos of a program's own min, max and abs are typos like any other
+    let src = "use autofix\nstruct R:\n    max: int\n    abs: int\nfn min(a: int, b: int) -> int:\n    return a + b\nfn main():\n    let max = fn(a: int, b: int) -> int: return a\n    print(maxx(1, 2))\n    print(minn(1, 2))\n    print(R(max: 1, abss: 2).mx)\n    let abs = 3\n    print(ab)\n";
+    let (code, err, _) = build_files("everyday", &[("main.rus", src)]);
+    let fixes = [("9:11", "maxx", "max"), ("10:11", "minn", "min"), ("11:21", "abss", "abs"), ("11:30", "mx", "max"), ("13:11", "ab", "abs")];
+    assert_eq!((code, err), (0, fixes.map(|(at, from, to)| format!("main.rus:{at}: fixed '{from}' -> '{to}'\n")).concat()));
 }

@@ -8,7 +8,7 @@
 
 - All earlier constraints hold (std only, `--leak-check` clean, zero warnings, no recursion over user data, both targets).
 - **Byte identity:** a program that uses nothing new builds to the same bytes as with 2c071e6. Unreachable functions are dropped already; rodata is not, so new tables and texts are added only when a function that uses them is kept (`everyday::add_rodata`, after `retain_reachable`).
-- New panic text: `cannot replace an empty str`. New error texts: `cannot sort <type>`, `<fn> needs int or float, found <type>`.
+- New panic text: `cannot replace an empty str`. New error texts: `cannot sort <type> (use sort_by)`, `<fn> needs int or float, found <type>`.
 
 ## Decisions
 
@@ -35,8 +35,9 @@ min(a, b); max(a, b); abs(x)
 - **Exponent literals:** `digits[.digits](e|E)[+|-]digits` is a float (`1e5`, `2.5e-3`). Before, this was always a syntax error.
 - **Typo fixer** (rule 12: never change silently what a program does):
   - Aliases with the same meaning, fixed: `strip` → `trim`; `startswith`/`startsWith`/`has_prefix` → `starts_with`, `endswith`/`endsWith`/`has_suffix` → `ends_with`; `to_upper`/`toUpperCase`/`uppercase` → `upper`, `to_lower`/`toLowerCase`/`lowercase` → `lower`; `replace_all`/`replaceAll` → `replace`; `parse_float` → `to_float`.
-  - Only suggested: `sorted`, `reversed` (they return a new list elsewhere), `lstrip`/`rstrip`/`ltrim`/`rtrim` (one end), `isupper`/`islower` (a question), `reserve`; `delete`/`del`/`erase` on a list (index or value?), still fixed on a map.
-  - `min`, `max`, `abs` are offered only for a call with the right number of arguments, and fixed only from two swapped letters (`mni`): `mid(a, b)` or `tax(a, b)` may be a function you forgot to write.
+  - Only suggested: `sorted`, `reversed` (they return a new list elsewhere), `lstrip`/`rstrip`/`ltrim`/`rtrim` (one end), `isupper`/`is_upper`/`isUpperCase` and the same for lower (a question), `reserve`; `delete`/`del`/`erase` on a list (index or value?), still fixed on a map.
+  - `min`, `max`, `abs` are offered only for a call with the right number of arguments, and fixed only from two swapped letters (`mni`): `mid(a, b)` or `tax(a, b)` may be a function you forgot to write. Typos of a `min`, `max` or `abs` that the program declares are fixed as before.
+  - `printf` with more than one value is only suggested: `print` knows no `%d`.
   - Hints for `float(x)`, `sorted(xs)`, `reversed(xs)`.
 
 ## Tasks (one commit each, tests first)
