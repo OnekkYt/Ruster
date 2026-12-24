@@ -51,6 +51,13 @@ The checker side (`src/ui.rs`, `UiKind`) is fixed first and is the contract; eac
 12. Order of tab stops = order of creation inside each box, depth first.
 13. Not in M9: images, colours and fonts of widgets, several windows, scrolling boxes, tables, progress bars.
 
+14. Added after building the example apps: `win.on_close(f: fn() -> bool)` runs when the user closes the window (X, Alt+F4) or code
+    calls `close()`; `false` keeps the window open, and nothing else changes. While it runs, every widget still works, and it may
+    use `ui.ask`; closing again from inside it does nothing. `TextBox.on_change(f: fn())` as for inputs (not for changes by code).
+    `focus()` on Button, Input, TextBox, CheckBox, ListBox, DropDown gives it the keyboard; before `run()` it decides the first focus.
+15. `set_text` on an input or text box puts the cursor at the end of an input, at the start of a text box. A click on a canvas takes
+    the keyboard from whatever had it. `ui.alert`/`ui.ask` have the window's title, or `Ruster` without a window.
+
 ## Runtime contract
 
 `rt_ui_<name>(recv, args.., loc)`, listed in `src/ui.rs` `RT`. Strings and lists are borrowed, closures move in (owned). A container

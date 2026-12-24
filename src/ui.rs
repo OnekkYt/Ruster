@@ -12,7 +12,7 @@ pub const METHODS: &[&str] = &[
     "redraw", "width", "height", "color", "line", "rect", "fill_rect",
     "label", "input", "checkbox", "listbox", "dropdown", "row", "column", "menu", "every", "on_key", "item", "separator",
     "on_change", "on_enter", "checked", "set_checked", "set_items", "selected", "select", "on_select", "on_open", "set_enabled",
-    "on_drag", "circle", "fill_circle",
+    "on_drag", "circle", "fill_circle", "on_close", "focus",
 ];
 
 /// Parameter and result types of the `ui.*` functions.
@@ -99,6 +99,9 @@ pub fn method(k: UiKind, name: &str) -> Option<(Vec<Type>, Type, &'static str)> 
         (UiKind::Window, "menu") => (vec![Str], ui(UiKind::Menu), "rt_ui_menu"),
         (UiKind::Window, "every") => (vec![Int, cb()], Void, "rt_ui_every"),
         (UiKind::Window, "on_key") => (vec![with(vec![Str])], Void, "rt_ui_on_key"),
+        (UiKind::Window, "on_close") => (vec![Type::Fn(vec![], Box::new(Bool))], Void, "rt_ui_on_close"),
+        (UiKind::TextBox, "on_change") => (vec![cb()], Void, "rt_ui_textbox_on_change"),
+        (UiKind::Button | UiKind::Input | UiKind::TextBox | UiKind::CheckBox | UiKind::ListBox | UiKind::DropDown, "focus") => (vec![], Void, "rt_ui_focus"),
         (UiKind::Menu, "item") => (vec![Str, cb()], Void, "rt_ui_menu_item"),
         (UiKind::Menu, "separator") => (vec![], Void, "rt_ui_menu_separator"),
         (UiKind::Label, "text") => (vec![], Str, "rt_ui_label_text"),
@@ -149,4 +152,5 @@ pub const RT: &[(&str, u32, bool)] = &[
     ("rt_ui_drop_selected", 2, true), ("rt_ui_drop_select", 3, false), ("rt_ui_drop_on_select", 3, false),
     ("rt_ui_button_set_text", 3, false), ("rt_ui_set_enabled", 3, false), ("rt_ui_canvas_on_click", 3, false),
     ("rt_ui_on_drag", 3, false), ("rt_ui_circle", 5, false), ("rt_ui_fill_circle", 5, false),
+    ("rt_ui_on_close", 3, false), ("rt_ui_textbox_on_change", 3, false), ("rt_ui_focus", 2, false),
 ];
