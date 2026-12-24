@@ -533,6 +533,18 @@ fn ui_new_widget() -> Func {
     f.finish()
 }
 
+/// ui_pack(box, child): Tab goes through a box in the order of creation; GTK's own order depends on the positions.
+fn ui_pack() -> Func {
+    let mut f = FnBuilder::new("ui_pack", 2);
+    let (b, child, zero, one) = (f.param(0), f.param(1), k(&mut f, 0), k(&mut f, 1));
+    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![b, child, zero, one, zero]);
+    let kids = sysv(&mut f, GTK, "gtk_container_get_children", vec![b]);
+    sysv_void(&mut f, GTK, "gtk_container_set_focus_chain", vec![b, kids]);
+    sysv_void(&mut f, GLIB, "g_list_free", vec![kids]);
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// ui_attach_widget(parent, gw, outer, share) -> widget object for gw. Packs outer (gw or the scrolled window around
 /// it, or the box around a drop-down) into parent, a window or a box, and shows it and the boxes around it, which are hidden while empty.
 /// share: `WIDE | HIGH`; each box around it that then holds something sharing its free space shares too.
@@ -542,7 +554,7 @@ fn ui_attach_widget() -> Func {
     let (zero, one, wide, high) = (k(&mut f, 0), k(&mut f, 1), f.vreg(), k(&mut f, HIGH));
     let w = call(&mut f, "ui_new_widget", vec![gw]);
     let b = load(&mut f, parent, BOX);
-    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![b, outer, zero, one, zero]);
+    f.push(Call(None, "ui_pack".into(), vec![b, outer]));
     f.push(Bin(BinOp::And, wide, share, one));
     let high = bin(&mut f, BinOp::And, share, high);
     let high = cmp(&mut f, Cond::Ne, high, zero);
@@ -919,7 +931,7 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
         ui_gtk_init(), ui_utf8_cstr(), ui_str(), ui_check_open(),
         rt_ui_window(threaded), ui_box_new(), ui_on_destroy(), ui_destroy_window(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
         rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
-        ui_new_widget(), ui_attach_widget(), ui_first_text(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
+        ui_new_widget(), ui_pack(), ui_attach_widget(), ui_first_text(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
         rt_ui_button(), signal_cb("ui_on_click_cb", 2, HANDLER), set_handler("rt_ui_on_click", HANDLER), rt_ui_click(),
         crate::ui_windows::ui_cstr(), crate::ui_windows::ui_crlf_to_lf(),
         rt_ui_canvas(), ui_canvas_draw_cb(), rt_ui_on_draw(), rt_ui_redraw(),

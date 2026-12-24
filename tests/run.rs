@@ -2731,12 +2731,30 @@ mod linux_ui_tests {
         let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_input$' | tail -1)
             sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3
             xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
-            xdotool key --delay 80 a Return F5 ctrl+s ctrl+c Tab Down Return x Tab space Tab space Return Left Escape");
+            xdotool key --delay 80 a Return F5 ctrl+s ctrl+c ctrl+Left Tab Down Return x Tab space Tab space Return Left Tab y Tab space Escape");
         let txt = std::fs::read_to_string(dir.join("ui_input.txt")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        let want = "click 20 20; drag 30 40; change a; enter a; key F5; key Ctrl+S; key Down; select 0; key Enter; open 0; key x; \
-            key  ; check true; button; button; key Left; key Escape; ";
+        let want = "click 20 20; drag 30 40; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
+            key  ; check true; button; button; key Left; beside; key Escape; ";
         assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
+    }
+
+    /// A timer closes the window while a dialog waits: the dialog goes away and gives the answer of a closed one.
+    #[test]
+    fn linux_ui_dialogs_end_with_the_window() {
+        for ask in ["ui.ask(\"?\").to_str()", "show(ui.open_file())", "show(ui.save_file(\"x\"))"] {
+            let dir = temp_dir("dialog_closed");
+            let src = dir.join("dialog.rus");
+            std::fs::write(&src, format!("use ui\n\nfn show(p: str?) -> str:\n    if let s = p:\n        return s\n    return \"false\"\n\n\
+                fn main():\n    let win = ui.window(\"a\", 300, 200)\n    let b = win.button(\"b\")\n    var n = 0\n    \
+                win.every(1000, fn(): win.close())\n    b.on_click(fn():\n        n += 1\n        print({ask})\n    )\n    \
+                win.every(50, fn():\n        if n == 0:\n            b.click()\n    )\n    win.run()\n    print(\"end\")\n")).unwrap();
+            let bin = build_linux_ui(&src, true);
+            let out = run_xvfb(&bin, &dir); // stderr: the file dialogs may complain that no settings service runs
+            let _ = std::fs::remove_dir_all(&dir);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stdout)), (Some(0), "false\nend\n"), "{ask}: {err}");
+        }
     }
 
     #[test]

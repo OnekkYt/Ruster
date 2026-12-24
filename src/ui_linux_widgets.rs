@@ -96,11 +96,12 @@ fn new_widget(f: &mut FnBuilder, parent: V, gw: V, outer: V, share: i64) -> V {
 /// rt_ui_row / rt_ui_column(parent, loc) -> box object. Packed but hidden: an empty box takes no space.
 fn rt_ui_box(name: &str, orient: i64) -> Func {
     let (mut f, p) = method(name, 2);
-    let (zero, one, orientation) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, orient));
+    let orientation = k(&mut f, orient);
     let b = call(&mut f, "ui_box_new", vec![orientation]);
     let outer = load(&mut f, p[0], BOX);
-    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![outer, b, zero, one, zero]);
+    f.push(Call(None, "ui_pack".into(), vec![outer, b]));
     if orient == GTK_ORIENTATION_VERTICAL {
+        let one = k(&mut f, 1);
         sysv_void(&mut f, GTK, "gtk_widget_set_hexpand", vec![b, one]);
     }
     let w = call(&mut f, "ui_new_widget", vec![b]);
@@ -798,7 +799,8 @@ fn ui_key_cb() -> Func {
     let (view, entry) = (is(&mut f, "gtk_text_view_get_type"), is(&mut f, "gtk_entry_get_type"));
     let text = bin(&mut f, BinOp::Or, view, entry);
 
-    // Enter and Space press a button; a text widget gets all but Escape, F1 to F12 and Ctrl with a character it has no use for.
+    // Enter and Space press a button; a text widget gets all but Escape, F1 to F12 and what is typed
+    // with Ctrl, except copying, pasting, cutting, selecting all and undoing.
     let (not_press, in_text, plain, name_it) = (f.block(), f.block(), f.block(), f.block());
     let press = one_of(&mut f, &[0xff0d, 0xff8d, 0xfe34, 0x20, 0xff80]);
     let press = bin(&mut f, BinOp::And, press, button);
@@ -812,16 +814,12 @@ fn ui_key_cb() -> Func {
     let special = bin(&mut f, BinOp::Or, f_key, esc);
     f.push(Branch(special, name_it, plain));
     f.switch_to(plain);
-    let (with_ctrl, free) = (f.block(), f.block());
+    let with_ctrl = f.block();
     f.push(Branch(ctrl, with_ctrl, pass));
     f.switch_to(with_ctrl);
     let edits: Vec<i64> = b"cvxazCVXAZ".iter().map(|&c| c as i64).collect();
     let edit = one_of(&mut f, &edits);
-    f.push(Branch(edit, pass, free));
-    f.switch_to(free);
-    let named = k(&mut f, 0xff00); // Ctrl+Left, Ctrl+Backspace: the function key symbols
-    let named = cmp(&mut f, Cond::Ge, key, named);
-    f.push(Branch(named, pass, name_it));
+    f.push(Branch(edit, pass, name_it));
 
     f.switch_to(name_it);
     let (name, prefix, go) = (f.vreg(), f.block(), f.block());
