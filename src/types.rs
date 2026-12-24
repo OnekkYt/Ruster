@@ -38,7 +38,7 @@ impl Type {
 }
 
 use crate::ast::*;
-use crate::autofix::{self, Fix, Match};
+use crate::autofix::{self, Fix, Match, Place};
 use crate::error::{err, CompileError};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -103,8 +103,7 @@ pub fn check_with_autofix(prog: &mut Program, autofix: &[bool], fixes: &mut Vec<
         let Some(e) = edit.take() else { return r };
         let fix = e.fix.clone();
         apply(prog, e);
-        // Names with no position of their own (types) can repeat one line: `fn f(a: string, b: string)`.
-        if !fixes.contains(&fix) { fixes.push(fix); }
+        fixes.push(fix);
     }
 }
 
@@ -511,7 +510,7 @@ fn terminates(b: &[Stmt]) -> bool {
 impl<'a> C<'a> {
     /// The error `msg` about the unknown `word`, with the closest names of `pool` as a suggestion. In a file with
     /// `use autofix` a single closest name becomes this pass's edit of node `key` (the error only ends the pass).
-    fn unknown<T>(&self, key: usize, word: &str, pool: Pool, aliases: &[(&str, &str)], (line, col): (u32, u32), msg: String) -> R<T> {
+    fn unknown<T>(&self, key: usize, word: &str, pool: Pool, aliases: &[(&str, &str)], (line, col, place): (u32, u32, Place), msg: String) -> R<T> {
         let q = prefix_of(word);
         let shown: Vec<&str> = pool.iter().map(|(n, _)| n.as_str()).collect();
         // A declared `println` is itself, not another word for `print`.
@@ -526,7 +525,7 @@ impl<'a> C<'a> {
             match &m {
                 Match::Fix(n) => {
                     let to = pool.into_iter().find(|(w, _)| *w == n[q.len()..]).unwrap().1;
-                    let fix = Fix { file: self.file, line, col, from: word.into(), to: n.clone() };
+                    let fix = Fix { file: self.file, line, col, from: word.into(), to: n.clone(), place };
                     *self.edit.borrow_mut() = Some(Edit { key, item: self.lookup(&to).is_none(), to, fix });
                 }
                 Match::Tie(v) => return err(line, col, autofix::tie_error(word, v)),
@@ -582,7 +581,7 @@ impl<'a> C<'a> {
         if base.is_none() && expect.map(payload).map(payload).is_none_or(|t| matches!(t, Type::Fn(..))) {
             pool.extend(self.fn_pool(n, |_| true));
         }
-        self.unknown(addr(n), n, pool, autofix::EXPR_ALIASES, (e.line, e.col), format!("unknown name '{}'", n))
+        self.unknown(addr(n), n, pool, autofix::EXPR_ALIASES, (e.line, e.col, Place::Here), format!("unknown name '{}'", n))
     }
 
     /// Type of `x` in `x.name`; `enums`: `x` could be meant as an enum.
@@ -599,7 +598,7 @@ impl<'a> C<'a> {
             let mut pool = if n.contains('.') { self.declared(n, crate::ui::TYPES.iter().copied()) } else { plain(["int", "float", "bool", "str", "error", "thread"]) };
             pool.extend(self.declared(n, self.prog.structs.iter().map(|s| s.name.as_str())));
             pool.extend(self.declared(n, self.prog.enums.iter().map(|e| e.name.as_str())));
-            self.unknown(addr(n), n, pool, autofix::TYPE_ALIASES, (line, col), m)
+            self.unknown(addr(n), n, pool, autofix::TYPE_ALIASES, (line, col, Place::Type), m)
         })
     }
 
@@ -778,7 +777,7 @@ impl<'a> C<'a> {
                         Some((_, false, true)) => return err(s.line, s.col, format!("cannot assign to let variable '{}'", n)),
                         Some((_, false, false)) => return err(s.line, s.col, format!("cannot assign to '{}'", n)),
                         None => {
-                            let (pool, at) = (self.locals(|_, mutable| mutable), (target.line, target.col));
+                            let (pool, at) = (self.locals(|_, mutable| mutable), (target.line, target.col, Place::Here));
                             return self.unknown(addr(n), n, pool, &[], at, format!("unknown name '{}'", n));
                         }
                         _ => {}
@@ -884,7 +883,7 @@ impl<'a> C<'a> {
                         let used = |v: &str| arms.iter().any(|a| !matches!(a.pat, Pattern::Wildcard) && pattern_parts(&a.pat).0 == v);
                         let pool = plain(variants.iter().map(|(v, _)| v.as_str()).filter(|v| !used(v)));
                         let msg = format!("{} has no variant '{}'", what, name);
-                        return self.unknown(addr(pat), name, pool, autofix::EXPR_ALIASES, (a.line, a.col), msg);
+                        return self.unknown(addr(pat), name, pool, autofix::EXPR_ALIASES, (a.line, a.col, Place::Here), msg);
                     };
                     if covered.contains(&name) {
                         return err(a.line, a.col, format!("duplicate arm for '{}'", name));
@@ -918,7 +917,7 @@ impl<'a> C<'a> {
             }
             let Some((_, ft)) = decl.iter().find(|(g, _)| g == f) else {
                 let pool = plain(decl.iter().map(|(g, _)| g.as_str()).filter(|g| !fields.iter().any(|(h, _)| h == g)));
-                return self.unknown(addr(f), f, pool, &[], (v.line, v.col), format!("{} has no field '{}'", what, f));
+                return self.unknown(addr(f), f, pool, &[], (v.line, v.col, Place::Field), format!("{} has no field '{}'", what, f));
             };
             self.coerce(ft, v)?;
         }
@@ -1103,7 +1102,7 @@ impl<'a> C<'a> {
                         ExprKind::Name(fn_name) if self.lookup(fn_name).is_none() => {
                             let Some((ps, ret)) = self.fns.get(fn_name.as_str()) else {
                                 let pool = self.fn_pool(fn_name, |(ps, ret)| ps.is_empty() && *ret == Type::Void);
-                                let at = (args[0].line, args[0].col);
+                                let at = (args[0].line, args[0].col, Place::Here);
                                 return self.unknown(addr(fn_name), fn_name, pool, &[], at, format!("unknown name '{}'", fn_name));
                             };
                             if !ps.is_empty() || *ret != Type::Void {
@@ -1132,7 +1131,7 @@ impl<'a> C<'a> {
                             pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
-                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c), format!("unknown function '{}'", name));
+                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name));
                     };
                     self.args(ps, args, l, c)?;
                     ret.clone()
@@ -1141,7 +1140,7 @@ impl<'a> C<'a> {
             ExprKind::StructLit { name, fields } => {
                 let Some(i) = self.prog.structs.iter().position(|s| &s.name == name) else {
                     let pool = self.declared(name, self.prog.structs.iter().map(|s| s.name.as_str()));
-                    return self.unknown(addr(name), name, pool, &[], (l, c), format!("unknown struct '{}'", name));
+                    return self.unknown(addr(name), name, pool, &[], (l, c, Place::Here), format!("unknown struct '{}'", name));
                 };
                 self.named_fields(&self.structs[i], fields, &format!("struct '{}'", name), l, c)?;
                 Type::Struct(i)
@@ -1152,7 +1151,7 @@ impl<'a> C<'a> {
                 };
                 let Some((_, decl)) = self.enums[i].iter().find(|(v, _)| v == variant) else {
                     let pool = plain(self.enums[i].iter().map(|(v, _)| v.as_str()));
-                    return self.unknown(addr(variant), variant, pool, &[], (l, c), format!("enum '{}' has no variant '{}'", enum_name, variant));
+                    return self.unknown(addr(variant), variant, pool, &[], (l, c, Place::Member), format!("enum '{}' has no variant '{}'", enum_name, variant));
                 };
                 self.named_fields(decl, fields, &format!("variant '{}'", variant), l, c)?;
                 Type::Enum(i)
@@ -1162,11 +1161,11 @@ impl<'a> C<'a> {
                     Some((_, t)) => t.clone(),
                     None => {
                         let pool = plain(self.structs[i].iter().map(|(g, _)| g.as_str()));
-                        return self.unknown(addr(f), f, pool, &[], (l, c), format!("struct '{}' has no field '{}'", self.prog.structs[i].name, f));
+                        return self.unknown(addr(f), f, pool, &[], (l, c, Place::Member), format!("struct '{}' has no field '{}'", self.prog.structs[i].name, f));
                     }
                 },
                 Type::Error if f == "message" => Type::Str,
-                Type::Error => return self.unknown(addr(f), f, plain(["message"]), &[], (l, c), format!("error has no field '{}'", f)),
+                Type::Error => return self.unknown(addr(f), f, plain(["message"]), &[], (l, c, Place::Member), format!("error has no field '{}'", f)),
                 t => return err(l, c, format!("{} has no fields", self.show(&t))),
             },
             ExprKind::Index(x, i) => {
@@ -1230,7 +1229,7 @@ impl<'a> C<'a> {
                     (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => {
                         let (pool, msg) = (plain(methods(&tr)), format!("no method '{}' on {}", name, self.show(&tr)));
-                        return self.unknown(addr(name), name, pool, autofix::METHOD_ALIASES, (l, c), msg);
+                        return self.unknown(addr(name), name, pool, autofix::METHOD_ALIASES, (l, c, Place::Member), msg);
                     }
                 }
             }

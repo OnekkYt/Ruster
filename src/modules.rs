@@ -1,7 +1,7 @@
 //! Multi-file programs: the entry file plus every file it `use`s (transitively), merged into one Program.
 //! Module `m`'s items are renamed `m.<item>`; the parser already qualifies `m.x` written by an importer.
 use crate::ast::*;
-use crate::autofix::{best_match, has_use_autofix, suggest_suffix, tie_error, Fix, Match};
+use crate::autofix::{best_match, has_use_autofix, suggest_suffix, tie_error, Fix, Match, Place};
 use crate::error::CompileError;
 use crate::lexer::{self, Tok, Token};
 use crate::parser;
@@ -55,7 +55,7 @@ fn load_all(
                 let (line, col) = (toks[*at].line, toks[*at].col);
                 match best_match(u, &mods.iter().map(String::as_str).collect::<Vec<_>>(), &[]) {
                     Match::Fix(to) if fix => {
-                        fixes.push(Fix { file: k, line, col, from: std::mem::replace(u, to.clone()), to: to.clone() });
+                        fixes.push(Fix { file: k, line, col, from: std::mem::replace(u, to.clone()), to: to.clone(), place: Place::Here });
                         toks[*at].tok = Tok::Ident(to);
                     }
                     Match::Tie(opts) if fix => return Err(fail(CompileError { line, col, msg: tie_error(u, &opts) })),
@@ -96,6 +96,56 @@ fn load_all(
         prog.uses.push(files[k].1.clone());
     }
     Ok(prog)
+}
+
+/// Move each fix of the checker (those after the first `loaded`) to the word it changed in the source.
+pub fn locate(paths: &[String], fixes: &mut [Fix], loaded: usize) {
+    let mut toks: Vec<Option<Vec<Token>>> = vec![None; paths.len()];
+    let mut used: HashSet<(usize, u32, u32)> = fixes[..loaded].iter().map(|f| (f.file, f.line, f.col)).collect();
+    for f in &mut fixes[loaded..] {
+        let toks = toks[f.file].get_or_insert_with(|| {
+            let src = std::fs::read_to_string(&paths[f.file]).unwrap_or_default();
+            lexer::lex_with(src.strip_prefix('\u{feff}').unwrap_or(&src), true).unwrap_or_default()
+        });
+        let at = toks.iter().position(|t| (t.line, t.col) == (f.line, f.col) && !matches!(t.tok, Tok::Indent | Tok::Dedent));
+        if let Some(w) = at.and_then(|at| word_at(toks, at, f, |t| used.contains(&(f.file, t.line, t.col)))) {
+            used.insert((f.file, toks[w].line, toks[w].col));
+            // `m.word` is shown from its `m`.
+            let w = if f.place == Place::Type && f.from.contains('.') { w - 2 } else { w };
+            (f.line, f.col) = (toks[w].line, toks[w].col);
+        }
+    }
+}
+
+/// The token of the word `f` changed (the last part of `m.word`), seen from token `at`.
+fn word_at(toks: &[Token], at: usize, f: &Fix, used: impl Fn(&Token) -> bool) -> Option<usize> {
+    let op = |k: usize, ops: &[&str]| matches!(toks.get(k).map(|t| &t.tok), Some(Tok::Op(o)) if ops.contains(o));
+    let word = f.from.rsplit('.').next().unwrap();
+    let is_word = |k: &usize| matches!(&toks[*k].tok, Tok::Ident(n) if n == word);
+    match f.place {
+        Place::Here => Some(at),
+        Place::Field => {
+            // `name: (value)`: the value starts after the bracket
+            let colon = (0..at).rev().find(|&k| !op(k, &["("]))?;
+            colon.checked_sub(1).filter(is_word)
+        }
+        Place::Member => {
+            // Not one inside brackets that open on the way: `f(p.name).name`.
+            let (mut depth, mut low) = (0, 0);
+            (at..toks.len()).find(|&k| {
+                if op(k, &["(", "[", "{"]) { depth += 1 }
+                if op(k, &[")", "]", "}"]) { depth -= 1 }
+                low = low.min(depth);
+                depth == low && is_word(&k) && op(k.wrapping_sub(1), &["."]) && !used(&toks[k])
+            })
+        }
+        Place::Type => (at..toks.len()).find(|&k| {
+            let before = k.wrapping_sub(if f.from.contains('.') { 3 } else { 1 });
+            // `string: string`: the first is a name, unless `:` ends a `-> string:`
+            let fits = op(before, &["->"]) || (op(before, &[":", "[", "(", ","]) && !op(k + 1, &[":"]));
+            fits && is_word(&k) && !used(&toks[k])
+        }),
+    }
 }
 
 /// What `use` can name in a file at `path`: the std modules, `autofix`, and the other `.rus` files of `dir`.

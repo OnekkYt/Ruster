@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::autofix::{best_match, distance, suggest_suffix, tie_error, Fix, Match, GENERIC_TYPE_ALIASES, KW_ALIASES};
+use crate::autofix::{best_match, distance, suggest_suffix, tie_error, Fix, Match, Place, GENERIC_TYPE_ALIASES, KW_ALIASES};
 use crate::error::{err, CompileError};
 use crate::lexer::{Tok, Token, KEYWORDS};
 use std::cell::RefCell;
@@ -176,7 +176,7 @@ impl<'a> P<'a> {
         self.fixes.into_iter().map(|(w, from)| {
             let t = &self.t[w];
             let to = match &t.tok { Tok::Ident(n) => n.clone(), Tok::Kw(k) => k.to_string(), _ => unreachable!() };
-            Fix { file: 0, line: t.line, col: t.col, from, to }
+            Fix { file: 0, line: t.line, col: t.col, from, to, place: Place::Here }
         }).collect()
     }
 

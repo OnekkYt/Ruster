@@ -8,6 +8,19 @@ pub struct Fix {
     pub col: u32,
     pub from: String,
     pub to: String,
+    pub place: Place,
+}
+
+/// Where the word of a `Fix` is, seen from its `line` and `col`; the AST keeps no position for every name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Here,
+    /// After a `.` of the expression that starts there.
+    Member,
+    /// The `name:` before the value that starts there.
+    Field,
+    /// A type written in the statement or declaration that starts there.
+    Type,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

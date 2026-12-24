@@ -2943,8 +2943,8 @@ mod semantic_autofix {
     fn signatures_and_declarations() {
         runs(
             "struct P:\n    n: string\n    next: Pp?\n\nenum E:\n    A(v: Boolean)\n\nfn f(a: integer, b: integer) -> E?:\n    return E.A(v: a == b)\n\nfn main():\n    let p = P(n: \"n\", next: none)\n    print(p.n)\n    match f(1, 1).unwrap():\n        A(v): print(v)\n",
-            // both params of f report f's position: one line
-            &["0:1:1: string -> str", "0:1:1: Pp -> P", "0:5:1: Boolean -> bool", "0:8:1: integer -> int"],
+            // both params of f report the position of f; `modules::locate` tells them apart
+            &["0:1:1: string -> str", "0:1:1: Pp -> P", "0:5:1: Boolean -> bool", "0:8:1: integer -> int", "0:8:1: integer -> int"],
             "n\ntrue\n",
         );
     }
@@ -3060,6 +3060,13 @@ fn keyword_and_name_typos_together() {
     let (code, err, bin) = build_files("mixed", &[("main.rus", typo), ("shapes.rus", module_typo)]);
     assert_eq!(code, 0, "{err}");
     assert!(bin == want);
+    for l in err.lines() {
+        // every line points at the word it names
+        let p: Vec<&str> = l.splitn(4, ':').collect();
+        let text = if p[0] == "main.rus" { typo } else { module_typo };
+        let at = &text.lines().nth(p[1].parse::<usize>().unwrap() - 1).unwrap()[p[2].parse::<usize>().unwrap() - 1..];
+        assert!(at.starts_with(p[3].split('\'').nth(1).unwrap()), "{l}");
+    }
     let words: Vec<&str> = err.lines().map(|l| l.split("fixed ").nth(1).unwrap()).collect();
     assert_eq!(words, [
         "'import' -> 'use'", "'shaps' -> 'shapes'", "'def' -> 'fn'", "'val' -> 'let'", "'ui.windw' -> 'ui.window'",
@@ -3071,4 +3078,43 @@ fn keyword_and_name_typos_together() {
     assert_eq!(code, 1);
     assert!(err.contains("main.rus:6:5: fixed 'val' -> 'let'\n"), "{err}");
     assert!(err.ends_with("shapes.rus:7:9: error: enum 'shapes.Shape' has no variant 'Sqaure' (did you mean 'Square'?)\n"), "{err}");
+}
+
+/// The checker's fixes are printed at the word itself, one line each, though the AST has no position for it.
+#[test]
+fn fixes_of_types_and_members_have_their_own_position() {
+    let src = r#"use autofix
+struct P:
+    name: int
+    string: string
+    nam2: string
+fn f(string: string, b: string) -> string:
+    return b
+fn g(p: P) -> P:
+    return p
+fn main():
+    let p = P(name: (1), string: "a", nam2: "b")
+    print(g(p).nmae + g(P(nmae: ((3)), string: "", nam2: "")).nmae)
+    let k: map[string, list[string]] = {"a": ["b"]}
+    print((k.get("a").unwrap()).lenght())
+    print([p.name].lenght() + [p.nmae].lenght())
+"#;
+    let (code, err, _) = build_files("fix_pos", &[("tr.rus", src)]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.lines().collect::<Vec<_>>(), [
+        "tr.rus:4:13: fixed 'string' -> 'str'",
+        "tr.rus:5:11: fixed 'string' -> 'str'",
+        "tr.rus:6:14: fixed 'string' -> 'str'",
+        "tr.rus:6:25: fixed 'string' -> 'str'",
+        "tr.rus:6:36: fixed 'string' -> 'str'",
+        "tr.rus:12:16: fixed 'nmae' -> 'name'",
+        "tr.rus:12:27: fixed 'nmae' -> 'name'",
+        "tr.rus:12:63: fixed 'nmae' -> 'name'",
+        "tr.rus:13:16: fixed 'string' -> 'str'",
+        "tr.rus:13:29: fixed 'string' -> 'str'",
+        "tr.rus:14:33: fixed 'lenght' -> 'len'",
+        "tr.rus:15:20: fixed 'lenght' -> 'len'",
+        "tr.rus:15:34: fixed 'nmae' -> 'name'",
+        "tr.rus:15:40: fixed 'lenght' -> 'len'",
+    ]);
 }

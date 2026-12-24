@@ -8,7 +8,9 @@ fn front(file: &str) -> Result<(ruster::ast::Program, Vec<String>), (String, Com
         print_fixes(&files, fixes);
         (files[i].clone(), e)
     })?;
+    let loaded = fixes.len();
     let checked = types::check_with_autofix(&mut prog, &autofix, &mut fixes);
+    modules::locate(&files, &mut fixes, loaded);
     print_fixes(&files, fixes);
     checked.map_err(|(i, e)| (files[i].clone(), e))?;
     Ok((prog, files))
