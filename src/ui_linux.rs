@@ -1,75 +1,91 @@
 //! `ui` runtime for the Linux target (GTK 3): one top-level window with vertical GtkBox layout,
-//! scrolled GtkTextView, GtkButton, GtkDrawingArea (Cairo/Pango), and GtkMessageDialog.
+//! scrolled GtkTextView, GtkButton, GtkDrawingArea (Cairo/Pango), and GtkMessageDialog. The widgets and dialogs of
+//! milestone 9 are in `ui_linux_widgets.rs`.
 //! Window object (`ui_window_drop`): [16] GtkWindow*, [24] closed, [32] children list (owned),
-//! [40] GtkBox*, [48] first GtkTextView* (non-owning), [56] close_pending.
-//! Widget object (`ui_widget_drop`): [16] GtkWidget*, [24] closed, [32] handler closure (owned),
-//! [40] cairo_t* (canvas only, while draw runs).
+//! [40] GtkBox*, [48] first text widget (non-owning), [56] close_pending, [64] GtkBox* around the menu bar and [40],
+//! [72] GtkMenuBar* or 0, [80] on_key closure (owned).
+//! Widget object (`ui_widget_drop`; also a box, a menu, a menu item and a timer; all are in the window's children list):
+//! [16] GObject*, [24] closed, [32] handler closure (owned), [40] by kind: cairo_t* of a canvas while draw runs, GtkBox*
+//! of a box, last selected index of a list box; [48], [56] more handler closures (owned), [64] GSource id of a timer.
+//! Layout: every box is a GtkBox; the children that share its free space have the same size through a GtkSizeGroup
+//! (GtkBox alone would share only what is left over beyond their natural sizes), and are expanded by GTK's
+//! hexpand/vexpand, which spreads from a widget to the boxes around it.
 use crate::ir::{Abi, BinOp, FOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{bin, call, cmp, count_loop, data, elem_at, k, load, lp, panic_if, str_new};
+use crate::runtime::{bin, bytes, call, cmp, count_loop, data, elem_at, k, load, lp, panic_if, str_new};
 use crate::x86::Cond;
 
-const LIBC: &str = "libc.so.6";
-const GLIB: &str = "libglib-2.0.so.0";
-const GOBJECT: &str = "libgobject-2.0.so.0";
-const GTK: &str = "libgtk-3.so.0";
+pub(crate) const LIBC: &str = "libc.so.6";
+pub(crate) const GLIB: &str = "libglib-2.0.so.0";
+pub(crate) const GOBJECT: &str = "libgobject-2.0.so.0";
+pub(crate) const GTK: &str = "libgtk-3.so.0";
 const CAIRO: &str = "libcairo.so.2";
 const PANGOCAIRO: &str = "libpangocairo-1.0.so.0";
 
 // Window object fields
-const GTK_WIDGET: i32 = 16;
-const CLOSED: i32 = 24;
+pub(crate) const GTK_WIDGET: i32 = 16;
+pub(crate) const CLOSED: i32 = 24;
 const CHILDREN: i32 = 32;
-const BOX: i32 = 40;
-const FIRST_TEXT: i32 = 48;
+pub(crate) const BOX: i32 = 40;
+pub(crate) const FIRST_TEXT: i32 = 48;
 const CLOSE_PENDING: i32 = 56;
-const WINDOW_SIZE: i64 = 64;
+pub(crate) const OUTER: i32 = 64;
+pub(crate) const MENU_BAR: i32 = 72;
+pub(crate) const ON_KEY: i32 = 80;
+const WINDOW_SIZE: i64 = 88;
 
-// Widget object fields (GTK_WIDGET and CLOSED match Window)
-const HANDLER: i32 = 32;
+// Widget object fields (GTK_WIDGET and CLOSED match Window; BOX of a box too)
+pub(crate) const HANDLER: i32 = 32;
 const CAIRO_CR: i32 = 40;
-const WIDGET_SIZE: i64 = 48;
+pub(crate) const LAST_INDEX: i32 = 40;
+pub(crate) const HANDLER2: i32 = 48;
+pub(crate) const HANDLER3: i32 = 56;
+pub(crate) const SOURCE: i32 = 64;
+const WIDGET_SIZE: i64 = 72;
+
+/// `ui_attach_widget`: shares the free width of a row, the free height of a column.
+pub(crate) const WIDE: i64 = 1;
+pub(crate) const HIGH: i64 = 2;
 
 // GTK 3 constants
 const GTK_WINDOW_TOPLEVEL: i64 = 0;
-const GTK_ORIENTATION_VERTICAL: i64 = 1;
-const GTK_POLICY_AUTOMATIC: i64 = 1;
-const GTK_SHADOW_IN: i64 = 1;
+pub(crate) const GTK_ORIENTATION_HORIZONTAL: i64 = 0;
+pub(crate) const GTK_ORIENTATION_VERTICAL: i64 = 1;
+const GTK_ALIGN_BASELINE: i64 = 4;
+pub(crate) const GTK_POLICY_AUTOMATIC: i64 = 1;
+pub(crate) const GTK_SHADOW_IN: i64 = 1;
 const GTK_WRAP_WORD_CHAR: i64 = 3;
-const GTK_DIALOG_MODAL: i64 = 1;
-const GTK_DIALOG_DESTROY_WITH_PARENT: i64 = 2;
-const GTK_MESSAGE_INFO: i64 = 0;
-const GTK_BUTTONS_OK: i64 = 1;
 const MARGIN: i64 = 8;
+const MIN_BUTTON: i64 = 75;
 const TEXT_ITER_SIZE: i64 = 128;
 
-fn sysv(f: &mut FnBuilder, lib: &'static str, sym: &'static str, args: Vec<V>) -> V {
+pub(crate) fn sysv(f: &mut FnBuilder, lib: &'static str, sym: &'static str, args: Vec<V>) -> V {
     let r = f.vreg();
     f.push(CallSysV(Some(r), lib, sym, args, vec![]));
     r
 }
 
-fn sysv_void(f: &mut FnBuilder, lib: &'static str, sym: &'static str, args: Vec<V>) {
+pub(crate) fn sysv_void(f: &mut FnBuilder, lib: &'static str, sym: &'static str, args: Vec<V>) {
     f.push(CallSysV(None, lib, sym, args, vec![]));
 }
 
-fn cairo_void(f: &mut FnBuilder, sym: &'static str, iargs: Vec<V>, fargs: Vec<V>) {
+pub(crate) fn cairo_void(f: &mut FnBuilder, sym: &'static str, iargs: Vec<V>, fargs: Vec<V>) {
     f.push(CallSysV(None, CAIRO, sym, iargs, fargs));
 }
 
-fn u32_mask(f: &mut FnBuilder, v: V) -> V {
+pub(crate) fn u32_mask(f: &mut FnBuilder, v: V) -> V {
     let mask = k(f, 0xffff_ffff);
     bin(f, BinOp::And, v, mask)
 }
 
-fn f64_k(f: &mut FnBuilder, val: f64) -> V { k(f, val.to_bits() as i64) }
+pub(crate) fn f64_k(f: &mut FnBuilder, val: f64) -> V { k(f, val.to_bits() as i64) }
 
-fn int_to_f(f: &mut FnBuilder, v: V) -> V {
+pub(crate) fn int_to_f(f: &mut FnBuilder, v: V) -> V {
     let r = f.vreg();
     f.push(IntToF(r, v));
     r
 }
 
-fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
+pub(crate) fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
     let r = f.vreg();
     f.push(FBin(op, r, a, b));
     r
@@ -106,6 +122,31 @@ fn clamp_min1(f: &mut FnBuilder, v: V) -> V {
     r
 }
 
+/// Panics unless this is the main thread (only threaded programs have others).
+pub(crate) fn main_thread_only(f: &mut FnBuilder, threaded: bool, loc: V) {
+    if threaded {
+        let (zero, tls) = (k(f, 0), call(f, "os_tls_get", vec![]));
+        let main = load(f, tls, crate::runtime::TLS_IS_MAIN);
+        let not_main = cmp(f, Cond::E, main, zero);
+        panic_if(f, not_main, "msg_ui_main_thread", loc);
+    }
+}
+
+/// Calls the closure `cb` with `args`, holding it for the time of the call: the handler may replace itself.
+pub(crate) fn run_handler(f: &mut FnBuilder, cb: V, args: &[V]) {
+    f.push(Call(None, "rt_inc".into(), vec![cb]));
+    let code = load(f, cb, 16);
+    f.push(CallInd(None, code, [&[cb], args].concat()));
+    f.push(Call(None, "rt_dec".into(), vec![cb]));
+}
+
+/// g_signal_connect(gw, signal, cb, w); `sig` is a rodata name.
+pub(crate) fn connect(f: &mut FnBuilder, gw: V, sig: &str, cb: &str, w: V) {
+    let (zero, sig, code) = (k(f, 0), data(f, sig), f.vreg());
+    f.push(AddrFunc(code, cb.into()));
+    sysv_void(f, GOBJECT, "g_signal_connect_data", vec![gw, sig, code, w, zero, zero]);
+}
+
 /// ui_gtk_init(loc): lazily runs gtk_init_check(NULL, NULL) once; panics `cannot create the window` on failure.
 fn ui_gtk_init() -> Func {
     let mut f = FnBuilder::new("ui_gtk_init", 1);
@@ -138,6 +179,18 @@ fn ui_utf8_cstr() -> Func {
     f.finish()
 }
 
+/// ui_str(cstr) -> new Ruster string (the C string stays with the caller).
+fn ui_str() -> Func {
+    let mut f = FnBuilder::new("ui_str", 1);
+    let cstr = f.param(0);
+    let len = sysv(&mut f, LIBC, "strlen", vec![cstr]);
+    let s = str_new(&mut f, len);
+    let dst = bytes(&mut f, s);
+    f.push(Call(None, "rt_memcpy".into(), vec![dst, cstr, len]));
+    f.push(Ret(Some(s)));
+    f.finish()
+}
+
 /// ui_check_open(obj, loc): panics `the window is closed` once the window was destroyed.
 fn ui_check_open() -> Func {
     let mut f = FnBuilder::new("ui_check_open", 2);
@@ -153,12 +206,7 @@ fn rt_ui_window(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_ui_window", 4);
     let (title, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3));
     let (made, zero, one) = (data(&mut f, "ui_window_made"), k(&mut f, 0), k(&mut f, 1));
-    if threaded {
-        let tls = call(&mut f, "os_tls_get", vec![]);
-        let main = load(&mut f, tls, crate::runtime::TLS_IS_MAIN);
-        let not_main = cmp(&mut f, Cond::E, main, zero);
-        panic_if(&mut f, not_main, "msg_ui_main_thread", loc);
-    }
+    main_thread_only(&mut f, threaded, loc);
     let again = load(&mut f, made, 0);
     panic_if(&mut f, again, "msg_ui_one_window", loc);
     f.push(Call(None, "ui_gtk_init".into(), vec![loc]));
@@ -177,10 +225,13 @@ fn rt_ui_window(threaded: bool) -> Func {
     let (cw, ch) = (clamp_min1(&mut f, w), clamp_min1(&mut f, h));
     sysv_void(&mut f, GTK, "gtk_window_set_default_size", vec![gw, cw, ch]);
 
-    let (orient, spacing) = (k(&mut f, GTK_ORIENTATION_VERTICAL), k(&mut f, MARGIN));
-    let vbox = sysv(&mut f, GTK, "gtk_box_new", vec![orient, spacing]);
-    sysv_void(&mut f, GTK, "gtk_container_set_border_width", vec![vbox, spacing]);
-    sysv_void(&mut f, GTK, "gtk_container_add", vec![gw, vbox]);
+    let (orient, margin) = (k(&mut f, GTK_ORIENTATION_VERTICAL), k(&mut f, MARGIN));
+    let outer = sysv(&mut f, GTK, "gtk_box_new", vec![orient, zero]); // the menu bar goes above vbox, without a margin
+    sysv_void(&mut f, GTK, "gtk_container_add", vec![gw, outer]);
+    let vbox = call(&mut f, "ui_box_new", vec![orient]);
+    sysv_void(&mut f, GTK, "gtk_container_set_border_width", vec![vbox, margin]);
+    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![outer, vbox, one, one, zero]);
+    sysv_void(&mut f, GTK, "gtk_widget_show_all", vec![outer]);
 
     let (kids, drop, osize) = (call(&mut f, "rt_list_new", vec![zero, one]), f.vreg(), k(&mut f, WINDOW_SIZE));
     f.push(AddrFunc(drop, "ui_window_drop".into()));
@@ -192,17 +243,32 @@ fn rt_ui_window(threaded: bool) -> Func {
         (BOX, vbox),
         (FIRST_TEXT, zero),
         (CLOSE_PENDING, zero),
+        (OUTER, outer),
+        (MENU_BAR, zero),
+        (ON_KEY, zero),
     ] {
         f.push(Store(win, off, v));
     }
     let cur = data(&mut f, "ui_window");
     f.push(Store(cur, 0, win));
 
-    let (sig, cb) = (data(&mut f, "ui_sig_destroy"), f.vreg());
-    f.push(AddrFunc(cb, "ui_on_destroy".into()));
-    sysv_void(&mut f, GOBJECT, "g_signal_connect_data", vec![gw, sig, cb, win, zero, zero]);
-
+    connect(&mut f, gw, "ui_sig_destroy", "ui_on_destroy", win);
     f.push(Ret(Some(win)));
+    f.finish()
+}
+
+/// ui_box_new(orientation) -> GtkBox* with 8 px between its children and its size group in the data "ui_share".
+fn ui_box_new() -> Func {
+    let mut f = FnBuilder::new("ui_box_new", 1);
+    let orient = f.param(0);
+    let (zero, one, margin, key) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, MARGIN), data(&mut f, "ui_share"));
+    let b = sysv(&mut f, GTK, "gtk_box_new", vec![orient, margin]);
+    sysv_void(&mut f, GTK, "gtk_box_set_baseline_position", vec![b, zero]); // a row's one-line widgets stay at the top
+    let mode = bin(&mut f, BinOp::Add, orient, one); // GTK_SIZE_GROUP_HORIZONTAL or _VERTICAL
+    let group = sysv(&mut f, GTK, "gtk_size_group_new", vec![mode]);
+    // shortcut: the group is never freed; give it to the box's destruction if a program can have many windows
+    sysv_void(&mut f, GOBJECT, "g_object_set_data", vec![b, key, group]);
+    f.push(Ret(Some(b)));
     f.finish()
 }
 
@@ -229,10 +295,21 @@ fn ui_on_destroy() -> Func {
     count_loop(&mut f, n, 1, |f, i| {
         let a = elem_at(f, kids, i);
         let w = load(f, a, 0);
-        let cb = load(f, w, HANDLER);
-        f.push(Store(w, HANDLER, zero));
-        f.push(Call(None, "rt_dec".into(), vec![cb]));
+        for slot in [HANDLER, HANDLER2, HANDLER3] {
+            let cb = load(f, w, slot);
+            f.push(Store(w, slot, zero));
+            f.push(Call(None, "rt_dec".into(), vec![cb]));
+        }
+        let (sid, stop, next) = (load(f, w, SOURCE), f.block(), f.block());
+        f.push(Branch(sid, stop, next));
+        f.switch_to(stop);
+        sysv_void(f, GLIB, "g_source_remove", vec![sid]);
+        f.push(Jump(next));
+        f.switch_to(next);
     });
+    let key = load(&mut f, win, ON_KEY);
+    f.push(Store(win, ON_KEY, zero));
+    f.push(Call(None, "rt_dec".into(), vec![key]));
     f.push(Call(None, "rt_dec".into(), vec![kids]));
 
     let (cancel_idle, after_idle) = (f.block(), f.block());
@@ -280,18 +357,21 @@ fn ui_window_drop() -> Func {
     f.finish()
 }
 
-/// ui_widget_drop(w): releases its handler closure and native widget ref.
+/// ui_widget_drop(w): releases its handler closures and native ref.
 fn ui_widget_drop() -> Func {
     let mut f = FnBuilder::new("ui_widget_drop", 1);
     let w = f.param(0);
-    let (cb, gw) = (load(&mut f, w, HANDLER), load(&mut f, w, GTK_WIDGET));
-    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    for slot in [HANDLER, HANDLER2, HANDLER3] {
+        let cb = load(&mut f, w, slot);
+        f.push(Call(None, "rt_dec".into(), vec![cb]));
+    }
+    let gw = load(&mut f, w, GTK_WIDGET);
     sysv_void(&mut f, GOBJECT, "g_object_unref", vec![gw]);
     f.push(Ret(None));
     f.finish()
 }
 
-/// rt_ui_run(win, loc): shows the window, focuses the first text box, and runs gtk_main until destroyed.
+/// rt_ui_run(win, loc): shows the window, focuses the first text box or input, and runs gtk_main until destroyed.
 fn rt_ui_run() -> Func {
     let mut f = FnBuilder::new("rt_ui_run", 2);
     let win = f.param(0);
@@ -301,7 +381,7 @@ fn rt_ui_run() -> Func {
     f.push(Branch(closed, done, open));
     f.switch_to(open);
     let gw = load(&mut f, win, GTK_WIDGET);
-    sysv_void(&mut f, GTK, "gtk_widget_show_all", vec![gw]);
+    sysv_void(&mut f, GTK, "gtk_widget_show", vec![gw]); // not show_all: empty boxes stay hidden
     let ft = load(&mut f, win, FIRST_TEXT);
     f.push(Branch(ft, focus, after_focus));
     f.switch_to(focus);
@@ -399,66 +479,98 @@ fn rt_ui_set_title() -> Func {
     f.finish()
 }
 
-/// rt_ui_alert(msg, loc): an OK GtkMessageDialog, modal to the open window if one exists.
-fn rt_ui_alert(threaded: bool) -> Func {
-    let mut f = FnBuilder::new("rt_ui_alert", 2);
-    let (msg, loc) = (f.param(0), f.param(1));
-    if threaded {
-        let zero = k(&mut f, 0);
-        let tls = call(&mut f, "os_tls_get", vec![]);
-        let main = load(&mut f, tls, crate::runtime::TLS_IS_MAIN);
-        let not_main = cmp(&mut f, Cond::E, main, zero);
-        panic_if(&mut f, not_main, "msg_ui_main_thread", loc);
-    }
-    f.push(Call(None, "ui_gtk_init".into(), vec![loc]));
-    let cmsg = call(&mut f, "ui_utf8_cstr", vec![msg]);
-    let (parent, flags) = (f.vreg(), f.vreg());
-    let (zero, modal, modal_parent) = (k(&mut f, 0), k(&mut f, GTK_DIALOG_MODAL), k(&mut f, GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT));
-    f.push(Copy(parent, zero));
-    f.push(Copy(flags, modal));
-    let (has, own, show) = (f.block(), f.block(), f.block());
-    let cur = data(&mut f, "ui_window");
-    let win = load(&mut f, cur, 0);
-    f.push(Branch(win, has, show));
-    f.switch_to(has);
-    let closed = load(&mut f, win, CLOSED);
-    f.push(Branch(closed, show, own));
-    f.switch_to(own);
-    let gw = load(&mut f, win, GTK_WIDGET);
-    f.push(Copy(parent, gw));
-    f.push(Copy(flags, modal_parent));
-    f.push(Jump(show));
-    f.switch_to(show);
-    let (info, ok_btn, fmt, title) = (k(&mut f, GTK_MESSAGE_INFO), k(&mut f, GTK_BUTTONS_OK), data(&mut f, "ui_fmt_s"), data(&mut f, "ui_alert_title"));
-    let dlg = sysv(&mut f, GTK, "gtk_message_dialog_new", vec![parent, flags, info, ok_btn, fmt, cmsg]);
-    sysv_void(&mut f, GTK, "gtk_window_set_title", vec![dlg, title]);
-    sysv_void(&mut f, GTK, "gtk_dialog_run", vec![dlg]);
-    sysv_void(&mut f, GTK, "gtk_widget_destroy", vec![dlg]);
-    sysv_void(&mut f, GLIB, "g_free", vec![cmsg]);
-    f.push(Ret(None));
-    f.finish()
-}
-
-/// ui_attach_widget(win, gw, pack_widget, expand) -> widget: sinks gw's floating ref (or increments it),
-/// packs pack_widget into win's vertical box, shows it, allocates the widget object and appends it to win's list.
-fn ui_attach_widget() -> Func {
-    let mut f = FnBuilder::new("ui_attach_widget", 4);
-    let (win, gw, pack_widget, expand) = (f.param(0), f.param(1), f.param(2), f.param(3));
+/// ui_new_widget(gw) -> widget object: takes over gw's floating reference (or adds one) and puts the object in the
+/// window's children list, which closes it with the window. Callers checked that the window is open.
+fn ui_new_widget() -> Func {
+    let mut f = FnBuilder::new("ui_new_widget", 1);
+    let gw = f.param(0);
     let zero = k(&mut f, 0);
     sysv_void(&mut f, GOBJECT, "g_object_ref_sink", vec![gw]);
-    let vbox = load(&mut f, win, BOX);
-    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![vbox, pack_widget, expand, expand, zero]);
-    sysv_void(&mut f, GTK, "gtk_widget_show_all", vec![pack_widget]);
     let (size, drop) = (k(&mut f, WIDGET_SIZE), f.vreg());
     f.push(AddrFunc(drop, "ui_widget_drop".into()));
     let w = call(&mut f, "rt_alloc", vec![size, drop]);
-    for (off, v) in [(GTK_WIDGET, gw), (CLOSED, zero), (HANDLER, zero), (CAIRO_CR, zero)] {
+    for (off, v) in [(GTK_WIDGET, gw), (CLOSED, zero), (HANDLER, zero), (CAIRO_CR, zero), (HANDLER2, zero), (HANDLER3, zero), (SOURCE, zero)] {
         f.push(Store(w, off, v));
     }
+    let win = data(&mut f, "ui_window");
+    let win = load(&mut f, win, 0);
     let kids = load(&mut f, win, CHILDREN);
     f.push(Call(None, "rt_inc".into(), vec![w]));
     f.push(Call(None, "rt_list_push".into(), vec![kids, w]));
     f.push(Ret(Some(w)));
+    f.finish()
+}
+
+/// ui_attach_widget(parent, gw, outer, share) -> widget object for gw. Packs outer (gw or the scrolled window around
+/// it) into parent, a window or a box, and shows it and the boxes around it, which are hidden while empty.
+/// share: `WIDE | HIGH`; each box around it that then holds something sharing its free space shares too.
+fn ui_attach_widget() -> Func {
+    let mut f = FnBuilder::new("ui_attach_widget", 4);
+    let (parent, gw, outer, share) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    let (zero, one, wide, high) = (k(&mut f, 0), k(&mut f, 1), f.vreg(), k(&mut f, HIGH));
+    let w = call(&mut f, "ui_new_widget", vec![gw]);
+    let b = load(&mut f, parent, BOX);
+    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![b, outer, zero, one, zero]);
+    f.push(Bin(BinOp::And, wide, share, one));
+    let high = bin(&mut f, BinOp::And, share, high);
+    let high = cmp(&mut f, Cond::Ne, high, zero);
+    sysv_void(&mut f, GTK, "gtk_widget_set_hexpand", vec![outer, wide]);
+    sysv_void(&mut f, GTK, "gtk_widget_set_vexpand", vec![outer, high]);
+    let (line, show, head, row, column, group, next, up, done) =
+        (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(high, show, line));
+    f.switch_to(line); // one-line widgets of a row stand on one line of text
+    let baseline = k(&mut f, GTK_ALIGN_BASELINE);
+    sysv_void(&mut f, GTK, "gtk_widget_set_valign", vec![outer, baseline]);
+    f.push(Jump(show));
+    f.switch_to(show);
+    sysv_void(&mut f, GTK, "gtk_widget_show_all", vec![outer]);
+    let win = data(&mut f, "ui_window");
+    let win = load(&mut f, win, 0);
+    let (root, cur) = (load(&mut f, win, BOX), f.vreg());
+    f.push(Copy(cur, outer));
+    f.push(Jump(head));
+
+    f.switch_to(head); // cur is in b; wide, high: cur shares the free width, height
+    let b = sysv(&mut f, GTK, "gtk_widget_get_parent", vec![cur]);
+    sysv_void(&mut f, GTK, "gtk_widget_show", vec![b]);
+    let vertical = sysv(&mut f, GTK, "gtk_orientable_get_orientation", vec![b]);
+    let vertical = u32_mask(&mut f, vertical);
+    f.push(Branch(vertical, column, row));
+    f.switch_to(row);
+    f.push(Branch(wide, group, next));
+    f.switch_to(column);
+    f.push(Branch(high, group, next));
+    f.switch_to(group);
+    let key = data(&mut f, "ui_share");
+    let sg = sysv(&mut f, GOBJECT, "g_object_get_data", vec![b, key]);
+    sysv_void(&mut f, GTK, "gtk_size_group_add_widget", vec![sg, cur]); // does nothing when cur is in it
+    f.push(Jump(next));
+    f.switch_to(next);
+    let top = cmp(&mut f, Cond::E, b, root);
+    f.push(Branch(top, done, up));
+    f.switch_to(up);
+    f.push(Bin(BinOp::Or, wide, wide, vertical)); // a column always shares the width of a row
+    f.push(Copy(cur, b));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Ret(Some(w)));
+    f.finish()
+}
+
+/// ui_first_text(gw): run() gives the first text box or input the focus.
+fn ui_first_text() -> Func {
+    let mut f = FnBuilder::new("ui_first_text", 1);
+    let (gw, first, later) = (f.param(0), f.block(), f.block());
+    let win = data(&mut f, "ui_window");
+    let win = load(&mut f, win, 0);
+    let had = load(&mut f, win, FIRST_TEXT);
+    f.push(Branch(had, later, first));
+    f.switch_to(first);
+    f.push(Store(win, FIRST_TEXT, gw));
+    f.push(Jump(later));
+    f.switch_to(later);
+    f.push(Ret(None));
     f.finish()
 }
 
@@ -467,9 +579,9 @@ fn rt_ui_textbox() -> Func {
     let mut f = FnBuilder::new("rt_ui_textbox", 2);
     let (win, loc) = (f.param(0), f.param(1));
     f.push(Call(None, "ui_check_open".into(), vec![win, loc]));
-    let (zero, one, policy, shadow, wrap) = (
+    let (zero, share, policy, shadow, wrap) = (
         k(&mut f, 0),
-        k(&mut f, 1),
+        k(&mut f, WIDE | HIGH),
         k(&mut f, GTK_POLICY_AUTOMATIC),
         k(&mut f, GTK_SHADOW_IN),
         k(&mut f, GTK_WRAP_WORD_CHAR),
@@ -481,14 +593,8 @@ fn rt_ui_textbox() -> Func {
     sysv_void(&mut f, GTK, "gtk_text_view_set_wrap_mode", vec![tv, wrap]);
     sysv_void(&mut f, GTK, "gtk_text_view_set_accepts_tab", vec![tv, zero]);
     sysv_void(&mut f, GTK, "gtk_container_add", vec![sw, tv]);
-    let w = call(&mut f, "ui_attach_widget", vec![win, tv, sw, one]);
-    let (first, later) = (f.block(), f.block());
-    let had = load(&mut f, win, FIRST_TEXT);
-    f.push(Branch(had, later, first));
-    f.switch_to(first);
-    f.push(Store(win, FIRST_TEXT, tv));
-    f.push(Jump(later));
-    f.switch_to(later);
+    let w = call(&mut f, "ui_attach_widget", vec![win, tv, sw, share]);
+    f.push(Call(None, "ui_first_text".into(), vec![tv]));
     f.push(Ret(Some(w)));
     f.finish()
 }
@@ -500,17 +606,14 @@ fn rt_ui_text() -> Func {
     f.push(Call(None, "ui_check_open".into(), vec![tb, loc]));
     let tv = load(&mut f, tb, GTK_WIDGET);
     let buf = sysv(&mut f, GTK, "gtk_text_view_get_buffer", vec![tv]);
-    let (two_iters, iter_sz, one, c24) = (k(&mut f, 2 * TEXT_ITER_SIZE), k(&mut f, TEXT_ITER_SIZE), k(&mut f, 1), k(&mut f, 24));
+    let (two_iters, iter_sz, one) = (k(&mut f, 2 * TEXT_ITER_SIZE), k(&mut f, TEXT_ITER_SIZE), k(&mut f, 1));
     let iters = call(&mut f, "rt_mem_alloc", vec![two_iters]);
     let iter_end = bin(&mut f, BinOp::Add, iters, iter_sz);
     sysv_void(&mut f, GTK, "gtk_text_buffer_get_start_iter", vec![buf, iters]);
     sysv_void(&mut f, GTK, "gtk_text_buffer_get_end_iter", vec![buf, iter_end]);
     let cstr = sysv(&mut f, GTK, "gtk_text_buffer_get_text", vec![buf, iters, iter_end, one]);
     f.push(Call(None, "rt_mem_free".into(), vec![iters]));
-    let len = sysv(&mut f, LIBC, "strlen", vec![cstr]);
-    let s = str_new(&mut f, len);
-    let dst = bin(&mut f, BinOp::Add, s, c24);
-    f.push(Call(None, "rt_memcpy".into(), vec![dst, cstr, len]));
+    let s = call(&mut f, "ui_str", vec![cstr]);
     sysv_void(&mut f, GLIB, "g_free", vec![cstr]);
     f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
     f.push(Ret(Some(s)));
@@ -538,30 +641,31 @@ fn rt_ui_button() -> Func {
     let cl = call(&mut f, "ui_utf8_cstr", vec![label]);
     let btn = sysv(&mut f, GTK, "gtk_button_new_with_label", vec![cl]);
     sysv_void(&mut f, GLIB, "g_free", vec![cl]);
-    let zero = k(&mut f, 0);
+    let (zero, min, natural) = (k(&mut f, 0), k(&mut f, MIN_BUTTON), k(&mut f, -1));
+    sysv_void(&mut f, GTK, "gtk_widget_set_size_request", vec![btn, min, natural]);
     let w = call(&mut f, "ui_attach_widget", vec![win, btn, btn, zero]);
-    let (sig, cb) = (data(&mut f, "ui_sig_clicked"), f.vreg());
-    f.push(AddrFunc(cb, "ui_on_click_cb".into()));
-    sysv_void(&mut f, GOBJECT, "g_signal_connect_data", vec![btn, sig, cb, w, zero, zero]);
+    connect(&mut f, btn, "ui_sig_clicked", "ui_on_click_cb", w);
     f.push(Ret(Some(w)));
     f.finish()
 }
 
-/// ui_on_click_cb(btn, w) (Abi::SysV): dispatches the button's on_click closure if the widget is open.
-fn ui_on_click_cb() -> Func {
-    let mut f = FnBuilder::new("ui_on_click_cb", 2);
-    let w = f.param(1);
-    let (open, run, done) = (f.block(), f.block(), f.block());
+/// Signal handler (Abi::SysV) `name(instance, .., w)` with `nparams` parameters, for every signal without a result:
+/// calls the closure in `slot` of w unless the window is closed or a change made by code causes the signal.
+pub(crate) fn signal_cb(name: &str, nparams: u32, slot: i32) -> Func {
+    let mut f = FnBuilder::new(name, nparams);
+    let w = f.param(nparams - 1);
+    let (open, loud, run, done) = (f.block(), f.block(), f.block(), f.block());
     let closed = load(&mut f, w, CLOSED);
     f.push(Branch(closed, done, open));
     f.switch_to(open);
-    let cb = load(&mut f, w, HANDLER);
+    let quiet = data(&mut f, "ui_quiet");
+    let quiet = load(&mut f, quiet, 0);
+    f.push(Branch(quiet, done, loud));
+    f.switch_to(loud);
+    let cb = load(&mut f, w, slot);
     f.push(Branch(cb, run, done));
     f.switch_to(run);
-    f.push(Call(None, "rt_inc".into(), vec![cb]));
-    let code = load(&mut f, cb, 16);
-    f.push(CallInd(None, code, vec![cb]));
-    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    run_handler(&mut f, cb, &[]);
     f.push(Jump(done));
     f.switch_to(done);
     f.push(Ret(None));
@@ -570,12 +674,13 @@ fn ui_on_click_cb() -> Func {
     f
 }
 
-fn rt_ui_on_click() -> Func {
-    let mut f = FnBuilder::new("rt_ui_on_click", 3);
-    let (btn, cb, loc) = (f.param(0), f.param(1), f.param(2));
-    f.push(Call(None, "ui_check_open".into(), vec![btn, loc]));
-    let old = load(&mut f, btn, HANDLER);
-    f.push(Store(btn, HANDLER, cb));
+/// `name(w, cb, loc)`: cb moves into `slot` of w, the handler it replaces is released.
+pub(crate) fn set_handler(name: &str, slot: i32) -> Func {
+    let mut f = FnBuilder::new(name, 3);
+    let (w, cb, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let old = load(&mut f, w, slot);
+    f.push(Store(w, slot, cb));
     f.push(Call(None, "rt_dec".into(), vec![old]));
     f.push(Ret(None));
     f.finish()
@@ -596,12 +701,10 @@ fn rt_ui_canvas() -> Func {
     let mut f = FnBuilder::new("rt_ui_canvas", 2);
     let (win, loc) = (f.param(0), f.param(1));
     f.push(Call(None, "ui_check_open".into(), vec![win, loc]));
-    let (zero, one) = (k(&mut f, 0), k(&mut f, 1));
+    let share = k(&mut f, WIDE | HIGH);
     let da = sysv(&mut f, GTK, "gtk_drawing_area_new", vec![]);
-    let cv = call(&mut f, "ui_attach_widget", vec![win, da, da, one]);
-    let (sig, cb) = (data(&mut f, "ui_sig_draw"), f.vreg());
-    f.push(AddrFunc(cb, "ui_canvas_draw_cb".into()));
-    sysv_void(&mut f, GOBJECT, "g_signal_connect_data", vec![da, sig, cb, cv, zero, zero]);
+    let cv = call(&mut f, "ui_attach_widget", vec![win, da, da, share]);
+    connect(&mut f, da, "ui_sig_draw", "ui_canvas_draw_cb", cv);
     f.push(Ret(Some(cv)));
     f.finish()
 }
@@ -631,10 +734,7 @@ fn ui_canvas_draw_cb() -> Func {
     let pn = load(&mut f, painting, 0);
     let pn = bin(&mut f, BinOp::Add, pn, one);
     f.push(Store(painting, 0, pn));
-    f.push(Call(None, "rt_inc".into(), vec![cb]));
-    let code = load(&mut f, cb, 16);
-    f.push(CallInd(None, code, vec![cb]));
-    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    run_handler(&mut f, cb, &[]);
     let pn = load(&mut f, painting, 0);
     let pn = bin(&mut f, BinOp::Sub, pn, one);
     f.push(Store(painting, 0, pn));
@@ -678,6 +778,7 @@ fn rt_ui_extent(name: &str, sym: &'static str) -> Func {
     f.finish()
 }
 
+/// ui_canvas_cr(cv, loc) -> the cairo_t* on_draw draws with; panics outside it.
 fn ui_canvas_cr() -> Func {
     let mut f = FnBuilder::new("ui_canvas_cr", 2);
     let (cv, loc) = (f.param(0), f.param(1));
@@ -779,11 +880,11 @@ fn rt_ui_draw_text() -> Func {
 
 pub fn add_ui_linux(m: &mut Module, threaded: bool) {
     m.funcs.extend([
-        ui_gtk_init(), ui_utf8_cstr(), ui_check_open(),
-        rt_ui_window(threaded), ui_on_destroy(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
-        rt_ui_run(), rt_ui_close(), rt_ui_set_title(), rt_ui_alert(threaded),
-        ui_attach_widget(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
-        rt_ui_button(), ui_on_click_cb(), rt_ui_on_click(), rt_ui_click(),
+        ui_gtk_init(), ui_utf8_cstr(), ui_str(), ui_check_open(),
+        rt_ui_window(threaded), ui_box_new(), ui_on_destroy(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
+        rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
+        ui_new_widget(), ui_attach_widget(), ui_first_text(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
+        rt_ui_button(), signal_cb("ui_on_click_cb", 2, HANDLER), set_handler("rt_ui_on_click", HANDLER), rt_ui_click(),
         crate::ui_windows::ui_cstr(), crate::ui_windows::ui_crlf_to_lf(),
         rt_ui_canvas(), ui_canvas_draw_cb(), rt_ui_on_draw(), rt_ui_redraw(),
         rt_ui_extent("rt_ui_width", "gtk_widget_get_allocated_width"),
@@ -802,17 +903,17 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
         m.rodata.push(("msg_ui_main_thread".into(), lp(b"ui can only be used on the main thread")));
     }
     for (n, s) in [
-        ("ui_alert_title", &b"Ruster\0"[..]),
-        ("ui_fmt_s", b"%s\0"),
+        ("ui_share", &b"ui_share\0"[..]),
         ("ui_sig_destroy", b"destroy\0"),
         ("ui_sig_clicked", b"clicked\0"),
         ("ui_sig_draw", b"draw\0"),
     ] {
         m.rodata.push((n.into(), s.to_vec()));
     }
-    for n in ["ui_gtk_inited", "ui_window_made", "ui_window", "ui_in_main", "ui_painting"] {
+    for n in ["ui_gtk_inited", "ui_window_made", "ui_window", "ui_in_main", "ui_painting", "ui_quiet"] {
         m.data.push((n.into(), 8));
     }
+    crate::ui_linux_widgets::add_widgets(m, threaded);
 }
 
 #[cfg(test)]
