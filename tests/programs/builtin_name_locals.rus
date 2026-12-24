@@ -1,0 +1,30 @@
+# a local or parameter named like a built-in function wins over it when called
+fn twice(print: fn(int), x: int):
+    print(x)
+    print(x + 1)
+
+fn show(n: int):
+    print("<" + n.to_str() + ">")
+
+fn later(spawn: fn(fn()), f: fn()):
+    spawn(f)
+
+fn main():
+    twice(show, 5)
+    twice(fn(n: int): print(n * 100), 1)
+    if true:
+        let error = fn(s: str) -> int: return s.len()
+        print(error("four"))
+        let copy = fn(n: int) -> int: return n + 1
+        print(copy(1))
+        # captured by a closure
+        let g = fn() -> int: return copy(copy(1))
+        print(g())
+        let channel = fn() -> str: return "tv"
+        print(channel())
+    print(error("built-in").message)
+    print(copy([7])[0])
+    later(fn(f: fn()):
+        print("now")
+        f()
+    , fn(): print("done"))

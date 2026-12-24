@@ -1077,7 +1077,13 @@ impl<'a> C<'a> {
                 }
             }
             ExprKind::Call { name, args } => {
-                if name == "print" {
+                if let Some((t, ..)) = self.lookup(name) { // hides a built-in of that name
+                    let Type::Fn(ps, ret) = t.clone() else {
+                        return err(l, c, format!("'{}' is not a function", name));
+                    };
+                    self.args(&ps, args, l, c)?;
+                    *ret
+                } else if name == "print" {
                     if args.len() != 1 {
                         return err(l, c, arg_count(1, args.len()));
                     }
@@ -1146,12 +1152,6 @@ impl<'a> C<'a> {
                 } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name)) {
                     self.args(&ps, args, l, c)?;
                     ret
-                } else if let Some((t, ..)) = self.lookup(name) {
-                    let Type::Fn(ps, ret) = t.clone() else {
-                        return err(l, c, format!("'{}' is not a function", name));
-                    };
-                    self.args(&ps, args, l, c)?;
-                    *ret
                 } else {
                     let Some((ps, ret)) = self.fns.get(name.as_str()) else {
                         let mut pool = self.fn_pool(name, |_| true);

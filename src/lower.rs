@@ -61,7 +61,8 @@ fn stmt_threads(s: &Stmt) -> bool {
 
 fn expr_threads(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Call { name, args } => name == "spawn" || name == "channel" || args.iter().any(expr_threads),
+        // By type, as a local may be named `spawn`; a fn of this type has it in its signature.
+        ExprKind::Call { args, .. } => matches!(ty(e), Type::Thread | Type::Channel(_)) || args.iter().any(expr_threads),
         ExprKind::Closure { params, ret, body } => {
             params.iter().any(|(_, t)| te_threads(t))
                 || ret.as_ref().is_some_and(te_threads)
@@ -1482,6 +1483,21 @@ impl<'a> Cx<'a> {
                     B::And | B::Or => unreachable!(),
                 }
             }
+            ExprKind::Call { name, args } if self.local(name).is_some() => {
+                let slot = self.lookup(name);
+                let mark = self.mark();
+                let c = self.read_var(slot, true); // held for the call: the body may reassign the variable
+                self.hold(c);
+                let mut vs = self.vals(&args.iter().collect::<Vec<_>>());
+                self.unhold(mark);
+                let code = self.f.vreg();
+                self.push(Load(code, c, 16));
+                vs.insert(0, c); // borrowed by the call; the args move in
+                let dst = (ty(e) != Type::Void).then(|| self.f.vreg());
+                self.push(CallInd(dst, code, vs));
+                self.dec(c);
+                return dst;
+            }
             ExprKind::Call { name, args } if name == "print" => {
                 let rt = match ty(&args[0]) {
                     Type::Int => "rt_print_int",
@@ -1547,21 +1563,6 @@ impl<'a> Cx<'a> {
                 let r = self.call(&rt, vs.clone());
                 for v in vs { self.dec(v); } // string args are borrowed by the runtime
                 return Some(r);
-            }
-            ExprKind::Call { name, args } if self.local(name).is_some() => {
-                let slot = self.lookup(name);
-                let mark = self.mark();
-                let c = self.read_var(slot, true); // held for the call: the body may reassign the variable
-                self.hold(c);
-                let mut vs = self.vals(&args.iter().collect::<Vec<_>>());
-                self.unhold(mark);
-                let code = self.f.vreg();
-                self.push(Load(code, c, 16));
-                vs.insert(0, c); // borrowed by the call; the args move in
-                let dst = (ty(e) != Type::Void).then(|| self.f.vreg());
-                self.push(CallInd(dst, code, vs));
-                self.dec(c);
-                return dst;
             }
             ExprKind::Closure { params, ret, body } => self.closure(params, ret, body),
             ExprKind::Call { name, args } => {
