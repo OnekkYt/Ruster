@@ -697,6 +697,7 @@ impl Emit<'_> {
                     self.a.store(Rsp, 8 * (i as i32 - 6), Rax);
                 }
                 for (i, v) in fargs.iter().enumerate() {
+                    assert!(!matches!(self.loc(*v), Loc::Xmm(_)), "an earlier arg may have overwritten it"); // see `int` in opt::assign
                     self.ld(Rax, *v);
                     self.a.movq_xr(i as u8, Rax);
                 }
