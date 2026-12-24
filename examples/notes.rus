@@ -167,4 +167,5 @@ fn main():
         if box.text() != app.open.text: app.status.set_text("Changed, not saved yet")
     )
     win.on_close(fn() -> bool: return may_leave(app))                # false keeps the window open
+    box.focus()
     win.run()
