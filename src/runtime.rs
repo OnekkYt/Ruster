@@ -82,6 +82,44 @@ fn exit_group(f: &mut FnBuilder, code: i64) {
     f.push(Call(None, "os_exit".into(), vec![c]));
 }
 
+/// rt_write_all(fd, p, n): write n bytes, going on after a short write or an interrupt and waiting while a non-blocking
+/// fd is full (Linux only: a Windows os_write never says -EAGAIN). Any other error drops the rest silently: a program
+/// may have no stdout.
+fn rt_write_all(target: Target) -> Func {
+    let mut f = FnBuilder::new("rt_write_all", 3);
+    let (fd, p, left, zero) = (f.param(0), f.param(1), f.param(2), k(&mut f, 0));
+    let (head, wr, failed, moved, done) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::G, left, zero);
+    f.push(Branch(more, wr, done));
+    f.switch_to(wr);
+    let n = call(&mut f, "os_write", vec![fd, p, left]);
+    let ok = cmp(&mut f, Cond::G, n, zero);
+    f.push(Branch(ok, moved, failed));
+    f.switch_to(moved);
+    f.push(Bin(BinOp::Add, p, p, n));
+    f.push(Bin(BinOp::Sub, left, left, n));
+    f.push(Jump(head));
+    f.switch_to(failed);
+    if target == Target::Linux {
+        let (full, chk, eagain, eintr) = (f.block(), f.block(), k(&mut f, -11), k(&mut f, -4));
+        let is_full = cmp(&mut f, Cond::E, n, eagain);
+        f.push(Branch(is_full, full, chk));
+        f.switch_to(full);
+        f.push(Call(None, "os_wait_writable".into(), vec![fd]));
+        f.push(Jump(head));
+        f.switch_to(chk);
+        let again = cmp(&mut f, Cond::E, n, eintr);
+        f.push(Branch(again, head, done));
+    } else {
+        f.push(Jump(done));
+    }
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// rt_write(fd, p): write the length-prefixed string at `p` to `fd`.
 fn rt_write() -> Func {
     let mut f = FnBuilder::new("rt_write", 2);
@@ -90,7 +128,7 @@ fn rt_write() -> Func {
     let data = bin(&mut f, BinOp::Add, p, eight);
     let n = f.vreg();
     f.push(Load(n, p, 0));
-    f.push(Call(None, "os_write".into(), vec![fd, data, n]));
+    f.push(Call(None, "rt_write_all".into(), vec![fd, data, n]));
     f.push(Ret(None));
     f.finish()
 }
@@ -151,7 +189,7 @@ fn rt_write_int(threaded: bool) -> Func {
     f.push(Store8(end0, 0, nlch));
     let end = bin(&mut f, BinOp::Add, end0, nl);
     let len = bin(&mut f, BinOp::Sub, end, pos);
-    f.push(Call(None, "os_write".into(), vec![fd, pos, len]));
+    f.push(Call(None, "rt_write_all".into(), vec![fd, pos, len]));
     f.push(Ret(None));
     f.finish()
 }
@@ -2076,7 +2114,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
         start.abi = Abi::SysV;
     }
     m.funcs.extend([
-        start, rt_oom(win_gui, threaded), rt_write(), rt_fmt_int(threaded), rt_write_int(threaded),
+        start, rt_oom(win_gui, threaded), rt_write_all(target), rt_write(), rt_fmt_int(threaded), rt_write_int(threaded),
         rt_print_int(threaded), rt_print_bool(threaded), rt_panic(win_gui, threaded),
         rt_mem_alloc(leak_check, threaded), rt_mem_free(leak_check, threaded), rt_alloc(), rt_inc(threaded), rt_dec(threaded),
         rt_weak_set(), rt_weak_dec(), rt_weak_get(),

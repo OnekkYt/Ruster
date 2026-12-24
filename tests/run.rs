@@ -2685,3 +2685,36 @@ fn stack_overflow_inside_a_panic_does_not_hang() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(101), "panic: stack overflow\n"));
 }
+
+/// Printing into a non-blocking pipe with a slow reader: short writes and a full pipe lose nothing.
+#[test]
+fn print_into_a_full_non_blocking_pipe_loses_nothing() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    }
+    let src = "fn main():\n    for i in 0..100000:\n        print(i)\n    var s = \"0123456789\"\n    for i in 0..15:\n        s = s + s\n    print(s)\n";
+    let want: String = (0..100000).map(|i| format!("{i}\n")).collect::<String>() + &"0123456789".repeat(1 << 15) + "\n";
+    let threaded = format!("fn idle():\n    print(\"idle\")\n\n{}    spawn(idle).join()\n", src);
+    for (tag, src, want) in [("slow_pipe", src, want.clone()), ("slow_pipe_threads", &threaded, want + "idle\n")] {
+        let dir = temp_project(tag, &[("main.rus", src)]);
+        let bin = dir.join("main.bin");
+        let b = ruster(&["build", dir.join("main.rus").to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+        assert_eq!(b.status.code(), Some(0), "{}", String::from_utf8_lossy(&b.stderr));
+        let (mut rx, tx) = std::io::pipe().unwrap();
+        assert_eq!(unsafe { fcntl(tx.as_raw_fd(), 4, 0o4000) }, 0); // F_SETFL, O_NONBLOCK
+        let mut child = Command::new(&bin).stdout(tx).spawn().unwrap();
+        let (mut got, mut buf) = (Vec::<u8>::new(), [0u8; 8192]);
+        loop {
+            let n = rx.read(&mut buf).unwrap();
+            if n == 0 { break }
+            got.extend(&buf[..n]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let code = child.wait().unwrap().code();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, Some(0), "{tag}");
+        assert!(got == want.as_bytes(), "{tag}: {} of {} bytes", got.len(), want.len());
+    }
+}

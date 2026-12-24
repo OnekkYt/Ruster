@@ -32,6 +32,19 @@ fn wrap(name: &str, n: u32, nr: i64, extra: &[i64]) -> Func {
     f.finish()
 }
 
+/// os_wait_writable(fd), fd 1 or 2: poll until a full non-blocking stdout or stderr takes bytes again (or fails).
+/// Each fd has its own static pollfd; with threads, a lock is held around every print and panic.
+fn os_wait_writable() -> Func {
+    let mut f = FnBuilder::new("os_wait_writable", 1);
+    let (fd, fds, three, one, forever, out) = (f.param(0), data(&mut f, "poll_fds"), k(&mut f, 3), k(&mut f, 1), k(&mut f, -1), k(&mut f, 4 << 32));
+    let off = bin(&mut f, BinOp::Shl, fd, three);
+    let (p, v) = (bin(&mut f, BinOp::Add, fds, off), bin(&mut f, BinOp::Or, fd, out));
+    f.push(Store(p, 0, v)); // { fd, events: POLLOUT, revents: 0 }
+    sys(&mut f, 7, &[p, one, forever]);
+    f.push(Ret(None));
+    f.finish()
+}
+
 fn os_exit(gui: bool) -> Func {
     let mut f = FnBuilder::new("os_exit", 1);
     let c = f.param(0);
@@ -515,6 +528,7 @@ pub fn add_os_linux(m: &mut Module, gui: bool, threaded: bool) {
     m.funcs.extend([
         wrap("os_write", 3, 1, &[]),
         wrap("os_read", 3, 0, &[]),
+        os_wait_writable(),
         os_exit(gui),
         os_alloc(),
         wrap("os_free", 2, 11, &[]),
@@ -526,6 +540,7 @@ pub fn add_os_linux(m: &mut Module, gui: bool, threaded: bool) {
         overflow_handler(gui, threaded),
         sigreturn_stub(),
     ]);
+    m.data.push(("poll_fds".into(), 24)); // struct pollfd for fds 0-2
     if threaded {
         m.funcs.extend([
             os_exit_now(),
