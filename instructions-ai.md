@@ -92,7 +92,7 @@ cargo build --release --target x86_64-unknown-linux-musl  # portable Linux compi
 ## Status and what's next
 
 - Done: M1 Linux console core, M2 core language (floats, enums/match, `T?`, `T!`/try, maps, closures, modules, files/stdin, weak, copy), M3 Windows `.exe` output + `ruster.exe`, M4 Windows UI (window, text box, buttons, canvas), M5 Linux UI (GTK 3, dynamic ELF; plan `docs/superpowers/plans/2026-12-15-m5-linux-ui.md`), M6 threads + channels and M7 typo fixer (`use autofix`), M8 everyday library (`print` with several values, more `str`/`list` methods, `min`/`max`/`abs`, exponent floats; plan `docs/superpowers/plans/2026-12-24-m8-everyday-library.md`) and std modules `time`, `random`, `os`, `fs.append`, `fs.delete`, `fs.list`; M6 to M8 only on this branch.
-- **Not yet run on Windows:** M6, M7 and M8, and the runtime changes that came with them. Next: the owner runs the Windows pack, then `main` is fast-forwarded. No further milestone is planned.
+- **Run on Windows 11:** everything up to `a97a62b` (M6, M7, first round of runtime fixes; 236 of 236 pack tests on 2026-12-24), which is where `main` is. **Not yet run on Windows:** M8 (everyday library, `time`/`random`/`os`, `fs.append`/`delete`/`list`) and the last safety changes of the typo fixer. Next: the owner runs a new pack, then `main` is fast-forwarded. No further milestone is planned.
 - Known limits are listed in README "Limits" and the plans' deferred items (e.g. Windows paths > 260 chars, decimal printing 15 digits, canvas width/height truncation at fractional DPI, Enter on a focused button does nothing).
 
 ## Notes from the M5 handoff (M5 is done; kept for reference)
