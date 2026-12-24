@@ -207,6 +207,6 @@ a mix-up matters. A file with thousands of typos in one function compiles slowly
 
 ## Measured (hello world)
 
-- Binary size: 45185 bytes for Linux (the whole runtime is linked in), 8704 bytes for Windows (only the runtime functions it uses, as in Linux programs with `use ui` or threads)
+- Binary size: 10513 bytes for Linux, 8704 bytes for Windows (only the runtime functions the program uses are linked in)
 - Elapsed: ~0.2 ms
 - Max RSS: ~50 KiB above the measuring process's own baseline (python's `ru_maxrss` reads 12964 KiB for hello vs 12916 KiB for `/bin/true`; the kernel counts the parent's pre-exec image)
