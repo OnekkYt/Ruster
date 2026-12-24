@@ -44,15 +44,24 @@ def greet(u: User):             # fixed 'def' -> 'fn'
   - `len <= 1`: max distance `0` (exact or exact foreign alias only; never fuzzily rewrites 1-letter typos like `y`).
   - `2..=4`: max distance `1` (≤ 1 wrong letter or adjacent swap).
   - `>= 5`: max distance `2` (≤ 2 wrong letters).
+- **Only suggested, also with `use autofix`** (ruling after the review: a fix must never silently change what a program does; when unsure, an error with the suggestion). The best match is picked first; then it is a fix only if none of these holds:
+  - The word is the target of a plain `=` (`name = ["n"]` with only `names` declared): it may be a forgotten `let`. All locals are candidates, so a closer `let` is found. Compound assignments and fields are still fixed.
+  - The digits of the word and the match differ (`price2` ~ `price1`, `w2` ~ `w`).
+  - The distance is more than `max_dist` of the match (`jj` ~ `j`, `boxes` ~ `box`).
+  - The match is `true`, `false` or `none`, unless the word is an exact alias or has just two neighbouring letters swapped (`one`, `tree`, `value`, `node` may be forgotten variables).
+  - The word has a meaning of its own elsewhere (`OTHER_MEANING`): `xor nor nand band bor bnot`, `splice substr Substring top rfind clone cloned closed check weight right set`, `eprint eprintln sprint sprintf perror paint point front prime min max sum`, `catch retry`, or is a typo of such an alias (`subtsr`; a typo of a *declared* `sum` is fixed); it is one of `CALL_HINTS` (`len str int input range`); or it is an alias of something that does not fit there (`to_f` on a `str`).
+  - A missing `fn main` with exactly one close function without parameters or result: suggested, never renamed. `main` itself is never offered where a function is called.
+  - Not covered, by decision: names two substitutions apart (`minval`/`maxval`) and short names one letter apart (`dy`/`dx`, `gs`/`fs`) are still fixed; README "Limits" of the typo fixer says so.
+- **Order of errors:** without `use autofix`, a word that parses as a name but looks like a keyword (`braek` alone on a line) does not end parsing. The parser hands its better text to `modules::with_hint`, which uses it if the checker's first error is about that word.
 - **Context-filtered foreign aliases:** Common foreign-language names map automatically (both as exact aliases with distance 0 and as close typos via edit distance, filtered to canonicals valid in the current syntactic/semantic context and deduplicated by canonical target so multiple aliases like `def`/`func`/`function` targeting `fn` never self-tie):
   - Keywords: `def`/`func`/`function`/`fun` → `fn`, `switch` → `match`, `elseif`/`elsif` → `elif`, `const`/`val` → `let`, `mut` → `var`, `import`/`include`/`require` → `use`, `class`/`record` → `struct`, `ret` → `return`.
   - Expression literals: `null`/`nil`/`None`/`nullptr` → `none`, `True` → `true`, `False` → `false`.
   - Built-in calls: `println`/`printf`/`echo` → `print`.
   - Types: `string`/`String`/`Str` → `str`, `integer`/`i64`/`i32`/`Int`/`number` → `int`, `f64`/`f32`/`double`/`Float` → `float`, `boolean`/`Boolean`/`Bool` → `bool`, `Thread` → `thread`, `Error`/`err` → `error`.
   - Generic type constructors (before `[`): `vec`/`Vec`/`array`/`Array`/`List` → `list`, `dict`/`Dict`/`HashMap`/`Map` → `map`, `chan`/`Chan`/`Channel` → `channel`.
-  - Methods (filtered by receiver type's real methods): `length`/`size`/`count` → `len`, `append`/`add` → `push`, `to_string`/`str` → `to_str`, `includes`/`has`/`has_key` → `contains`, `index_of`/`indexOf` → `find`, `delete`/`del`/`erase` → `remove`, `substr`/`substring` → `slice`, `parse_int`/`to_i` → `to_int`, `to_f` → `to_float`.
+  - Methods (filtered by receiver type's real methods): `length`/`size`/`count` → `len`, `append`/`add` → `push`, `to_string`/`to_s`/`str` → `to_str`, `includes`/`has`/`has_key` → `contains`, `index_of`/`indexOf` → `find`, `delete`/`del`/`erase` → `remove`, `substring` → `slice` (`substr` only suggested), `parse_int`/`to_i` → `to_int`, `to_f` → `to_float`.
 - **Per-file `use autofix`:** Putting `use autofix` in a file's `use` header enables autofixing only for that file (in multi-file projects, module `m.rus` opts in independently of `main.rus`). `autofix` is treated as a built-in module directive like `fs`/`io`/`ui` (looks for no `autofix.rus` file, prints no unresolved-module error).
-- **Diagnostic formatting:** `format_options` formats `['a']` as `'a'`, `['a', 'b']` as `'a' or 'b'`, and `['a', 'b', 'c']` as `'a', 'b' or 'c'`. Fix lines print to stderr as `<file>:<line>:<col>: fixed '<from>' -> '<to>'` in deterministic `(file, line, col)` order before compilation outputs executables.
+- **Diagnostic formatting:** An error at another place than the misspelled word names it: ``expected end of line, found `x` (did you mean 'match' instead of 'swich'?)``. `format_options` formats `['a']` as `'a'`, `['a', 'b']` as `'a' or 'b'`, and `['a', 'b', 'c']` as `'a', 'b' or 'c'`. Fix lines print to stderr as `<file>:<line>:<col>: fixed '<from>' -> '<to>'` in deterministic `(file, line, col)` order before compilation outputs executables.
 
 ## Review Focus
 

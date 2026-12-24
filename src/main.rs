@@ -4,7 +4,7 @@ use std::process::exit;
 
 /// The checked program and its file names, or an error and the file it is in.
 fn front(file: &str) -> Result<(ruster::ast::Program, Vec<String>), (String, CompileError)> {
-    let (mut prog, files, mut fixes, autofix) = modules::load(std::path::Path::new(file)).map_err(|(files, fixes, i, e)| {
+    let (mut prog, files, mut fixes, autofix, hints) = modules::load(std::path::Path::new(file)).map_err(|(files, fixes, i, e)| {
         print_fixes(&files, fixes);
         (files[i].clone(), e)
     })?;
@@ -12,7 +12,7 @@ fn front(file: &str) -> Result<(ruster::ast::Program, Vec<String>), (String, Com
     let checked = types::check_with_autofix(&mut prog, &autofix, &mut fixes);
     modules::locate(&files, &mut fixes, loaded);
     print_fixes(&files, fixes);
-    checked.map_err(|(i, e)| (files[i].clone(), e))?;
+    checked.map_err(|(i, e)| (files[i].clone(), modules::with_hint(hints, i, e)))?;
     Ok((prog, files))
 }
 

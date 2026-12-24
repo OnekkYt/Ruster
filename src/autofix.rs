@@ -1,5 +1,5 @@
 //! Typo distance, foreign-language alias mapping, diagnostic suggestions, and `use autofix`.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, BinaryHeap};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fix {
@@ -27,6 +27,8 @@ pub enum Place {
 pub enum Match {
     Exact,
     Fix(String),
+    /// A single best match that may mean something else: only suggested, never a fix.
+    Suggest(String),
     Tie(Vec<String>),
     None,
 }
@@ -117,6 +119,7 @@ pub const METHOD_ALIASES: &[(&str, &str)] = &[
     ("append", "push"),
     ("add", "push"),
     ("to_string", "to_str"),
+    ("to_s", "to_str"),
     ("str", "to_str"),
     ("includes", "contains"),
     ("has", "contains"),
@@ -131,6 +134,15 @@ pub const METHOD_ALIASES: &[(&str, &str)] = &[
     ("parse_int", "to_int"),
     ("to_i", "to_int"),
     ("to_f", "to_float"),
+];
+
+/// Words that have a meaning of their own in other languages (`a xor b`, `xs.top()`, `eprintln(x)`; `substr` takes a
+/// length, not an end), and undeclared functions that look like `print`: what they are close to is never a fix.
+const OTHER_MEANING: &[&str] = &[
+    "xor", "nor", "nand", "band", "bor", "bnot", // operators
+    "splice", "substr", "Substring", "top", "rfind", "clone", "cloned", "closed", "check", "weight", "right", "set", // methods
+    "eprint", "eprintln", "sprint", "sprintf", "perror", "paint", "point", "front", "prime", "min", "max", "sum", // functions
+    "catch", "retry", // statements
 ];
 
 /// Optimal String Alignment (Damerau-Levenshtein) distance over Unicode characters:
@@ -174,7 +186,8 @@ pub fn max_dist(word: &str) -> usize {
     }
 }
 
-/// Best match for `word` among `candidates` (plus active `aliases` whose canonical is in `candidates`).
+/// Best match for `word` among `candidates` (plus active `aliases` whose canonical is in `candidates`). It is a
+/// `Fix` only if the word can hardly mean anything else.
 pub fn best_match(word: &str, candidates: &[&str], aliases: &[(&str, &str)]) -> Match {
     if candidates.contains(&word) {
         return Match::Exact;
@@ -184,8 +197,10 @@ pub fn best_match(word: &str, candidates: &[&str], aliases: &[(&str, &str)]) -> 
         .filter(|&&(a, target)| a == word && candidates.contains(&target))
         .map(|&(_, target)| target.to_string())
         .collect();
+    let other = |w: &str| OTHER_MEANING.contains(&w);
     if exact_alias.len() == 1 {
-        return Match::Fix(exact_alias.into_iter().next().unwrap());
+        let to = exact_alias.into_iter().next().unwrap();
+        return if other(word) { Match::Suggest(to) } else { Match::Fix(to) };
     }
     if exact_alias.len() > 1 {
         return Match::Tie(exact_alias.into_iter().collect());
@@ -196,7 +211,19 @@ pub fn best_match(word: &str, candidates: &[&str], aliases: &[(&str, &str)]) -> 
         return Match::None;
     }
 
+    // An alias of something that does not fit here (`to_i` on an int), or a function of `CALL_HINTS`, is no typo.
+    let foreign = other(word) || aliases.iter().any(|a| a.0 == word) || CALL_HINTS.iter().any(|h| h.0 == word);
+    let safe = |probe: &str, target: &str, d: usize| {
+        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        let letters = |s: &str| s.chars().collect::<BinaryHeap<_>>().into_sorted_vec();
+        // `one`, `tree` or `value` may be a forgotten variable, so a literal must have two neighbours swapped.
+        let swapped = d == 1 && letters(word) == letters(probe);
+        !foreign && (probe == target || !other(probe)) && d <= max_dist(probe) && digits(word) == digits(probe)
+            && (swapped || !["true", "false", "none"].contains(&target))
+    };
+
     let mut best_d = usize::MAX;
+    let mut sure = false;
     let mut best: BTreeSet<String> = BTreeSet::new();
     let mut consider = |probe: &str, target: &str| {
         let d = distance(word, probe);
@@ -204,9 +231,11 @@ pub fn best_match(word: &str, candidates: &[&str], aliases: &[(&str, &str)]) -> 
             if d < best_d {
                 best_d = d;
                 best.clear();
+                sure = false;
+            }
+            if d == best_d {
                 best.insert(target.to_string());
-            } else if d == best_d {
-                best.insert(target.to_string());
+                sure |= safe(probe, target, d);
             }
         }
     };
@@ -222,7 +251,8 @@ pub fn best_match(word: &str, candidates: &[&str], aliases: &[(&str, &str)]) -> 
 
     match best.len() {
         0 => Match::None,
-        1 => Match::Fix(best.into_iter().next().unwrap()),
+        1 if sure => Match::Fix(best.into_iter().next().unwrap()),
+        1 => Match::Suggest(best.into_iter().next().unwrap()),
         _ => Match::Tie(best.into_iter().collect()),
     }
 }
@@ -240,10 +270,15 @@ pub fn format_options(opts: &[String]) -> String {
 
 pub fn suggest_suffix(m: &Match) -> String {
     match m {
-        Match::Fix(s) => format!(" (did you mean '{s}'?)"),
+        Match::Fix(s) | Match::Suggest(s) => format!(" (did you mean '{s}'?)"),
         Match::Tie(opts) => format!(" (did you mean {}?)", format_options(opts)),
         Match::Exact | Match::None => String::new(),
     }
+}
+
+/// `suggest_suffix` for an error that is not about `word` itself.
+pub fn suggest_instead(m: &Match, word: &str) -> String {
+    suggest_suffix(m).replace("?)", &format!(" instead of '{word}'?)"))
 }
 
 pub fn tie_error(word: &str, opts: &[String]) -> String {
@@ -324,7 +359,7 @@ mod tests {
         let expr_cands = &["count", "true", "false", "none"];
         assert_eq!(best_match("null", expr_cands, EXPR_ALIASES), Match::Fix("none".into()));
         assert_eq!(best_match("nil", expr_cands, EXPR_ALIASES), Match::Fix("none".into()));
-        assert_eq!(best_match("nul", expr_cands, EXPR_ALIASES), Match::Fix("none".into()));
+        assert_eq!(best_match("nul", expr_cands, EXPR_ALIASES), Match::Suggest("none".into()));
         assert_eq!(best_match("True", expr_cands, EXPR_ALIASES), Match::Fix("true".into()));
         assert_eq!(best_match("False", expr_cands, EXPR_ALIASES), Match::Fix("false".into()));
 
@@ -369,6 +404,38 @@ mod tests {
         assert_eq!(best_match("smoe", &["some", "none", "ok", "err"], &[]), Match::Fix("some".into()));
     }
 
+    /// What could mean something else is suggested, not fixed.
+    #[test]
+    fn unsafe_matches_are_only_suggested() {
+        let suggests = |w: &str, c: &[&str], a: &[(&str, &str)], to: &str| assert_eq!(best_match(w, c, a), Match::Suggest(to.into()), "{w}");
+        // digits differ, or the word is too short for that many edits
+        for (w, to) in [("price2", "price"), ("price2", "price1"), ("price", "price1"), ("jj", "j"), ("treee", "tr1ee"), ("abcde", "abc")] {
+            suggests(w, &[to], &[], to);
+        }
+        assert_eq!(best_match("pirce1", &["price1"], &[]), Match::Fix("price1".into()));
+        assert_eq!(best_match("price3", &["price1", "price2"], &[]), Match::Tie(vec!["price1".into(), "price2".into()]));
+        // literals: only two swapped neighbours
+        let lits = &["true", "false", "none"];
+        for (w, to) in [("tree", "true"), ("tru", "true"), ("value", "false"), ("one", "none"), ("node", "none"), ("nonce", "none"), ("nail", "none")] {
+            suggests(w, lits, EXPR_ALIASES, to);
+        }
+        for (w, to) in [("treu", "true"), ("Ture", "true"), ("flase", "false"), ("nnoe", "none"), ("nlul", "none")] {
+            assert_eq!(best_match(w, lits, EXPR_ALIASES), Match::Fix(to.into()), "{w}");
+        }
+        // other meanings, also of the alias a word is close to
+        for w in ["xor", "bor"] { suggests(w, &["and", "or"], &[], "or"); }
+        suggests("nand", &["and", "or"], &[], "and");
+        suggests("top", &["len", "pop", "push"], METHOD_ALIASES, "pop");
+        for w in ["splice", "substr", "subtsr"] { suggests(w, &["len", "slice"], METHOD_ALIASES, "slice"); }
+        suggests("eprintln", &["print"], BUILTIN_FN_ALIASES, "print");
+        for w in ["len", "input"] { suggests(w, &["lens", "inputs"], &[], &format!("{w}s")); }
+        // but a declared `sum` is just a name
+        assert_eq!(best_match("smu", &["sum"], &[]), Match::Fix("sum".into()));
+        // `to_f` is known, but a str has no `to_float`
+        suggests("to_f", &["split", "to_int"], METHOD_ALIASES, "to_int");
+        assert_eq!(best_match("to_s", &["to_float", "to_str"], METHOD_ALIASES), Match::Fix("to_str".into()));
+    }
+
     #[test]
     fn diagnostic_formatting() {
         assert_eq!(format_options(&["a".into()]), "'a'");
@@ -380,6 +447,8 @@ mod tests {
             suggest_suffix(&Match::Tie(vec!["a".into(), "b".into()])),
             " (did you mean 'a' or 'b'?)"
         );
+        assert_eq!(suggest_instead(&Match::Suggest("match".into()), "swich"), " (did you mean 'match' instead of 'swich'?)");
+        assert_eq!(suggest_instead(&Match::None, "swich"), "");
         assert_eq!(
             tie_error("x", &["a".into(), "b".into()]),
             "ambiguous typo 'x': could be 'a' or 'b'"

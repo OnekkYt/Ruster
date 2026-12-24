@@ -2864,6 +2864,12 @@ fn build_files(dir: &str, files: &[(&str, &str)]) -> (i32, String, Vec<u8>) {
     (r.status.code().unwrap_or(-1), String::from_utf8(r.stderr).unwrap(), bin)
 }
 
+/// The error `err` ends with the suggestion `to` and says that `from` is the wrong word.
+fn suggests(err: &str, from: &str, to: &str) -> bool {
+    let named = [format!("'{from}'"), format!("`{from}`"), format!(".{from}'")].iter().any(|n| err.contains(n));
+    named && (err.ends_with(&format!("(did you mean '{to}'?)\n")) || err.ends_with(&format!("(did you mean '{to}' instead of '{from}'?)\n")))
+}
+
 #[test]
 fn each_typo_is_suggested_or_fixed() {
     let fixed_base = format!("use autofix\n{TYPO_BASE}");
@@ -2873,16 +2879,16 @@ fn each_typo_is_suggested_or_fixed() {
     for (good, typo, to) in TYPOS {
         let at = TYPO_BASE.find(good).unwrap();
         let src = TYPO_BASE.replacen(good, typo, 1);
+        // the typo is the first word of `typo` that `good` does not have
+        let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_string).collect::<Vec<_>>();
+        let from = words(typo).into_iter().find(|w| !words(good).contains(w)).unwrap();
         let (code, err, _) = build_files("typo", &[("main.rus", &src), TYPO_HELP]);
         assert_eq!(code, 1, "{typo}");
-        assert!(err.ends_with(&format!(" (did you mean '{to}'?)\n")), "{typo}: {err}");
+        assert!(suggests(&err, &from, to), "{typo}: {err}");
 
         let (code, err, bin) = build_files("typo", &[("main.rus", &format!("use autofix\n{src}")), TYPO_HELP]);
         assert_eq!(code, 0, "{typo}: {err}");
         assert!(bin == want, "{typo}: other program");
-        // the typo is the first word of `typo` that `good` does not have
-        let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_string).collect::<Vec<_>>();
-        let from = words(typo).into_iter().find(|w| !words(good).contains(w)).unwrap();
         let at = at + typo.find(&from).unwrap();
         let line = src[..at].matches('\n').count() + 2;
         let col = at - src[..at].rfind('\n').map_or(0, |n| n + 1) + 1;
@@ -3002,7 +3008,7 @@ mod semantic_autofix {
             ("let f: fn(str) = gret\nf(\"y\")", "17:22: unknown name 'gret' (did you mean 'greet'?)", "17:22: gret -> greet", "y\n"),
             ("print(u.nmae)", "17:11: struct 'User' has no field 'nmae' (did you mean 'name'?)", "17:11: nmae -> name", "Ada\n"),
             ("u.agee += 1\nprint(u.age)", "17:5: struct 'User' has no field 'agee' (did you mean 'age'?)", "17:5: agee -> age", "4\n"),
-            ("var total = 1\ntotla = 2\nprint(total)", "18:5: unknown name 'totla' (did you mean 'total'?)", "18:5: totla -> total", "2\n"),
+            ("var total = 1\ntotla += 2\nprint(total)", "18:5: unknown name 'totla' (did you mean 'total'?)", "18:5: totla -> total", "3\n"),
             ("print(Usr(name: \"B\", age: 1).name)", "17:11: unknown struct 'Usr' (did you mean 'User'?)", "17:11: Usr -> User", "B\n"),
             ("print(User(name: \"B\", aeg: 7).age)", "17:32: struct 'User' has no field 'aeg' (did you mean 'age'?)", "17:32: aeg -> age", "7\n"),
             ("match Shape.Cicrle(radius: 4):\n    Circle(r): print(r)\n    Empty: print(0)", "17:11: enum 'Shape' has no variant 'Cicrle' (did you mean 'Circle'?)", "17:11: Cicrle -> Circle", "4\n"),
@@ -3042,9 +3048,9 @@ mod semantic_autofix {
     #[test]
     fn signatures_and_declarations() {
         runs(
-            "struct P:\n    n: string\n    next: Pp?\n\nenum E:\n    A(v: Boolean)\n\nfn f(a: integer, b: integer) -> E?:\n    return E.A(v: a == b)\n\nfn main():\n    let p = P(n: \"n\", next: none)\n    print(p.n)\n    match f(1, 1).unwrap():\n        A(v): print(v)\n",
+            "struct Pt:\n    n: string\n    next: Ptt?\n\nenum E:\n    A(v: Boolean)\n\nfn f(a: integer, b: integer) -> E?:\n    return E.A(v: a == b)\n\nfn main():\n    let p = Pt(n: \"n\", next: none)\n    print(p.n)\n    match f(1, 1).unwrap():\n        A(v): print(v)\n",
             // both params of f report the position of f; `modules::locate` tells them apart
-            &["0:1:1: string -> str", "0:1:1: Pp -> P", "0:5:1: Boolean -> bool", "0:8:1: integer -> int", "0:8:1: integer -> int"],
+            &["0:1:1: string -> str", "0:1:1: Ptt -> Pt", "0:5:1: Boolean -> bool", "0:8:1: integer -> int", "0:8:1: integer -> int"],
             "n\ntrue\n",
         );
     }
@@ -3083,7 +3089,6 @@ mod semantic_autofix {
             ("print(y)", "unknown name 'y'"),
             ("print(whatever)", "unknown name 'whatever'"),
             // only what fits the position is offered
-            ("cuont = 1", "unknown name 'cuont'"),
             ("cuont()", "unknown function 'cuont'"),
             ("let greet = 1\ngreeet(\"x\")", "unknown function 'greeet'"),
             ("spawn(gret)", "unknown name 'gret'"),
@@ -3267,7 +3272,7 @@ fn main():
         let (code, err, bin) = build_files("literal_arms", &[("main.rus", &good.replacen(ok, typo, 1))]);
         assert!(code == 0 && err.ends_with(&format!(": fixed '{from}' -> '{to}'\n")) && bin == want, "{typo}: {err}");
         let (code, err, _) = build_files("literal_arms", &[("main.rus", &good.replacen(ok, typo, 1).replace("use autofix", ""))]);
-        assert!(code == 1 && err.ends_with(&format!(" (did you mean '{to}'?)\n")), "{typo}: {err}");
+        assert!(code == 1 && suggests(&err, from, to), "{typo}: {err}");
         all = all.replacen(ok, typo, 1);
     }
     let (code, err, bin) = build_files("literal_arms", &[("main.rus", &all)]);
@@ -3511,7 +3516,7 @@ fn too_deep_nesting_is_an_error() {
     }
 }
 
-/// Calls of other languages' built-ins, and `+` of text and another type, name the Ruster way after the usual error.
+/// Calls of other languages' built-ins (never "fixed" to a function of a similar name), and `+` of text and another type, name the Ruster way after the usual error.
 #[test]
 fn beginner_hints() {
     for (body, want) in [
@@ -3532,7 +3537,6 @@ fn beginner_hints() {
         ("let lens = fn(): print(1)\n    len()", "4:5: error: unknown function 'len' (did you mean 'lens'?) (write 'x.len()')"),
     ] {
         for head in ["use fs", "use autofix"] {
-            if want.contains("did you mean") && head == "use autofix" { continue } // fixed
             let src = format!("{head}\nfn main():\n    {body}\n");
             let (code, err, _) = build_files("hints", &[("main.rus", &src)]);
             assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{src}");
@@ -3541,4 +3545,69 @@ fn beginner_hints() {
     // a declared `len` is just a function
     let (code, err, _) = build_files("hints", &[("main.rus", "fn len(x: int) -> int:\n    return x\nfn main():\n    print(len(1))\n")]);
     assert_eq!((code, err.as_str()), (0, ""));
+}
+
+/// Typos whose fix could change what the program does are errors with a suggestion, also with `use autofix`.
+#[test]
+fn unsafe_fixes_are_only_suggested() {
+    for (body, want) in [
+        // a forgotten `let`: the fix would overwrite `names`
+        ("var names = [\"x\"]\n    name = [\"n\"]\n    name.push(\"q\")", "4:5: error: unknown name 'name' (did you mean 'names'?)"),
+        // the closest variable is a `let`
+        ("let count = 5\n    var counts = 1\n    cuont = 9", "5:5: error: unknown name 'cuont' (did you mean 'count'?)"),
+        // the digits differ; a one-letter name
+        ("let w = [1]\n    let w1 = w\n    print(w2.len())", "5:11: error: unknown name 'w2' (did you mean 'w' or 'w1'?)"),
+        ("let root = [1]\n    print(root2.len())", "4:11: error: unknown name 'root2' (did you mean 'root'?)"),
+        ("let j = 1\n    print(jj)", "4:11: error: unknown name 'jj' (did you mean 'j'?)"),
+        // undeclared variables that look like literals
+        ("while tree: break", "3:11: error: unknown name 'tree' (did you mean 'true'?)"),
+        ("let x: int? = one", "3:19: error: unknown name 'one' (did you mean 'none'?)"),
+        // words with another meaning
+        ("print(true xor true)", "3:16: error: expected `)`, found `xor` (did you mean 'or'?)"),
+        ("print(true nand true)", "3:16: error: expected `)`, found `nand` (did you mean 'and'?)"),
+        ("print([1].top())", "3:11: error: no method 'top' on list[int] (did you mean 'pop'?)"),
+        ("print(\"abc\".substr(1, 1))", "3:11: error: no method 'substr' on str (did you mean 'slice'?)"),
+        ("eprintln(\"x\")", "3:5: error: unknown function 'eprintln' (did you mean 'print'?)"),
+        ("retry", "3:5: error: unknown name 'retry' (did you mean 'return'?)"),
+        // `main` is no function to call
+        ("min()", "3:5: error: unknown function 'min'"),
+        ("mian()", "3:5: error: unknown function 'mian'"),
+    ] {
+        for head in ["# plain", "use autofix"] {
+            let src = format!("{head}\nfn main():\n    {body}\n");
+            let (code, mut err, _) = build_files("unsafe", &[("main.rus", &src)]);
+            if head == "use autofix" { err = err.replace("ambiguous typo 'w2': could be 'w' or 'w1'", "unknown name 'w2' (did you mean 'w' or 'w1'?)"); }
+            assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{src}");
+        }
+    }
+    for head in ["", "use autofix\n"] {
+        for (src, want) in [
+            ("fn mian():\n    print(1)\n", " (did you mean 'main' instead of 'mian'?)"),
+            ("fn mian(n: int):\n    print(n)\n", ""),
+            ("fn mian():\n    print(1)\nfn mainn():\n    print(1)\n", ""),
+        ] {
+            let (code, err, _) = build_files("mian", &[("main.rus", &format!("{head}{src}"))]);
+            assert_eq!((code, err), (1, format!("main.rus:1:1: error: missing fn main{want}\n")), "{src}");
+        }
+    }
+}
+
+/// Without autofix a word that looks like a keyword does not hide an earlier error, and its own error keeps the hint.
+#[test]
+fn keyword_hints_wait_for_earlier_errors() {
+    for (body, want) in [
+        ("let x: int = \"s\"\n    print(x)\n    braek", "2:18: error: expected int, found str"),
+        ("braek\n    let x: int = \"s\"", "2:5: error: unknown name 'braek' (did you mean 'break'?)"),
+        ("print(cuont)\n    retrun\n    braek", "2:11: error: unknown name 'cuont'"),
+        ("let ok1 = true\n    if nto (ok1): print(1)", "3:8: error: unknown function 'nto' (did you mean 'not'?)"),
+    ] {
+        let (code, err, _) = build_files("hint_order", &[("main.rus", &format!("fn main():\n    {body}\n"))]);
+        assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{body}");
+    }
+    // each file has its own hint
+    let files = [("main.rus", "use other\nfn main():\n    print(other.f())\n"), ("other.rus", "fn f() -> int:\n    braek\n    return 1\n")];
+    assert_eq!(build_files("hint_order", &files).1, "other.rus:2:5: error: unknown name 'braek' (did you mean 'break'?)\n");
+    // with autofix a blocked word waits too, and later words are fixed
+    let src = "use autofix\nfn main():\n    let x: int = \"s\"\n    retry\n    while true: braek\n";
+    assert_eq!(build_files("hint_order", &[("main.rus", src)]).1, "main.rus:5:17: fixed 'braek' -> 'break'\nmain.rus:3:18: error: expected int, found str\n");
 }
