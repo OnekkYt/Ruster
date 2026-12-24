@@ -280,7 +280,7 @@ impl<'a> P<'a> {
                 tries.extend(KEYWORDS.iter().filter(|k| match **k {
                     "let" | "var" => self.op_at(w + 2, &["=", ":"]),
                     "not" => w != self.stmt,
-                    "in" => word != "is" || self.t[self.stmt].tok == Tok::Kw("for"), // `x is y` means `==`
+                    "in" => word != "is" || (w == self.stmt + 2 && self.t[self.stmt].tok == Tok::Kw("for")), // `x is y` means `==`
                     _ => true,
                 }).map(|k| (w, k.to_string())));
             }

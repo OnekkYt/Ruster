@@ -67,6 +67,11 @@ async function main() {
   assert.deepStrictEqual(await save(a), [[2, 4, 4, 11, "fixed 'println' -> 'print'"]]);
   file('zażółć.rus', 'fn main():\n    print("hi")\n');
   assert.deepStrictEqual(await save(a), []);
+  const late = file('late.rus', 'fn one() -> int:\n    return 1\n');
+  assert.match((await save(late))[0][4], /^missing fn main/);
+  const user = file('user.rus', 'use late\n\nfn main():\n    print(late.one())\n');
+  await save(user); // now late.rus belongs to a program
+  assert.strictEqual(marks.size, 0);
   const helper = file('helper.rus', 'fn twice(n: int) -> int:\n    return m * 2\n');
   file('middle.rus', 'use helper # sums\n\nfn four(n: int) -> int:\n    return helper.twice(helper.twice(n))\n');
   const game = file('game.rus', 'use middle\n\nfn main():\n    print(middle.four(1))\n');

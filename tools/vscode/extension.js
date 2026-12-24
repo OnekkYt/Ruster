@@ -114,6 +114,12 @@ function compile(exe, command, program, saved) {
       if (code !== 0 && code !== 1) return resolve({ code, stderr: stderr || String(e.message), marks: [] });
       const marks = parse(stderr, program, code === 1 && command === 'check');
       if (latest.get(program) === n) {
+        // Marks of a module from the time when no program used it yet.
+        for (const [other, files] of [...produced]) {
+          if (other === program || programOf(other) === other) continue;
+          for (const f of files) diagnostics.delete(vscode.Uri.file(f));
+          produced.delete(other);
+        }
         for (const f of [...(produced.get(program) ?? []), saved]) diagnostics.delete(vscode.Uri.file(f));
         const files = [...new Set(marks.map(([f]) => f))];
         for (const f of files) diagnostics.set(vscode.Uri.file(f), marks.filter(([g]) => g === f).map(([, d]) => d));
