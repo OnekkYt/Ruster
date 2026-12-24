@@ -2621,14 +2621,17 @@ mod linux_ui_tests {
         bin
     }
 
-    fn run_xvfb(bin: &[u8], dir: &Path) -> Output {
+    fn run_xvfb(bin: &[u8], dir: &Path) -> Output { run_xvfb_with(bin, dir, "") }
+
+    /// Runs the program under xvfb while the shell script `input` uses it.
+    fn run_xvfb_with(bin: &[u8], dir: &Path, input: &str) -> Output {
         let app = dir.join("app");
         let err_path = dir.join("__stderr.txt");
         std::fs::write(&app, bin).unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _guard = XVFB_LOCK.lock().unwrap();
         let mut out = Command::new("xvfb-run")
-            .args(["-a", "sh", "-c", "./app 2>__stderr.txt; echo $? >__code.txt"])
+            .args(["-a", "sh", "-c", &format!("(:; {input}) & timeout 60 ./app 2>__stderr.txt; echo $? >__code.txt")])
             .current_dir(dir)
             .stdin(Stdio::null())
             .output()
@@ -2712,6 +2715,28 @@ mod linux_ui_tests {
             assert_eq!(out.status.code(), Some(101), "{name}: {err}");
             assert!(err.contains(want), "{name}: {err}");
         }
+    }
+
+    /// Real mouse and key events: clicks and drags on a canvas, typing, on_key beside text, a list, a checkbox and a
+    /// button, Tab between them. Needs xdotool.
+    #[test]
+    fn linux_ui_real_input() {
+        if Command::new("xdotool").arg("version").output().is_err() {
+            eprintln!("skipped: no xdotool");
+            return;
+        }
+        let bin = build_linux_ui(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/input.rus"), true);
+        let dir = temp_dir("input");
+        // The canvas starts 8 px from the corner of the window. No window manager runs here to give the window the focus.
+        let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_input$' | tail -1)
+            sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3
+            xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
+            xdotool key --delay 80 a Return F5 ctrl+s ctrl+c Tab Down Return x Tab space Tab space Return Left Escape");
+        let txt = std::fs::read_to_string(dir.join("ui_input.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let want = "click 20 20; drag 30 40; change a; enter a; key F5; key Ctrl+S; key Down; select 0; key Enter; open 0; key x; \
+            key  ; check true; button; button; key Left; key Escape; ";
+        assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
     }
 
     #[test]
