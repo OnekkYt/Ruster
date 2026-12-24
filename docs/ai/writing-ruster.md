@@ -1124,14 +1124,14 @@ Complete programs: Notes window, Treasure hunt and Paint window in section 10.
 | Type | Made by | Methods |
 |---|---|---|
 | `ui.Window`, `ui.Box` | `ui.window(title: str, w: int, h: int) -> ui.Window`; `row()`, `column()` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `label(text: str) -> ui.Label`, `input() -> ui.Input`, `checkbox(label: str) -> ui.CheckBox`, `listbox() -> ui.ListBox`, `dropdown(items: list[str]) -> ui.DropDown`, `row() -> ui.Box`, `column() -> ui.Box` |
-| `ui.Window` also | | `run()`, `close()`, `set_title(s: str)`, `menu(title: str) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))` |
-| `ui.TextBox` | `textbox()`: many lines | `text() -> str`, `set_text(s: str)` |
-| `ui.Input` | `input()`: one line | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `on_enter(f: fn())` |
+| `ui.Window` also | | `run()`, `close()`, `set_title(s: str)`, `menu(title: str) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))`, `on_close(f: fn() -> bool)` |
+| `ui.TextBox` | `textbox()`: many lines | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `focus()` |
+| `ui.Input` | `input()`: one line | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `on_enter(f: fn())`, `focus()` |
 | `ui.Label` | `label(text)` | `text() -> str`, `set_text(s: str)` |
-| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()`, `set_text(s: str)`, `set_enabled(on: bool)` |
-| `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(on: bool)`, `on_change(f: fn())` |
-| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())` |
-| `ui.DropDown` | `dropdown(items)` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())` |
+| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()`, `set_text(s: str)`, `set_enabled(on: bool)`, `focus()` |
+| `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(on: bool)`, `on_change(f: fn())`, `focus()` |
+| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())`, `focus()` |
+| `ui.DropDown` | `dropdown(items)` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `focus()` |
 | `ui.Menu` | `win.menu(title)` | `item(label: str, f: fn())`, `separator()` |
 | `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r: int, g: int, b: int)`, `line(x1: int, y1: int, x2: int, y2: int)`, `rect(x: int, y: int, w: int, h: int)`, `fill_rect(x: int, y: int, w: int, h: int)`, `circle(x: int, y: int, r: int)`, `fill_circle(x: int, y: int, r: int)`, `text(x: int, y: int, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))` |
 
@@ -1147,6 +1147,10 @@ choose a file (`none` = cancelled). They wait for the answer.
   has nothing selected then. `set_items` copies the list: call it again after a change. `on_open` is a double click or Enter.
 - `on_key` gets the typed character (`"a"`, `"A"`, `" "`) or a name: `Left` `Right` `Up` `Down` `Home` `End` `PageUp` `PageDown` `Enter` `Escape` `Backspace` `Delete` `F1`..`F12`,
   with Ctrl `Ctrl+S`. While the user types into a text box or input only `Escape`, `F1`..`F12` and Ctrl keys arrive (not Ctrl with C, V, X, A, Z).
+- `on_close` runs when the user closes the window or the program calls `close()`; `false` keeps the window open. Ask there about unsaved work: the widgets still work, after `run()` they
+  do not. A `close()` inside it does nothing. Example: `win.on_close(fn() -> bool: return saved or ui.ask("Close without saving?"))`.
+- `focus()` gives a widget the keyboard. Before `run()` it chooses the widget that has it first; without it that is the first text box or input. A click on a canvas takes the
+  keyboard from the widget that had it, so that `on_key` gets the keys. `set_text` puts the cursor at the end of an input and at the start of a text box.
 - `every(ms, f)` calls `f` again and again until the window closes: for animation and clocks, with `cv.redraw()`, and to ask a channel for news from a thread with `try_recv()`. `ms` must be at least 1.
 - Drawing works only inside `on_draw` (else panic `draw outside on_draw`). `on_draw` paints everything new each time on white, starting with black. To change
   the picture change your variables and call `cv.redraw()`. `width()`, `height()` and coordinates are `int`, from the top left corner; colours 0 to 255. `on_drag` may give

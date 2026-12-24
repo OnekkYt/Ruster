@@ -120,9 +120,7 @@ fn main():
             let button = column.button(name)
             button.on_click(fn():
                 press(name)
-                # A clicked button keeps the keyboard, and Enter would press it again. Off and on makes it let go.
-                button.set_enabled(false)
-                button.set_enabled(true)
+                input.focus()            # a clicked button has the keyboard, and Enter would press it again
             )
     let line = 20                        # the height of a line on the paper
     paper.on_draw(fn():

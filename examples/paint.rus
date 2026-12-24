@@ -144,9 +144,10 @@ fn main():
         if key == "Ctrl+Z": undo()
         if key == "Ctrl+S": save(picture)
     )
-    win.run()
-
-    # Ask again if saving failed or was cancelled.
-    while not picture.saved and picture.strokes.len() > 0:
-        if not ui.ask("Save the drawing before you go?"): return
+    win.on_close(fn() -> bool:           # false keeps the window open
+        if picture.saved or picture.strokes.len() == 0: return true
+        if not ui.ask("Save the drawing before you go?"): return true
         save(picture)
+        return picture.saved             # not if saving failed or was cancelled
+    )
+    win.run()

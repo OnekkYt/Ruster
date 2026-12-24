@@ -15,7 +15,6 @@ struct App:
     notes: list[Note]                    # all notes, the newest first
     shown: list[Note]                    # the notes in the list box: those that match the search
     open: Note                           # the note in the text box
-    typed: str                           # a copy of the text box, see the end of main
 
 # Notes go into the folder "notes" if there is one. Programs cannot make folders, so without it
 # they go into the folder you started the program from.
@@ -70,7 +69,6 @@ fn show_list(app: App):
 
 fn show_note(app: App, note: Note):
     app.open = note
-    app.typed = note.text
     app.box.set_text(note.text)
     show_list(app)
 
@@ -89,7 +87,7 @@ fn save_open(app: App):
         show_list(app)
         app.status.set_text("Saved as " + file_of(app.open))
 
-# Call this before another note is opened. If it returns false, stay where you are.
+# Call this before another note is opened or the window closes. If it returns false, stay where you are.
 fn may_leave(app: App) -> bool:
     let text = app.box.text()
     if text == app.open.text: return true
@@ -97,10 +95,12 @@ fn may_leave(app: App) -> bool:
     return ui.ask("Really throw the changes away?")
 
 fn new_note(app: App):
-    if app.open.text == "" and app.box.text() == "": return          # there is an empty note already
-    if may_leave(app):
+    let empty = app.open.text == "" and app.box.text() == ""         # there is an empty note already
+    if not empty:
+        if not may_leave(app): return
         app.search.set_text("")
         show_note(app, add_note(app.notes))
+    app.box.focus()                                                  # ready to type
 
 fn delete_note(app: App):
     if not ui.ask("Delete \"" + title(app.box.text()) + "\"?"): return
@@ -147,7 +147,7 @@ fn main():
     let box = middle.textbox()
     let status = win.label("")
 
-    let app = App(search: search, list: list, box: box, status: status, notes: notes, shown: [], open: notes[0], typed: "")
+    let app = App(search: search, list: list, box: box, status: status, notes: notes, shown: [], open: notes[0])
     show_note(app, notes[0])
 
     search.on_change(fn(): show_list(app))
@@ -163,13 +163,8 @@ fn main():
         if key == "Ctrl+S": save_open(app)
         if key == "Ctrl+N": new_note(app)
     )
-    # When run() returns the window is gone, and the text box with it. So keep a copy of its text.
-    win.every(100, fn():
-        app.typed = app.box.text()
-        if app.typed != app.open.text: app.status.set_text("Changed, not saved yet")
+    box.on_change(fn():
+        if box.text() != app.open.text: app.status.set_text("Changed, not saved yet")
     )
+    win.on_close(fn() -> bool: return may_leave(app))                # false keeps the window open
     win.run()
-
-    while app.typed != app.open.text:    # ask again if saving did not work
-        if not ui.ask("Save the changes in \"" + title(app.typed) + "\"?"): return
-        save(app.open, app.typed)

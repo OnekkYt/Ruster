@@ -203,15 +203,15 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 
 | Type | Made by | Methods |
 |---|---|---|
-| `ui.Window` | `ui.window(title: str, w: int, h: int)` | `run()`, `close()`, `set_title(s)`, `menu(title) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))`, and everything a box makes |
+| `ui.Window` | `ui.window(title: str, w: int, h: int)` | `run()`, `close()`, `set_title(s)`, `menu(title) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))`, `on_close(f: fn() -> bool)`, and everything a box makes |
 | `ui.Box` | `row()`, `column()` of a window or box | makes parts inside itself: `textbox()`, `button(label)`, `canvas()`, `label(text)`, `input()`, `checkbox(label)`, `listbox()`, `dropdown(items: list[str])`, `row()`, `column()` |
 | `ui.Label` | `label(text)` | `text()`, `set_text(s)` |
-| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()` (presses it from code), `set_text(s)`, `set_enabled(b: bool)` |
-| `ui.Input` | `input()`, one line of text | `text()`, `set_text(s)`, `on_change(f: fn())`, `on_enter(f: fn())` |
-| `ui.TextBox` | `textbox()`, many lines | `text()`, `set_text(s)` |
-| `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(b: bool)`, `on_change(f: fn())` |
-| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())` (double click or Enter) |
-| `ui.DropDown` | `dropdown(items)` | `set_items(items)`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())` |
+| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()` (presses it from code), `set_text(s)`, `set_enabled(b: bool)`, `focus()` |
+| `ui.Input` | `input()`, one line of text | `text()`, `set_text(s)`, `on_change(f: fn())`, `on_enter(f: fn())`, `focus()` |
+| `ui.TextBox` | `textbox()`, many lines | `text()`, `set_text(s)`, `on_change(f: fn())`, `focus()` |
+| `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(b: bool)`, `on_change(f: fn())`, `focus()` |
+| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())` (double click or Enter), `focus()` |
+| `ui.DropDown` | `dropdown(items)` | `set_items(items)`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `focus()` |
 | `ui.Menu` | `win.menu(title)` | `item(label, f: fn())`, `separator()` |
 | `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width()`, `height()`, `color(r, g, b)`, `line(x1, y1, x2, y2)`, `rect(x, y, w, h)`, `fill_rect(x, y, w, h)`, `circle(x, y, r)`, `fill_circle(x, y, r)`, `text(x, y, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))` |
 | — | `ui.alert(msg)`, `ui.ask(msg) -> bool`, `ui.open_file() -> str?`, `ui.save_file(name: str) -> str?` | a message; a Yes/No question; the file the user picked, `none` if they cancelled |
@@ -221,6 +221,11 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
   text, the rest shares the free width. Boxes can hold boxes. `tools/winpack/widgets_demo.rus` shows every part.
 - Changes made by code (`set_text`, `set_checked`, `select`, `set_items`) do not call the handlers. `set_items` copies the list
   and clears a list's selection; a drop-down then shows its first item. `select(i)` out of range panics.
+- `on_close` runs when the user closes the window or the program calls `close()`: give back `false` to keep it open. Ask there
+  about unsaved work, the parts still work: `win.on_close(fn() -> bool: return ui.ask("Close without saving?"))`.
+- `focus()` gives a part the keyboard; before `run()` it chooses the part that has it first (else the first text box or
+  input). After `set_text` the cursor is at the end of an input and at the start of a text box. A click on a canvas takes
+  the keyboard from the part that had it, so that `on_key` gets the keys.
 - `on_key` gets the typed character (`"a"`, `"ż"`, `" "`), a name (`Left Right Up Down Home End PageUp PageDown Enter Escape
   Backspace Delete F1`..`F12`) or `Ctrl+S`. While the user types into a text box or input, only `Escape`, `F1`..`F12` and Ctrl
   combinations other than C, V, X, A, Z arrive. Tab moves between the parts.

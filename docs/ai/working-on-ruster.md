@@ -279,7 +279,7 @@ implements all of `RT`; the unit test `every_ui_function_is_implemented` in both
 
 Linux: `ui_linux.rs` has the window, text box, button, canvas and the life cycle; `ui_linux_widgets.rs` everything else (boxes, labels, inputs, lists, menus, timers, dialogs, mouse, keys). Windows: `ui_windows.rs`. The object layouts and how rows and columns share space are in their head comments.
 
-The life of a widget: the window object owns a flat list of everything in it, nested parts, boxes, menu items and timers too. A widget owns its handler closures (up to three slots on Linux: `HANDLER`, `HANDLER2`, `HANDLER3`), the window its `on_key`. Closures often capture the window: a cycle on purpose. Closing the window
+The life of a widget: the window object owns a flat list of everything in it, nested parts, boxes, menu items and timers too. A widget owns its handler closures (up to three slots on Linux: `HANDLER`, `HANDLER2`, `HANDLER3`), the window its `on_key` and `on_close`. Closures often capture the window: a cycle on purpose. Closing the window
 breaks it (`ui_linux.rs::ui_on_destroy`, the `WM_NCDESTROY` part of `ui_windows.rs::ui_wndproc`) in a fixed order: first mark the window and every widget closed, then take the handlers out and release them and stop the timers, because a release can run code that uses the widgets. `ui_check_open` at the start of every method
 panics after that. A new handler slot, timer or dialog must be in this clean-up.
 
