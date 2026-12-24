@@ -717,6 +717,13 @@ impl<'a> C<'a> {
         if kind.is_some() { Ok(()) } else { self.want(want, &t, e.line, e.col) }
     }
 
+    /// Type of `e`, a literal's first element, which decides the type of the others: not wrapped, and checked only
+    /// here (twice per level would double the work with every level of nesting).
+    fn first(&self, e: &Expr) -> R<Type> {
+        *e.wrap.borrow_mut() = None;
+        self.expr(e, None)
+    }
+
     fn func(&mut self, f: &FnDecl) -> R<()> {
         let (ps, ret) = self.fns[f.name.as_str()].clone();
         self.file = f.file;
@@ -1001,25 +1008,26 @@ impl<'a> C<'a> {
             ExprKind::List(items) => {
                 // The expected type passes through a wrap: `[]` where `list[int]?` is expected.
                 let want_elem = match expect.map(payload).map(payload) { Some(Type::List(t)) => Some((**t).clone()), _ => None };
+                let checked = want_elem.is_none() as usize;
                 let elem = match (items.first(), want_elem) {
-                    (None, Some(t)) => t,
+                    (_, Some(t)) => t,
                     (None, None) => return err(l, c, "cannot infer type of empty list"),
-                    (Some(f), w) => match w { Some(t) => t, None => self.expr(f, None)? },
+                    (Some(f), None) => self.first(f)?,
                 };
                 if let (Type::Void, Some(f)) = (&elem, items.first()) {
                     return err(f.line, f.col, "cannot use a void value");
                 }
-                for it in items {
+                for it in items.iter().skip(checked) {
                     self.coerce(&elem, it)?;
                 }
                 Type::List(Box::new(elem))
             }
             ExprKind::MapLit(items) => {
                 // Like a list literal: the expected type (through a wrap) or the first entry decides.
-                let (kt, vt) = match (items.first(), expect.map(payload).map(payload)) {
-                    (_, Some(Type::Map(k, v))) => ((**k).clone(), (**v).clone()),
+                let (kt, vt, checked) = match (items.first(), expect.map(payload).map(payload)) {
+                    (_, Some(Type::Map(k, v))) => ((**k).clone(), (**v).clone(), 0),
                     (None, _) => return err(l, c, "cannot infer type of empty map"),
-                    (Some((k, v)), _) => (self.expr(k, None)?, self.expr(v, None)?),
+                    (Some((k, v)), _) => (self.first(k)?, self.first(v)?, 1),
                 };
                 if !matches!(kt, Type::Int | Type::Str) {
                     return err(l, c, "map key must be int or str");
@@ -1027,7 +1035,7 @@ impl<'a> C<'a> {
                 if let (Type::Void, Some((_, v))) = (&vt, items.first()) {
                     return err(v.line, v.col, "cannot use a void value");
                 }
-                for (k, v) in items {
+                for (k, v) in items.iter().skip(checked) {
                     self.coerce(&kt, k)?;
                     self.coerce(&vt, v)?;
                 }

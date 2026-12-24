@@ -3198,3 +3198,15 @@ fn main():
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(r, (0, "hi\ntrue\n".into(), String::new()));
 }
+
+/// Nested literals without a declared type are checked once per level, not twice.
+#[test]
+fn nested_literals_check_fast() {
+    let n = 200;
+    let lists = format!("{}1{}", "[".repeat(n), "]".repeat(n));
+    let maps = format!("{}1{}", "{1: ".repeat(n), "}".repeat(n));
+    let index = format!("{}1{}", "[".repeat(n), "][0]".repeat(n));
+    let src = format!("fn main():\n    let a = {lists}\n    let b = {maps}\n    print({index})\n");
+    let (code, err, _) = build_files("nested_literals", &[("main.rus", &src)]);
+    assert_eq!((code, err.as_str()), (0, ""));
+}
