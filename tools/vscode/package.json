@@ -30,7 +30,8 @@
     "grammars": [{ "language": "ruster", "scopeName": "source.ruster", "path": "./syntaxes/ruster.tmLanguage.json" }],
     "snippets": [{ "language": "ruster", "path": "./snippets/ruster.json" }],
     "configurationDefaults": {
-      "[ruster]": { "editor.insertSpaces": true, "editor.tabSize": 4, "editor.detectIndentation": false }
+      "[ruster]": { "editor.insertSpaces": true, "editor.tabSize": 4, "editor.detectIndentation": false },
+      "terminal.integrated.commandsToSkipShell": ["ruster.run"]
     },
     "commands": [
       { "command": "ruster.run", "category": "Ruster", "title": "Run", "icon": "$(play)" },

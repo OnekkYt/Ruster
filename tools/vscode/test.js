@@ -14,7 +14,7 @@ fs.mkdirSync(path.join(dir, 'windows'), { recursive: true });
 const file = (name, text) => { fs.writeFileSync(path.join(dir, name), text); return path.join(dir, name); };
 
 const marks = new Map();
-const state = { trusted: true, folder: true, path: compiler, shown: [], tasks: [], editor: undefined, picked: undefined, answer: undefined };
+const state = { open: [], trusted: true, folder: true, path: compiler, shown: [], tasks: [], editor: undefined, picked: undefined, answer: undefined };
 const on = {};
 const event = name => f => { on[name] = f; return { dispose() {} }; };
 const commands = {};
@@ -28,7 +28,7 @@ const vscode = {
   Task: class { constructor(definition, scope, name, source, execution) { Object.assign(this, { definition, scope, name, source, execution }); } },
   languages: { createDiagnosticCollection: () => ({ set: (u, d) => marks.set(u.fsPath, d), delete: u => marks.delete(u.fsPath), dispose() {} }) },
   commands: { registerCommand: (n, f) => { commands[n] = f; return { dispose() {} }; }, executeCommand: (...a) => { state.commands = a; } },
-  tasks: { taskExecutions: [], onDidEndTask: event('end'), executeTask: async t => { state.tasks.push(t); } },
+  tasks: { taskExecutions: [], onDidEndTask: event('end'), onDidStartTaskProcess: event('start'), executeTask: async t => { state.tasks.push(t); } },
   window: {
     get activeTextEditor() { return state.editor; },
     onDidChangeActiveTextEditor: event('active'),
@@ -41,7 +41,8 @@ const vscode = {
     get workspaceFolders() { return state.folder && [{ uri: Uri.file(dir) }]; },
     getWorkspaceFolder: u => u.fsPath.startsWith(dir + path.sep) ? { uri: Uri.file(dir) } : undefined,
     getConfiguration: () => ({ get: () => state.path, update: async (_, v) => { state.path = v; } }),
-    onDidSaveTextDocument: event('save'), onDidGrantWorkspaceTrust: event('trust'), onDidDeleteFiles: event('delete'),
+    onDidSaveTextDocument: event('save'), onDidGrantWorkspaceTrust: event('trust'), onDidDeleteFiles: event('delete'), onDidRenameFiles: event('rename'),
+    get textDocuments() { return state.open; },
   },
 };
 const load = module.constructor._load;
@@ -79,6 +80,11 @@ async function main() {
   // Run and Build work on the program of a module
   await command('ruster.run', helper);
   assert.deepStrictEqual([state.tasks[0].execution.process, state.tasks[0].execution.args, state.tasks[0].execution.options.cwd], [compiler, ['run', game], dir]);
+  let saved = 0; // an unsaved module is saved before the program is built
+  state.open = [{ ...doc(helper), isDirty: true, save: async () => { saved++; return true; } }];
+  await command('ruster.build', game);
+  assert.strictEqual(saved, 1);
+  state.open = [];
   await command('ruster.build', helper);
   assert.ok(state.shown[0].startsWith('Built ') && fs.existsSync(game.replace('.rus', exe.slice(6))));
   file('zażółć.rus', 'fn main():\n    print(1 +)\n');

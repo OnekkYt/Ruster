@@ -11,6 +11,7 @@ let diagnostics;
 const produced = new Map(); // program -> files its last check put marks on
 const latest = new Map(); // program -> number of its newest check: older ones that end later are ignored
 let checks = 0;
+const pids = new Map(); // running task -> process id of its ruster
 let told = ''; // the last problem reported while checking, so that saving does not repeat it
 
 const isFile = p => { try { return fs.statSync(p).isFile(); } catch { return false; } };
@@ -151,6 +152,8 @@ async function prepare(uri) {
     if (!await doc.save()) return;
     if (untitled) doc = vscode.window.activeTextEditor?.document; // Save As opened the new file
   }
+  // Its modules too: the compiler reads the files, not the editors.
+  await Promise.all(vscode.workspace.textDocuments.filter(d => isRuster(d) && d.isDirty).map(d => d.save()));
   if (!doc || !isRuster(doc)) {
     vscode.window.showErrorMessage('Open a .rus file first.');
     return;
@@ -180,7 +183,10 @@ async function stop(program) {
     const end = vscode.tasks.onDidEndTask(e => { if (e.execution === old) done(); });
     const timer = setTimeout(() => done(), 3000);
     const done = () => { clearTimeout(timer); end.dispose(); resolve(); };
-    old.terminate();
+    if (process.platform !== 'win32' || !pids.has(old)) return old.terminate();
+    // A window program is not part of the terminal, so it would stay open: end ruster.exe together with what it started.
+    const taskkill = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+    cp.execFile(taskkill, ['/PID', String(pids.get(old)), '/T', '/F'], { windowsHide: true }, () => old.terminate());
   });
 }
 
@@ -226,6 +232,9 @@ exports.activate = context => {
     vscode.window.onDidChangeActiveTextEditor(e => e && check(e.document)),
     vscode.workspace.onDidGrantWorkspaceTrust(() => vscode.window.activeTextEditor && check(vscode.window.activeTextEditor.document)),
     vscode.workspace.onDidDeleteFiles(e => e.files.forEach(f => diagnostics.delete(f))),
+    vscode.workspace.onDidRenameFiles(e => e.files.forEach(f => diagnostics.delete(f.oldUri))),
+    vscode.tasks.onDidStartTaskProcess(e => e.execution.task.definition.type === 'ruster' && pids.set(e.execution, e.processId)),
+    vscode.tasks.onDidEndTask(e => pids.delete(e.execution)),
   );
   if (vscode.window.activeTextEditor) check(vscode.window.activeTextEditor.document);
 };
