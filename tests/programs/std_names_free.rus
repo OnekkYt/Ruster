@@ -1,0 +1,25 @@
+# Without `use`, `time`, `random` and `os` are ordinary names.
+struct Job:
+    time: int
+    os: str
+
+fn random(n: int) -> int:
+    return n * 7 % 5
+
+fn run(os: str, time: list[int]) -> int:
+    return os.len() + time.len()
+
+fn main():
+    let time = [1, 2, 3]
+    time.push(4)
+    print(time.len())
+    let os = "linux"
+    print(os.contains("nu"))
+    print(run(os, time))
+    print(random(4))
+    let job = Job(time: 5, os: "windows")
+    print(job.time + job.os.len())
+    let now = fn() -> int: return time.len()
+    print(now())
+    for random in time:
+        print(random)

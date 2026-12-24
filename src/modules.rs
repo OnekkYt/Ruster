@@ -8,25 +8,34 @@ use crate::parser;
 use std::collections::HashSet;
 use std::path::Path;
 
-/// Std modules: no file; the checker provides their functions.
-pub const STD: &[&str] = &["fs", "io", "ui"];
+/// Std modules: no file; the checker provides their functions. A file replaces those of `sys::MODULES`.
+pub const STD: &[&str] = &["fs", "io", "ui", "time", "random", "os"];
 
 /// A failed `load`: the file names and fixes found so far, the index of the file with the error, and the error.
 pub type LoadError = (Vec<String>, Vec<Fix>, usize, CompileError);
 
+/// Per file: better texts for the checker's error at the same word (see `parser::parse`).
+pub type Hints = Vec<(usize, CompileError)>;
+
+/// The checker's error `e` in file `file`, with the text of the parser's hint about the same word if there is one.
+pub fn with_hint(hints: Hints, file: usize, e: CompileError) -> CompileError {
+    let about = |h: &CompileError| (h.line, h.col) == (e.line, e.col) && e.msg.starts_with(h.msg.split(" (").next().unwrap());
+    hints.into_iter().find(|(f, h)| *f == file && about(h)).map_or(e.clone(), |(_, h)| h)
+}
+
 /// Parse `entry` and each used file once (cycles allowed) and merge them. Returns the program, the
 /// file names (index = `file` of a declaration; 0 = the entry), the typos fixed, and per file whether it
-/// has `use autofix`.
-pub fn load(entry: &Path) -> Result<(Program, Vec<String>, Vec<Fix>, Vec<bool>), LoadError> {
-    let (mut paths, mut fixes, mut autofix) = (vec![entry.to_string_lossy().into_owned()], vec![], vec![]);
-    match load_all(entry, &mut paths, &mut fixes, &mut autofix) {
-        Ok(prog) => Ok((prog, paths, fixes, autofix)),
+/// has `use autofix`, and the parser's hints (file index, error) for `with_hint`.
+pub fn load(entry: &Path) -> Result<(Program, Vec<String>, Vec<Fix>, Vec<bool>, Hints), LoadError> {
+    let (mut paths, mut fixes, mut autofix, mut hints) = (vec![entry.to_string_lossy().into_owned()], vec![], vec![], vec![]);
+    match load_all(entry, &mut paths, &mut fixes, &mut autofix, &mut hints) {
+        Ok(prog) => Ok((prog, paths, fixes, autofix, hints)),
         Err((k, e)) => Err((paths, fixes, k, e)),
     }
 }
 
 fn load_all(
-    entry: &Path, paths: &mut Vec<String>, fixes: &mut Vec<Fix>, autofix: &mut Vec<bool>,
+    entry: &Path, paths: &mut Vec<String>, fixes: &mut Vec<Fix>, autofix: &mut Vec<bool>, hints: &mut Hints,
 ) -> Result<Program, (usize, CompileError)> {
     let dir = entry.parent().unwrap_or(Path::new(""));
     // Per file: module name ("" for the entry), tokens, uses.
@@ -45,8 +54,15 @@ fn load_all(
             fixes.extend(parser::fix_starters(&mut toks).into_iter().map(|f| Fix { file: k, ..f }));
         }
         let mut uses = parser::uses(&mut toks).map_err(fail)?;
+        // `use time` is a file of that name if there is one, but in time.rus itself it is the std module.
+        let this = std::fs::canonicalize(&paths[k]).ok();
+        let is_std = |u: &String| {
+            let p = dir.join(format!("{u}.rus"));
+            let file = crate::sys::MODULES.contains(&u.as_str()) && p.is_file() && std::fs::canonicalize(&p).ok() != this;
+            STD.contains(&u.as_str()) && !file
+        };
         for (u, at) in &mut uses {
-            if STD.contains(&u.as_str()) || names.contains(u) {
+            if is_std(u) || names.contains(u) {
                 continue;
             }
             let mut p = dir.join(format!("{u}.rus"));
@@ -64,7 +80,7 @@ fn load_all(
                         return Err(fail(CompileError { line: toks[*at - 1].line, col: toks[*at - 1].col, msg }));
                     }
                 }
-                if u == "autofix" || STD.contains(&u.as_str()) || names.contains(u) {
+                if u == "autofix" || is_std(u) || names.contains(u) {
                     continue;
                 }
                 p = dir.join(format!("{u}.rus"));
@@ -81,7 +97,8 @@ fn load_all(
             .filter_map(|u| names.iter().position(|n| n == u).map(|j| (u, j)))
             .flat_map(|(u, j)| parser::enum_names(&files[j].0).into_iter().map(move |e| format!("{u}.{e}")))
             .collect();
-        let (p, fixed) = parser::parse(&mut files[k].0, &module_enums, autofix[k]);
+        let (p, fixed, hint) = parser::parse(&mut files[k].0, &module_enums, autofix[k]);
+        hints.extend(hint.map(|h| (k, h)));
         fixes.extend(fixed.into_iter().map(|f| Fix { file: k, ..f }));
         let mut p = p.map_err(|e| (k, e))?;
         if k > 0 {

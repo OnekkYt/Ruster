@@ -568,7 +568,7 @@ mod tests {
             }
         }
         for path in files {
-            let Ok((mut prog, names, mut fixes, autofix)) = modules::load(&path) else { continue };
+            let Ok((mut prog, names, mut fixes, autofix, _)) = modules::load(&path) else { continue };
             if types::check_with_autofix(&mut prog, &autofix, &mut fixes).is_err() { continue }
             for (target, leak) in [(Target::Linux, false), (Target::Linux, true), (Target::Windows, false), (Target::Windows, true)] {
                 for f in &lower::lower(&prog, &names, leak, target).funcs {

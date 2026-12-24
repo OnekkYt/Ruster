@@ -1,0 +1,23 @@
+# Sixteen threads fail at the same moment: one whole message, whichever thread wins.
+# panic: stack overflow|index out of bounds
+fn rec(n: int) -> int:
+    return rec(n + 1) + 1
+
+fn rec_then_panic(n: int) -> int:
+    if n == 0:
+        let l = [1]
+        return l[7]
+    return rec_then_panic(n - 1) + 1
+
+fn main():
+    let go: channel[int] = channel()
+    for i in 0..8:
+        spawn(fn():
+            go.recv()
+            print(rec(0))
+        )
+        spawn(fn():
+            go.recv()
+            rec_then_panic(20000)
+        )
+    go.close()

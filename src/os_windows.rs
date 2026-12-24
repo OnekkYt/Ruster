@@ -8,7 +8,9 @@
 //! `cpath` is a NUL-terminated UTF-8 buffer, converted to UTF-16 for the `...W` calls.
 //! BOOL/DWORD results leave rax's upper 32 bits undefined: every one is masked before use.
 use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{bin, call, cmp, data, k, load, rt_slot, TLS_IS_MAIN, TLS_OS_GUARANTEE, TLS_OS_SCRATCH, TLS_PAGE, TLS_SELF};
+use crate::fs::result;
+use crate::runtime::{bin, bytes, call, cmp, data, k, load, rt_slot, str_new, TLS_IS_MAIN, TLS_OS_GUARANTEE, TLS_OS_SCRATCH, TLS_PAGE, TLS_SELF};
+use crate::sys::fraction;
 use crate::x86::Cond;
 
 const K32: &str = "kernel32.dll";
@@ -303,28 +305,52 @@ fn os_free() -> Func {
     f.finish()
 }
 
-/// `name`(cpath) -> HANDLE or -errno: CreateFileW(path16, access, share all, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL).
-/// CreateFileW on a directory fails with ERROR_ACCESS_DENIED, so directories are caught first, as Linux's EISDIR.
-fn os_open(name: &str, access: i64, disposition: i64) -> Func {
-    let mut f = FnBuilder::new(name, 1);
+/// (`cpath` as UTF-16, 0): the start of `os_open` and `os_delete`, which return -errno for invalid UTF-8 and for a
+/// directory: CreateFileW and DeleteFileW on one fail with ERROR_ACCESS_DENIED, Linux says EISDIR.
+fn file_path(f: &mut FnBuilder) -> (V, V) {
     let path = f.param(0);
-    let p = call(&mut f, "rt_utf8_to_utf16", vec![path]);
-    let (zero, einval) = (k(&mut f, 0), k(&mut f, -22));
-    ret_if(&mut f, Cond::E, p, zero, einval);
-    let a = imp(&mut f, "GetFileAttributesW", vec![p]);
-    let a = dword(&mut f, a);
-    let (dir_bit, none) = (k(&mut f, 0x10), k(&mut f, 0xffff_ffff));
-    let isdir = bin(&mut f, BinOp::And, a, dir_bit);
-    let (exists, dir, create) = (f.block(), f.block(), f.block());
-    let found = cmp(&mut f, Cond::Ne, a, none);
-    f.push(Branch(found, exists, create));
+    let p = call(f, "rt_utf8_to_utf16", vec![path]);
+    let (zero, einval) = (k(f, 0), k(f, -22));
+    ret_if(f, Cond::E, p, zero, einval);
+    let a = imp(f, "GetFileAttributesW", vec![p]);
+    let a = dword(f, a);
+    let (dir_bit, none) = (k(f, 0x10), k(f, 0xffff_ffff));
+    let isdir = bin(f, BinOp::And, a, dir_bit);
+    let (exists, dir, file) = (f.block(), f.block(), f.block());
+    let found = cmp(f, Cond::Ne, a, none);
+    f.push(Branch(found, exists, file));
     f.switch_to(exists);
-    f.push(Branch(isdir, dir, create));
+    f.push(Branch(isdir, dir, file));
     f.switch_to(dir);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
-    let eisdir = k(&mut f, -21);
+    let eisdir = k(f, -21);
     f.push(Ret(Some(eisdir)));
-    f.switch_to(create);
+    f.switch_to(file);
+    (p, zero)
+}
+
+/// os_delete(cpath) -> 0 or -errno.
+fn os_delete() -> Func {
+    let mut f = FnBuilder::new("os_delete", 1);
+    let (p, zero) = file_path(&mut f);
+    let r = imp(&mut f, "DeleteFileW", vec![p]);
+    let r = dword(&mut f, r);
+    let (bad, ok) = (f.block(), f.block());
+    f.push(Branch(r, ok, bad));
+    f.switch_to(bad);
+    let e = call(&mut f, "os_win_error", vec![]); // before rt_mem_free, which may call VirtualFree
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Ret(Some(e)));
+    f.switch_to(ok);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Ret(Some(zero)));
+    f.finish()
+}
+
+/// `name`(cpath) -> HANDLE or -errno: CreateFileW(path16, access, share all, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL).
+fn os_open(name: &str, access: i64, disposition: i64) -> Func {
+    let mut f = FnBuilder::new(name, 1);
+    let (p, zero) = file_path(&mut f);
     // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: files other processes hold open still open, as on Linux
     let (acc, share, disp, normal) = (k(&mut f, access), k(&mut f, 7), k(&mut f, disposition), k(&mut f, 0x80));
     let h = imp(&mut f, "CreateFileW", vec![p, acc, share, zero, disp, normal, zero]);
@@ -699,6 +725,159 @@ fn win_reap_threads() -> Func {
     f.finish()
 }
 
+/// The i64 that kernel32 function `sym` writes through its only parameter (a FILETIME or a LARGE_INTEGER).
+/// Its BOOL result is not looked at: these calls cannot fail.
+fn out64(f: &mut FnBuilder, sym: &'static str) -> V {
+    let size = k(f, 8);
+    let p = call(f, "rt_mem_alloc", vec![size]);
+    f.push(CallImport(None, K32, sym, vec![p]));
+    let v = load(f, p, 0);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    v
+}
+
+/// rt_time_now(loc) -> seconds since 1970 as a float, from a FILETIME: units of 100 ns since 1601.
+fn rt_time_now() -> Func {
+    let mut f = FnBuilder::new("rt_time_now", 1);
+    let (t, epoch, unit) = (out64(&mut f, "GetSystemTimePreciseAsFileTime"), k(&mut f, 116_444_736_000_000_000), k(&mut f, 10_000_000));
+    let t = bin(&mut f, BinOp::Sub, t, epoch);
+    let (sec, rest) = (f.vreg(), f.vreg());
+    f.push(Div(sec, t, unit));
+    f.push(Rem(rest, t, unit));
+    let r = fraction(&mut f, sec, rest, 1e7);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_time_ticks(loc) -> milliseconds since the start of the PC. Whole seconds and the rest are converted apart:
+/// count * 1000 overflows within weeks where the counter runs at the processor's speed.
+fn rt_time_ticks() -> Func {
+    let mut f = FnBuilder::new("rt_time_ticks", 1);
+    let (count, per_sec) = (out64(&mut f, "QueryPerformanceCounter"), out64(&mut f, "QueryPerformanceFrequency"));
+    let (sec, rest, ms, thousand) = (f.vreg(), f.vreg(), f.vreg(), k(&mut f, 1000));
+    f.push(Div(sec, count, per_sec));
+    f.push(Rem(rest, count, per_sec));
+    let (whole, rest) = (bin(&mut f, BinOp::Mul, sec, thousand), bin(&mut f, BinOp::Mul, rest, thousand));
+    f.push(Div(ms, rest, per_sec));
+    let r = bin(&mut f, BinOp::Add, whole, ms);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_time_sleep(ms, loc): Sleep takes a DWORD and 0xffffffff means forever, so a long wait is several calls.
+fn rt_time_sleep() -> Func {
+    let mut f = FnBuilder::new("rt_time_sleep", 2);
+    let (left, zero) = (f.param(0), k(&mut f, 0));
+    let (head, wait, done) = (f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::G, left, zero);
+    f.push(Branch(more, wait, done));
+    f.switch_to(wait);
+    let ms = min(&mut f, left, 1 << 30);
+    f.push(CallImport(None, K32, "Sleep", vec![ms]));
+    f.push(Bin(BinOp::Sub, left, left, ms));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// os_random_seed() -> 64 bits from Windows' random generator, or the performance counter if that fails.
+/// BCryptGenRandom(no handle, buffer, bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG); kernel32 has no such function.
+fn os_random_seed() -> Func {
+    let mut f = FnBuilder::new("os_random_seed", 0);
+    let (zero, eight, system) = (k(&mut f, 0), k(&mut f, 8), k(&mut f, 2));
+    let p = call(&mut f, "rt_mem_alloc", vec![eight]);
+    f.push(CallImport(None, K32, "QueryPerformanceCounter", vec![p]));
+    f.push(CallImport(None, "bcrypt.dll", "BCryptGenRandom", vec![zero, p, eight, system]));
+    let v = load(&mut f, p, 0);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
+/// os_win_str(w) -> new str from a NUL-terminated UTF-16 string.
+fn os_win_str() -> Func {
+    let mut f = FnBuilder::new("os_win_str", 1);
+    let (w, utf8, zero, all, one) = (f.param(0), k(&mut f, 65001), k(&mut f, 0), k(&mut f, -1), k(&mut f, 1));
+    let size = imp(&mut f, "WideCharToMultiByte", vec![utf8, zero, w, all, zero, zero, zero, zero]);
+    let size = dword(&mut f, size); // the NUL included
+    let s = str_new(&mut f, size);
+    let dst = bytes(&mut f, s);
+    f.push(CallImport(None, K32, "WideCharToMultiByte", vec![utf8, zero, w, all, dst, size, zero, zero]));
+    let len = bin(&mut f, BinOp::Sub, size, one);
+    f.push(Store(s, 16, len));
+    f.push(Ret(Some(s)));
+    f.finish()
+}
+
+/// rt_os_args(loc) -> list[str]: the command line split by Windows' own rules, without the program name.
+fn rt_os_args() -> Func {
+    let mut f = FnBuilder::new("rt_os_args", 1);
+    let (zero, one, three, size) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 3), k(&mut f, 8));
+    let list = call(&mut f, "rt_list_new", vec![zero, one]);
+    let (line, count) = (imp(&mut f, "GetCommandLineW", vec![]), call(&mut f, "rt_mem_alloc", vec![size]));
+    f.push(Store(count, 0, zero)); // stays 0 if the call fails
+    let argv = f.vreg();
+    f.push(CallImport(Some(argv), "shell32.dll", "CommandLineToArgvW", vec![line, count]));
+    let (n, i) = (f.vreg(), f.vreg());
+    f.push(Load32(n, count, 0)); // an int
+    f.push(Call(None, "rt_mem_free".into(), vec![count]));
+    f.push(Copy(i, one));
+    let (head, body, done) = (f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::L, i, n);
+    f.push(Branch(more, body, done));
+    f.switch_to(body);
+    let off = bin(&mut f, BinOp::Shl, i, three);
+    let at = bin(&mut f, BinOp::Add, argv, off);
+    let w = load(&mut f, at, 0);
+    let s = call(&mut f, "os_win_str", vec![w]);
+    f.push(Call(None, "rt_list_push".into(), vec![list, s]));
+    f.push(Bin(BinOp::Add, i, i, one));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(CallImport(None, K32, "LocalFree", vec![argv]));
+    f.push(Ret(Some(list)));
+    f.finish()
+}
+
+/// rt_os_env(name, loc) -> `str?`. Asked for the size first: 0 is "not set", an empty value has size 1 (its NUL).
+fn rt_os_env() -> Func {
+    let mut f = FnBuilder::new("rt_os_env", 2);
+    let (name, zero, one, none) = (f.param(0), k(&mut f, 0), k(&mut f, 1), data(&mut f, "opt_none"));
+    let p = call(&mut f, "rt_fs_cpath", vec![name]);
+    ret_if(&mut f, Cond::L, p, zero, none); // a NUL in the name
+    let w = call(&mut f, "rt_utf8_to_utf16", vec![p]);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    ret_if(&mut f, Cond::E, w, zero, none);
+    let size = imp(&mut f, "GetEnvironmentVariableW", vec![w, zero, zero]);
+    let size = dword(&mut f, size);
+    let (set, unset) = (f.block(), f.block());
+    f.push(Branch(size, set, unset));
+    f.switch_to(unset);
+    f.push(Call(None, "rt_mem_free".into(), vec![w]));
+    f.push(Ret(Some(none)));
+    f.switch_to(set);
+    let units = bin(&mut f, BinOp::Shl, size, one);
+    let value = call(&mut f, "rt_mem_alloc", vec![units]);
+    store16(&mut f, value, 0, zero);
+    f.push(CallImport(None, K32, "GetEnvironmentVariableW", vec![w, value, size]));
+    f.push(Call(None, "rt_mem_free".into(), vec![w]));
+    let s = call(&mut f, "os_win_str", vec![value]);
+    f.push(Call(None, "rt_mem_free".into(), vec![value]));
+    let r = result(&mut f, 1, s);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// The Win32 calls behind `time`, `random` and `os` (see sys.rs).
+pub fn add_std_os(m: &mut Module) {
+    m.funcs.extend([rt_time_now(), rt_time_ticks(), rt_time_sleep(), os_random_seed(), os_win_str(), rt_os_args(), rt_os_env()]);
+}
+
 pub fn add_os_windows(m: &mut Module, threaded: bool) {
     m.funcs.extend([
         os_write(threaded),
@@ -708,6 +887,8 @@ pub fn add_os_windows(m: &mut Module, threaded: bool) {
         os_free(),
         os_open("os_open_read", 0x8000_0000, 3),   // GENERIC_READ, OPEN_EXISTING
         os_open("os_open_write", 0x4000_0000, 2),  // GENERIC_WRITE, CREATE_ALWAYS
+        os_open("os_open_append", 4, 4),           // FILE_APPEND_DATA alone: every write goes to the end; OPEN_ALWAYS
+        os_delete(),
         os_close(),
         os_exists(),
         os_init(threaded),

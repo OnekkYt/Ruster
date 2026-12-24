@@ -6,14 +6,15 @@ use crate::types::Type;
 use crate::x86::Cond;
 
 /// Every name `signature` knows, for typo suggestions.
-pub const FNS: &[&str] = &["fs.read", "fs.write", "fs.exists", "io.read_line"];
+pub const FNS: &[&str] = &["fs.read", "fs.write", "fs.exists", "fs.append", "fs.delete", "io.read_line"];
 
 /// Parameter and result types of std function `name` (`fs.read`, ...), if it is one.
 pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
     let opt = |t| Type::Option(Box::new(t));
     Some(match name {
         "fs.read" => (vec![Type::Str], Type::Result(Box::new(Type::Str))),
-        "fs.write" => (vec![Type::Str, Type::Str], Type::Result(Box::new(Type::Void))),
+        "fs.write" | "fs.append" => (vec![Type::Str, Type::Str], Type::Result(Box::new(Type::Void))),
+        "fs.delete" => (vec![Type::Str], Type::Result(Box::new(Type::Void))),
         "fs.exists" => (vec![Type::Str], Type::Bool),
         "io.read_line" => (vec![], opt(Type::Str)),
         _ => return None,
@@ -27,7 +28,7 @@ fn close(f: &mut FnBuilder, fd: V) {
 }
 
 /// New result object `tag` holding owned `payload`.
-fn result(f: &mut FnBuilder, tag: i64, payload: V) -> V {
+pub(crate) fn result(f: &mut FnBuilder, tag: i64, payload: V) -> V {
     let (size, drop, t) = (k(f, 32), f.vreg(), k(f, tag));
     f.push(AddrFunc(drop, "rt_drop_payload".into()));
     let o = call(f, "rt_alloc", vec![size, drop]);
@@ -195,9 +196,9 @@ fn rt_fs_read() -> Func {
     f.finish()
 }
 
-/// rt_fs_write(path, text) -> `!`: create/truncate (0644), write everything.
-fn rt_fs_write() -> Func {
-    let mut f = FnBuilder::new("rt_fs_write", 2);
+/// rt_fs_write(path, text) -> `!`: create/truncate (0644), write everything. rt_fs_append is the same with another `open`.
+fn rt_fs_write(name: &str, open: &str) -> Func {
+    let mut f = FnBuilder::new(name, 2);
     let (path, text) = (f.param(0), f.param(1));
     let (open_ok, open_bad, head, wr, fail, done) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let p = call(&mut f, "rt_fs_cpath", vec![path]);
@@ -209,7 +210,7 @@ fn rt_fs_write() -> Func {
     let r = call(&mut f, "rt_fs_fail", vec![path, e]);
     f.push(Ret(Some(r)));
     f.switch_to(has_path);
-    let fd = call(&mut f, "os_open_write", vec![p]);
+    let fd = call(&mut f, open, vec![p]);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
     let neg = cmp(&mut f, Cond::L, fd, zero);
     f.push(Branch(neg, open_bad, open_ok));
@@ -265,6 +266,30 @@ fn rt_fs_exists() -> Func {
     let r = call(&mut f, "os_exists", vec![p]);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
     f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_fs_delete(path) -> `!`: removes a file; a folder is an error.
+fn rt_fs_delete() -> Func {
+    let mut f = FnBuilder::new("rt_fs_delete", 1);
+    let (path, zero) = (f.param(0), k(&mut f, 0));
+    let (del, fail, done, r) = (f.block(), f.block(), f.block(), f.vreg());
+    let p = call(&mut f, "rt_fs_cpath", vec![path]);
+    f.push(Copy(r, p));
+    let bad_path = cmp(&mut f, Cond::L, p, zero);
+    f.push(Branch(bad_path, fail, del));
+    f.switch_to(del);
+    f.push(Call(Some(r), "os_delete".into(), vec![p]));
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    let bad = cmp(&mut f, Cond::L, r, zero);
+    f.push(Branch(bad, fail, done));
+    f.switch_to(fail);
+    let e = bin(&mut f, BinOp::Sub, zero, r);
+    let failed = call(&mut f, "rt_fs_fail", vec![path, e]);
+    f.push(Ret(Some(failed)));
+    f.switch_to(done);
+    let ok = data(&mut f, "res_ok_void");
+    f.push(Ret(Some(ok)));
     f.finish()
 }
 
@@ -429,7 +454,8 @@ fn rt_io_read_line(threaded: bool) -> Func {
 }
 
 pub fn add_fs_runtime(m: &mut Module, threaded: bool) {
-    m.funcs.extend([rt_fs_cpath(), rt_fs_fail(), rt_fs_read(), rt_fs_write(), rt_fs_exists(), rt_io_append(), rt_io_read_line(threaded)]);
+    m.funcs.extend([rt_fs_cpath(), rt_fs_fail(), rt_fs_read(), rt_fs_write("rt_fs_write", "os_open_write"), rt_fs_exists(), rt_io_append(), rt_io_read_line(threaded)]);
+    m.funcs.extend([rt_fs_write("rt_fs_append", "os_open_append"), rt_fs_delete()]);
     for (n, t) in [
         ("fs_msg_noent", ": file not found"),
         ("fs_msg_acces", ": permission denied"),

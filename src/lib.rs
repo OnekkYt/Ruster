@@ -15,6 +15,7 @@ pub mod os_windows;
 pub mod parser;
 pub mod pe;
 pub mod runtime;
+pub mod sys;
 pub mod thread;
 pub mod types;
 pub mod ui;

@@ -1,0 +1,13 @@
+use os
+
+# Prints its arguments and the variable RUSTER_TEST, then ends with exit code 7.
+fn main():
+    for a in os.args():
+        print("[" + a + "]")
+    match os.env("RUSTER_TEST"):
+        some v: print("RUSTER_TEST=" + v)
+        none: print("RUSTER_TEST is not set")
+    match os.env("RUSTER_EMPTY"):
+        some v: print(v.len())
+        none: print("RUSTER_EMPTY is not set")
+    os.exit(7)

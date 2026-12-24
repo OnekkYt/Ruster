@@ -7,13 +7,15 @@ A compiler written in Rust (std only) that emits Linux x86-64 ELF (static with n
     cargo build --release
     ./target/release/ruster build app.rus      # writes ./app
     ./target/release/ruster run app.rus        # build and run
+    ./target/release/ruster run app.rus -- a b # the same with arguments for the program
     ./target/release/ruster build --target windows app.rus   # writes ./app.exe
     # options: -o <out>, --leak-check (exit 102 and report if objects leak), --target linux|windows
 
 ## Supported now
 
 - Milestone 1: `int`, `bool`, `str`, `list[T]`, structs, functions, `if/elif/else`, `while`, `for`, reference-counted heap values, and checked arithmetic and indexing (panics exit 101 with `panic at file:line: msg`; stack overflow prints `panic: stack overflow`). Errors print `file:line:col: error: msg` and exit 1.
-- Milestone 2: `float`; enums and `match`; optionals `T?` (`none`, `if let`, `.unwrap()`); errors `T!` with `error(msg)`, `try` and `ok`/`err` arms; `map[K, V]` (int or str keys, insertion order); closures that capture variables; modules (`use helpers` loads `helpers.rus`); std modules `fs` (`read`, `write`, `exists`) and `io` (`read_line`); `str` methods (`slice`, `split`, `find`, `contains`, `to_int`) and list `slice`/`contains`/`join`; `weak` struct fields (parent/child cycles do not leak); `copy(x)` for deep copies that keep shared and cyclic shapes.
+- Milestone 2: `float`; enums and `match`; optionals `T?` (`none`, `if let`, `.unwrap()`); errors `T!` with `error(msg)`, `try` and `ok`/`err` arms; `map[K, V]` (int or str keys, insertion order); closures that capture variables; modules (`use helpers` loads `helpers.rus`); std modules `fs` and `io`, see [Std modules](#std-modules); `str` methods (`slice`, `split`, `find`, `contains`, `to_int`) and list `slice`/`contains`/`join`; `weak` struct fields (parent/child cycles do not leak); `copy(x)` for deep copies that keep shared and cyclic shapes.
+- Milestone 3: Windows `.exe` output (`--target windows`). Milestones 4 and 5: windows, text boxes, buttons and drawing with `use ui` on Windows and Linux, see [UI](#ui-windows-and-linux). Milestone 6: [threads and channels](#threads-and-channels). Milestone 7: the [typo fixer](#typo-fixer). Milestone 8: the std modules `time`, `random` and `os`, `fs.append` and `fs.delete`. Milestones 6 to 8 have not been run on a Windows PC yet.
 - `+=`, `-=`, `*=` and `/=` work on `int` and `float`, `%=` on `int`, and `+=` also joins `str`.
 - `match` also works on `int`, `str` and `bool` values, with literal arms such as `1:`, `-5:`, `"Ada":` or `true:`. For `int` and `str` the last arm must be `_:`, which takes all other values; for `bool` it can be left out if both `true:` and `false:` are there.
 - `for x in xs:` goes over a list, over the keys of a map in insertion order (the keys the map had when the loop started, even if the loop changes the map), or over the characters of a `str`: each one is a `str` with one Unicode character, so `"żółw"` gives 4. In text that is not valid UTF-8 (possible in a file), each byte that belongs to no valid character comes as a `str` of that one byte. `len`, `slice` and `find` still count bytes.
@@ -51,6 +53,43 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
             if text.len() > 0:
                 notes = text.split("\n")
         return notes
+
+## Std modules
+
+    use time
+    use random
+    use os
+
+    fn main():
+        for name in os.args():                 # ruster run app.rus -- Ada Bob
+            print(name + " rolls " + random.int(1, 6).to_str())
+            time.sleep(500)
+        if os.args().len() == 0:
+            print("give me some names")
+            os.exit(1)
+
+| Function | What it does |
+|---|---|
+| `fs.read(path) -> str!`, `fs.write(path, text) -> !` | the whole file; `write` makes it or starts it again |
+| `fs.append(path, text) -> !` | adds to the end, makes the file if needed |
+| `fs.delete(path) -> !`, `fs.exists(path) -> bool` | `delete` is for files: a folder is an error |
+| `io.read_line() -> str?` | the next line of input, `none` at its end |
+| `time.now() -> float` | seconds since 1 January 1970 (UTC) |
+| `time.ticks() -> int` | milliseconds for measuring: subtract two values. The clock never goes back; a single value means nothing |
+| `time.sleep(ms: int)` | waits; 0 or less does not. Other threads go on. On Windows it may wake a few milliseconds early |
+| `random.int(lo, hi) -> int` | a number from `lo` to `hi`, both included, each equally likely; panics if `lo > hi` |
+| `random.float() -> float` | from 0 up to, but never, 1 |
+| `random.seed(n: int)` | from here on the same numbers for the same `n`, on Windows and Linux |
+| `os.args() -> list[str]` | the arguments of the program, without its name |
+| `os.env(name) -> str?` | an environment variable, `none` if it is not set. Windows ignores upper and lower case in the name |
+| `os.exit(code: int)` | ends the program at once, all threads too; only the low 8 bits of `code` count (0 to 255). There is no `--leak-check` report then |
+
+- Without `random.seed` every run gets other numbers. Threads share one sequence, so a seeded one repeats only if a
+  single thread draws. Do not use `random` for passwords or keys.
+- The compiler does not know that `os.exit` never returns: a function with a result still needs its `return`.
+- Without `use`, `time`, `random` and `os` are ordinary names. If the program's folder has a file `time.rus`,
+  `random.rus` or `os.rus`, `use` of that name means the file, not the std module (only inside that file itself, when it
+  is the program, it means the std module). `fs`, `io` and `ui` always are the std modules.
 
 ## UI (Windows and Linux)
 
@@ -141,6 +180,61 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 - `ui.window` and `ui.alert` can only be called on the main thread (calling them on a spawned thread panics with `ui can only be used on the main thread`).
 - Linux console programs with threads remain static ELFs (no libc); `use ui` programs with threads remain dynamic ELFs using GTK 3 and `libc.so.6`.
 
+## Typo fixer
+
+An error about an unknown word names the closest word that fits there:
+
+    app.rus:3:11: error: unknown name 'cuont' (did you mean 'count'?)
+    app.rus:4:11: error: expected end of line, found `x` (did you mean 'match' instead of 'swich'?)
+
+With `use autofix` among the `use` lines at the top of a file, the compiler corrects such typos itself and goes on:
+
+    use autofix
+
+    struct User:
+        name: string
+
+    def greet(u: User):
+        switch u.nmae:
+            "Ada": println("hi")
+            _: print(u.name.length())
+
+    fn main():
+        greet(User(name: "Ada"))
+
+It corrects keywords, names of variables, functions, types, fields, methods, enum variants and modules, and common
+words of other languages (`def`, `switch`, `null`, `println`, `string`, `append`, ...). Every fix is one line on stderr,
+`file:line:col: fixed '<written>' -> '<used>'`, sorted by position, and printed even if an error follows:
+
+    app.rus:4:11: fixed 'string' -> 'str'
+    app.rus:6:1: fixed 'def' -> 'fn'
+    app.rus:7:5: fixed 'switch' -> 'match'
+    app.rus:7:14: fixed 'nmae' -> 'name'
+    app.rus:8:16: fixed 'println' -> 'print'
+    app.rus:9:25: fixed 'length' -> 'len'
+
+The source file is never changed: correct it yourself when you see the lines. `use autofix` counts only for the file it
+is in; a module needs its own. Words that are declared are never touched, so `let switch = 1` stays `switch`.
+
+A word is close enough with one wrong, missing, extra or swapped letter, or two from 5 letters on; one-letter words are
+never guessed. If several words are equally close, that is an error: `ambiguous typo 'iu': could be 'io' or 'ui'`.
+
+A fix must not change what your program does, so these stay errors with a suggestion, also with `use autofix`:
+
+| Written | Why it is not fixed |
+|---|---|
+| `name = ["n"]` when only `names` exists | You may have forgotten `let`, and the fix would overwrite `names`. `totla += 1` is fixed, because `+=` needs an existing variable. |
+| `price2` when only `price1` or `price` exists | Names with different digits are different things. |
+| `jj` when only `j` exists, `boxes` when only `box` exists | Too many changed letters for a name that short. |
+| `tree` for `true`, `one` for `none` | It may be a variable you forgot to declare. For `true`, `false` and `none` only two swapped letters (`ture`) and the words of other languages (`True`, `null`) are fixed. |
+| `a xor b`, `xs.top()`, `s.splice(..)`, `s.substr(..)`, `eprintln(x)`, `retry`, ... | They mean something else in other languages (`substr` takes a length, `slice` an end). |
+| `len(x)`, `str(x)`, `int(x)`, `input()`, `range(n)` | The error says what to write instead, such as `x.len()`. |
+| `fn mian():` without a `main` | Which function starts the program is your choice. |
+
+Limits: the fixer compares letters, not meaning. If you forget to declare `dy` and there is a `dx`, or call `decode` when
+only `encode` exists, it is fixed to that name. Read the `fixed` lines, and leave `use autofix` out of programs where such
+a mix-up matters. A file with thousands of typos in one function compiles slowly.
+
 ## Limits
 
 - Calls work only on names: `fs[1]()` and `b.on_click(3)` are not supported; put the function in a local first (`let f = fs[1]` then `f()`).
@@ -151,10 +245,6 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 
 ## Measured (hello world)
 
-- Binary size: 41601 bytes (the whole runtime is linked in; no dead-code removal yet)
+- Binary size: 10513 bytes for Linux, 8704 bytes for Windows (only the runtime functions the program uses are linked in)
 - Elapsed: ~0.2 ms
 - Max RSS: ~50 KiB above the measuring process's own baseline (python's `ru_maxrss` reads 12964 KiB for hello vs 12916 KiB for `/bin/true`; the kernel counts the parent's pre-exec image)
-
-## Next
-
-- M7: typo fixer (see the project plan)

@@ -1,0 +1,48 @@
+use fs
+
+fn put(path: str, text: str):
+    match fs.write(path, text):
+        ok: print("written")
+        err e: print("error: " + e.message)
+
+fn add(path: str, text: str):
+    match fs.append(path, text):
+        ok: print("added")
+        err e: print("error: " + e.message)
+
+fn del(path: str):
+    match fs.delete(path):
+        ok: print("deleted")
+        err e: print("error: " + e.message)
+
+fn twice(path: str) -> !:
+    try fs.append(path, "1")
+    try fs.append(path, "2")
+    try fs.delete("ruster_no_such_dir/x.txt")
+
+fn main():
+    let path = "ruster_append żółw.txt"
+    put(path, "")
+    add(path, "one\n")
+    add(path, "")
+    add(path, "zażółć\n")
+    print(fs.read(path).unwrap())
+    # write starts the file again
+    put(path, "new")
+    add(path, "er")
+    print(fs.read(path).unwrap())
+    del(path)
+    print(fs.exists(path))
+    del(path)
+    # append makes the file
+    add(path, "made")
+    match twice(path):
+        ok: print("ok")
+        err e: print("error: " + e.message)
+    print(fs.read(path).unwrap())
+    del(path)
+    # a folder is neither appended to nor deleted
+    add(".", "x")
+    del(".")
+    add("ruster_no_such_dir/x.txt", "x")
+    print(fs.exists("."))

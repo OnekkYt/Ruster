@@ -1818,7 +1818,7 @@ mod pe_tests {
         let files = ["tools/winpack", "tests/ui", "tests/programs"].iter().flat_map(|d| std::fs::read_dir(root.join(d)).unwrap());
         let (mut win64, mut with_saves) = (std::collections::HashSet::new(), 0);
         for path in files.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "rus")) {
-            let Ok((mut prog, names, mut fixes, autofix)) = modules::load(&path) else { panic!("{}", path.display()) };
+            let Ok((mut prog, names, mut fixes, autofix, _)) = modules::load(&path) else { panic!("{}", path.display()) };
             types::check_with_autofix(&mut prog, &autofix, &mut fixes).unwrap_or_else(|(_, e)| panic!("{}: {}", path.display(), e.msg));
             let m = lower::lower(&prog, &names, true, Target::Windows);
             let c = codegen::generate(&m, codegen::Mode::Opt);
@@ -1889,13 +1889,15 @@ mod pe_tests {
     }
 
     /// `ruster build --target windows` on every test program: a well-formed PE (strict walk and `objdump -x`),
-    /// kernel32 imports only, every import call 16-aligned.
+    /// kernel32 imports only (and the one DLL that `random` and `os` need), every import call 16-aligned.
     #[test]
     fn programs_build_for_windows() {
         for p in super::rus_files("programs").into_iter().chain(super::rus_files("panics")) {
             let bin = build_windows(&p);
             let pe = parse(bin.clone());
-            assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"), "{}: {:?}", p.display(), pe.imports);
+            let src = std::fs::read_to_string(&p).unwrap();
+            let extra = |d: &str| (d == "bcrypt.dll" && src.contains("use random")) || (d == "shell32.dll" && src.contains("use os"));
+            assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll" || extra(d)), "{}: {:?}", p.display(), pe.imports);
             assert_eq!(pe.subsystem, 3, "{}: console programs stay console programs", p.display());
             let path = tmp_exe(&format!("{}.exe", p.file_stem().unwrap().to_string_lossy()), &bin);
             let (x, d) = (objdump("-x", &path), objdump("-d", &path));
@@ -1999,6 +2001,45 @@ mod pe_tests {
         for s in ["GetConsoleMode", "ReadConsoleW", "WideCharToMultiByte", "ReadFile"] {
             assert!(io.contains(&s.to_string()), "nul_path.rus lacks {s}: {io:?}");
         }
+    }
+
+    /// Each function of `time`, `random` and `os` brings its own imports and no others, each from the DLL that exports it.
+    #[test]
+    fn std_modules_import_only_what_they_call() {
+        let dir = std::env::temp_dir().join(format!("ruster_stdimp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (module, call, want) in [
+            ("time", "print(time.now())", &["kernel32.dll!GetSystemTimePreciseAsFileTime"][..]),
+            ("time", "print(time.ticks())", &["kernel32.dll!QueryPerformanceCounter", "kernel32.dll!QueryPerformanceFrequency"]),
+            ("time", "time.sleep(1)", &["kernel32.dll!Sleep"]),
+            ("random", "print(random.int(1, 6))", &["bcrypt.dll!BCryptGenRandom", "kernel32.dll!QueryPerformanceCounter"]),
+            ("random", "print(random.float())", &["bcrypt.dll!BCryptGenRandom", "kernel32.dll!QueryPerformanceCounter"]),
+            ("random", "random.seed(1)", &[]),
+            ("os", "print(os.args().len())", &["kernel32.dll!GetCommandLineW", "kernel32.dll!LocalFree", "kernel32.dll!WideCharToMultiByte", "shell32.dll!CommandLineToArgvW"]),
+            ("os", "print(os.env(\"A\").unwrap().len())", &["kernel32.dll!GetEnvironmentVariableW", "kernel32.dll!WideCharToMultiByte"]),
+            ("os", "os.exit(1)", &[]),
+            ("fs", "fs.append(\"a\", \"b\").unwrap()", &["kernel32.dll!CloseHandle", "kernel32.dll!CreateFileW", "kernel32.dll!GetFileAttributesW"]),
+            ("fs", "fs.delete(\"a\").unwrap()", &["kernel32.dll!DeleteFileW", "kernel32.dll!GetFileAttributesW"]),
+        ] {
+            let imports = |src: String| -> std::collections::BTreeSet<String> {
+                std::fs::write(dir.join("main.rus"), src).unwrap();
+                parse(build_windows(&dir.join("main.rus"))).imports.into_iter().flat_map(|(d, s)| s.into_iter().map(move |(n, _)| format!("{d}!{n}"))).collect()
+            };
+            // the program without the call has everything else it needs: memory, printing numbers
+            let base = "fn main():\n    print([1.5, 2.0].len())\n    print(1.5)\n";
+            let plain = imports(base.into());
+            let with = imports(format!("use {module}\n\n{base}    {call}\n"));
+            assert_eq!(with.difference(&plain).map(String::as_str).collect::<Vec<_>>(), want, "{call}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // all of them in a window program with a thread
+        let pe = parse(build_windows_with(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/std.rus"), &["--leak-check"]));
+        assert_eq!(pe.subsystem, 2);
+        for dll in ["bcrypt.dll", "shell32.dll"] { assert!(pe.imports.iter().any(|(d, _)| d == dll), "{dll}: {:?}", pe.imports); }
+        let path = tmp_exe("ui_std.exe", &pe.bin);
+        let d = objdump("-d", &path);
+        let _ = std::fs::remove_file(&path);
+        assert!(import_calls_aligned(&d) > 0);
     }
 
     #[test]
@@ -2127,6 +2168,86 @@ mod pe_tests {
             assert!(x.contains("file format pei-x86-64"), "{rel}: {x}");
             assert!(import_calls_aligned(&d) > 0, "{rel}");
         }
+    }
+
+    /// Run by tools/winpack.sh on the pack it has just built (folder in RUSTER_PACK): each test in tests.csv has its
+    /// files, no test program is missing from the list, every .exe is a valid image with the right subsystem.
+    #[test]
+    #[ignore]
+    fn windows_pack_is_complete() {
+        let pack = std::path::PathBuf::from(std::env::var("RUSTER_PACK").expect("RUSTER_PACK: the pack's folder"));
+        let tests = pack.join("files/tests");
+        let csv = std::fs::read_to_string(pack.join("files/tests.csv")).unwrap();
+        let rows: Vec<Vec<&str>> = csv.lines().skip(1).map(|l| l.trim_matches('"').split("\",\"").collect()).collect();
+        for r in &rows {
+            let [kind, name, want, times] = r[..] else { panic!("bad row {r:?}") };
+            assert!(times.parse::<u32>().unwrap() > 0, "{name}");
+            assert!(tests.join(format!("{name}.exe")).is_file(), "{name}.exe");
+            assert!(pack.join(format!("files/src/{name}.rus")).is_file() || pack.join(format!("files/src/{name}/main.rus")).is_file(), "{name}: source");
+            match kind {
+                "prog" => assert!(tests.join(format!("{name}.expected")).is_file(), "{name}.expected"),
+                "panic" | "uipanic" => assert!(!want.is_empty(), "{name}: no panic text"),
+                "ui" => {}
+                _ => panic!("{name}: unknown kind {kind}"),
+            }
+        }
+        for dir in ["programs", "panics"] {
+            for p in super::rus_files(dir) {
+                let name = if p.ends_with("main.rus") { p.parent().unwrap() } else { &p }.file_stem().unwrap().to_str().unwrap();
+                assert!(rows.iter().any(|r| r[1] == name), "{name} is not in tests.csv");
+                assert_eq!(p.with_extension("stdin").is_file(), tests.join(format!("{name}.stdin")).is_file(), "{name}.stdin");
+            }
+        }
+        let mut exes = 0;
+        for dir in [&tests, &pack.join("by-hand")] {
+            for p in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "exe")) {
+                let name = p.file_stem().unwrap().to_str().unwrap();
+                println!("{name}"); // shown if the walk fails
+                let gui = name.starts_with("ui_") || name == "notes_window" || name == "canvas_demo";
+                assert_eq!(parse(std::fs::read(&p).unwrap()).subsystem, if gui { 2 } else { 3 }, "{name}: subsystem");
+                exes += 1;
+            }
+        }
+        assert_eq!(exes, rows.len() + 5, "programs outside tests.csv: big_output, count_input and three by hand");
+    }
+}
+
+/// The pack's autofix source: right output, the listed fixes on stderr and an untouched file, with LF and CRLF lines.
+#[test]
+fn winpack_autofix() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack");
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+    for (tag, src) in [("winpack_fix", read("autofix.rus")), ("winpack_fix_crlf", read("autofix.rus").replace('\n', "\r\n"))] {
+        let tmp = temp_project(tag, &[("autofix.rus", &src)]);
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "autofix.rus"]).current_dir(&tmp).output().unwrap();
+        let after = std::fs::read_to_string(tmp.join("autofix.rus")).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(String::from_utf8_lossy(&r.stderr), read("autofix.fixes"), "{tag}");
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stdout).as_ref()), (Some(0), read("autofix.expected").as_str()), "{tag}");
+        assert_eq!(after, src, "{tag}");
+    }
+}
+
+/// The pack's other console programs, piped into each other: 100,000 lines arrive complete.
+#[test]
+fn winpack_big_output_through_a_pipe() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack");
+    let tmp = temp_project("winpack_big", &[]);
+    for n in ["big_output", "count_input"] {
+        let b = ruster(&["build", src.join(format!("{n}.rus")).to_str().unwrap(), "-o", tmp.join(n).to_str().unwrap(), "--leak-check"]);
+        assert_eq!(b.status.code(), Some(0), "{n}: {}", String::from_utf8_lossy(&b.stderr));
+    }
+    let r = Command::new("sh").args(["-c", "./big_output | timeout 60 ./count_input"]).current_dir(&tmp).output().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stdout).as_ref()), (Some(0), "100000 lines, 3688890 bytes\n"));
+}
+
+/// The pack's expected output of its compiler test, and win_files.rus.
+#[test]
+fn winpack_expected_files() {
+    for n in ["tour", "win_files"] {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tools/winpack/{n}.rus"));
+        assert_eq!(run_program(&p, ""), (0, std::fs::read_to_string(p.with_extension("expected")).unwrap(), String::new()), "{n}");
     }
 }
 
@@ -2818,6 +2939,32 @@ mod linux_ui_tests {
         assert_eq!(txt, "ok");
     }
 
+    /// A worker panics while the main thread paints in run(): one message, exit code 101.
+    /// `time`, `random` and `os` in a window program with a thread; `os.exit` from a handler is no leak.
+    #[test]
+    fn linux_ui_std_modules() {
+        let dir = temp_dir("std");
+        let app = dir.join("app");
+        std::fs::write(&app, build_linux_ui(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/std.rus"), true)).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (args, want, code) in [("'a b' ''", "a b|\ntrue\nżółw\ntrue\n", "0"), ("x exit", "x|exit\ntrue\nżółw\nexit\n", "5")] {
+            let _guard = XVFB_LOCK.lock().unwrap();
+            let out = Command::new("xvfb-run").args(["-a", "sh", "-c", &format!("./app {args} 2>err.txt; echo $? >code.txt")])
+                .current_dir(&dir).env("RUSTER_TEST", "żółw").stdin(Stdio::null()).output().unwrap();
+            let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+            assert_eq!((String::from_utf8_lossy(&out.stdout).as_ref(), read("err.txt").as_str(), read("code.txt").trim()), (want, "", code), "{args}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_ui_panic_in_worker() {
+        let (out, _) = run_winpack_self_test("ui_panic_in_worker");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "stderr: {err}");
+        assert!(err.ends_with(":13: index out of bounds\n") && err.matches("panic at").count() == 1, "stderr: {err}");
+    }
+
     #[test]
     fn linux_ui_off_main_thread_panics() {
         let dir = temp_dir("ui_off_main");
@@ -3110,6 +3257,12 @@ fn build_files(dir: &str, files: &[(&str, &str)]) -> (i32, String, Vec<u8>) {
     (r.status.code().unwrap_or(-1), String::from_utf8(r.stderr).unwrap(), bin)
 }
 
+/// The error `err` ends with the suggestion `to` and says that `from` is the wrong word.
+fn suggests(err: &str, from: &str, to: &str) -> bool {
+    let named = [format!("'{from}'"), format!("`{from}`"), format!(".{from}'")].iter().any(|n| err.contains(n));
+    named && (err.ends_with(&format!("(did you mean '{to}'?)\n")) || err.ends_with(&format!("(did you mean '{to}' instead of '{from}'?)\n")))
+}
+
 #[test]
 fn each_typo_is_suggested_or_fixed() {
     let fixed_base = format!("use autofix\n{TYPO_BASE}");
@@ -3119,16 +3272,16 @@ fn each_typo_is_suggested_or_fixed() {
     for (good, typo, to) in TYPOS {
         let at = TYPO_BASE.find(good).unwrap();
         let src = TYPO_BASE.replacen(good, typo, 1);
+        // the typo is the first word of `typo` that `good` does not have
+        let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_string).collect::<Vec<_>>();
+        let from = words(typo).into_iter().find(|w| !words(good).contains(w)).unwrap();
         let (code, err, _) = build_files("typo", &[("main.rus", &src), TYPO_HELP]);
         assert_eq!(code, 1, "{typo}");
-        assert!(err.ends_with(&format!(" (did you mean '{to}'?)\n")), "{typo}: {err}");
+        assert!(suggests(&err, &from, to), "{typo}: {err}");
 
         let (code, err, bin) = build_files("typo", &[("main.rus", &format!("use autofix\n{src}")), TYPO_HELP]);
         assert_eq!(code, 0, "{typo}: {err}");
         assert!(bin == want, "{typo}: other program");
-        // the typo is the first word of `typo` that `good` does not have
-        let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_string).collect::<Vec<_>>();
-        let from = words(typo).into_iter().find(|w| !words(good).contains(w)).unwrap();
         let at = at + typo.find(&from).unwrap();
         let line = src[..at].matches('\n').count() + 2;
         let col = at - src[..at].rfind('\n').map_or(0, |n| n + 1) + 1;
@@ -3248,7 +3401,7 @@ mod semantic_autofix {
             ("let f: fn(str) = gret\nf(\"y\")", "17:22: unknown name 'gret' (did you mean 'greet'?)", "17:22: gret -> greet", "y\n"),
             ("print(u.nmae)", "17:11: struct 'User' has no field 'nmae' (did you mean 'name'?)", "17:11: nmae -> name", "Ada\n"),
             ("u.agee += 1\nprint(u.age)", "17:5: struct 'User' has no field 'agee' (did you mean 'age'?)", "17:5: agee -> age", "4\n"),
-            ("var total = 1\ntotla = 2\nprint(total)", "18:5: unknown name 'totla' (did you mean 'total'?)", "18:5: totla -> total", "2\n"),
+            ("var total = 1\ntotla += 2\nprint(total)", "18:5: unknown name 'totla' (did you mean 'total'?)", "18:5: totla -> total", "3\n"),
             ("print(Usr(name: \"B\", age: 1).name)", "17:11: unknown struct 'Usr' (did you mean 'User'?)", "17:11: Usr -> User", "B\n"),
             ("print(User(name: \"B\", aeg: 7).age)", "17:32: struct 'User' has no field 'aeg' (did you mean 'age'?)", "17:32: aeg -> age", "7\n"),
             ("match Shape.Cicrle(radius: 4):\n    Circle(r): print(r)\n    Empty: print(0)", "17:11: enum 'Shape' has no variant 'Cicrle' (did you mean 'Circle'?)", "17:11: Cicrle -> Circle", "4\n"),
@@ -3288,9 +3441,9 @@ mod semantic_autofix {
     #[test]
     fn signatures_and_declarations() {
         runs(
-            "struct P:\n    n: string\n    next: Pp?\n\nenum E:\n    A(v: Boolean)\n\nfn f(a: integer, b: integer) -> E?:\n    return E.A(v: a == b)\n\nfn main():\n    let p = P(n: \"n\", next: none)\n    print(p.n)\n    match f(1, 1).unwrap():\n        A(v): print(v)\n",
+            "struct Pt:\n    n: string\n    next: Ptt?\n\nenum E:\n    A(v: Boolean)\n\nfn f(a: integer, b: integer) -> E?:\n    return E.A(v: a == b)\n\nfn main():\n    let p = Pt(n: \"n\", next: none)\n    print(p.n)\n    match f(1, 1).unwrap():\n        A(v): print(v)\n",
             // both params of f report the position of f; `modules::locate` tells them apart
-            &["0:1:1: string -> str", "0:1:1: Pp -> P", "0:5:1: Boolean -> bool", "0:8:1: integer -> int", "0:8:1: integer -> int"],
+            &["0:1:1: string -> str", "0:1:1: Ptt -> Pt", "0:5:1: Boolean -> bool", "0:8:1: integer -> int", "0:8:1: integer -> int"],
             "n\ntrue\n",
         );
     }
@@ -3329,7 +3482,6 @@ mod semantic_autofix {
             ("print(y)", "unknown name 'y'"),
             ("print(whatever)", "unknown name 'whatever'"),
             // only what fits the position is offered
-            ("cuont = 1", "unknown name 'cuont'"),
             ("cuont()", "unknown function 'cuont'"),
             ("let greet = 1\ngreeet(\"x\")", "unknown function 'greeet'"),
             ("spawn(gret)", "unknown name 'gret'"),
@@ -3513,7 +3665,7 @@ fn main():
         let (code, err, bin) = build_files("literal_arms", &[("main.rus", &good.replacen(ok, typo, 1))]);
         assert!(code == 0 && err.ends_with(&format!(": fixed '{from}' -> '{to}'\n")) && bin == want, "{typo}: {err}");
         let (code, err, _) = build_files("literal_arms", &[("main.rus", &good.replacen(ok, typo, 1).replace("use autofix", ""))]);
-        assert!(code == 1 && err.ends_with(&format!(" (did you mean '{to}'?)\n")), "{typo}: {err}");
+        assert!(code == 1 && suggests(&err, from, to), "{typo}: {err}");
         all = all.replacen(ok, typo, 1);
     }
     let (code, err, bin) = build_files("literal_arms", &[("main.rus", &all)]);
@@ -3757,7 +3909,7 @@ fn too_deep_nesting_is_an_error() {
     }
 }
 
-/// Calls of other languages' built-ins, and `+` of text and another type, name the Ruster way after the usual error.
+/// Calls of other languages' built-ins (never "fixed" to a function of a similar name), and `+` of text and another type, name the Ruster way after the usual error.
 #[test]
 fn beginner_hints() {
     for (body, want) in [
@@ -3778,7 +3930,6 @@ fn beginner_hints() {
         ("let lens = fn(): print(1)\n    len()", "4:5: error: unknown function 'len' (did you mean 'lens'?) (write 'x.len()')"),
     ] {
         for head in ["use fs", "use autofix"] {
-            if want.contains("did you mean") && head == "use autofix" { continue } // fixed
             let src = format!("{head}\nfn main():\n    {body}\n");
             let (code, err, _) = build_files("hints", &[("main.rus", &src)]);
             assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{src}");
@@ -3787,4 +3938,172 @@ fn beginner_hints() {
     // a declared `len` is just a function
     let (code, err, _) = build_files("hints", &[("main.rus", "fn len(x: int) -> int:\n    return x\nfn main():\n    print(len(1))\n")]);
     assert_eq!((code, err.as_str()), (0, ""));
+}
+
+/// Typos whose fix could change what the program does are errors with a suggestion, also with `use autofix`.
+#[test]
+fn unsafe_fixes_are_only_suggested() {
+    for (body, want) in [
+        // a forgotten `let`: the fix would overwrite `names`
+        ("var names = [\"x\"]\n    name = [\"n\"]\n    name.push(\"q\")", "4:5: error: unknown name 'name' (did you mean 'names'?)"),
+        // the closest variable is a `let`
+        ("let count = 5\n    var counts = 1\n    cuont = 9", "5:5: error: unknown name 'cuont' (did you mean 'count'?)"),
+        // the digits differ; a one-letter name
+        ("let w = [1]\n    let w1 = w\n    print(w2.len())", "5:11: error: unknown name 'w2' (did you mean 'w' or 'w1'?)"),
+        ("let root = [1]\n    print(root2.len())", "4:11: error: unknown name 'root2' (did you mean 'root'?)"),
+        ("let j = 1\n    print(jj)", "4:11: error: unknown name 'jj' (did you mean 'j'?)"),
+        // undeclared variables that look like literals
+        ("while tree: break", "3:11: error: unknown name 'tree' (did you mean 'true'?)"),
+        ("let x: int? = one", "3:19: error: unknown name 'one' (did you mean 'none'?)"),
+        // words with another meaning
+        ("print(true xor true)", "3:16: error: expected `)`, found `xor` (did you mean 'or'?)"),
+        ("print(true nand true)", "3:16: error: expected `)`, found `nand` (did you mean 'and'?)"),
+        ("print([1].top())", "3:11: error: no method 'top' on list[int] (did you mean 'pop'?)"),
+        ("print(\"abc\".substr(1, 1))", "3:11: error: no method 'substr' on str (did you mean 'slice'?)"),
+        ("eprintln(\"x\")", "3:5: error: unknown function 'eprintln' (did you mean 'print'?)"),
+        ("retry", "3:5: error: unknown name 'retry' (did you mean 'return'?)"),
+        // `main` is no function to call
+        ("min()", "3:5: error: unknown function 'min'"),
+        ("mian()", "3:5: error: unknown function 'mian'"),
+    ] {
+        for head in ["# plain", "use autofix"] {
+            let src = format!("{head}\nfn main():\n    {body}\n");
+            let (code, mut err, _) = build_files("unsafe", &[("main.rus", &src)]);
+            if head == "use autofix" { err = err.replace("ambiguous typo 'w2': could be 'w' or 'w1'", "unknown name 'w2' (did you mean 'w' or 'w1'?)"); }
+            assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{src}");
+        }
+    }
+    for head in ["", "use autofix\n"] {
+        for (src, want) in [
+            ("fn mian():\n    print(1)\n", " (did you mean 'main' instead of 'mian'?)"),
+            ("fn mian(n: int):\n    print(n)\n", ""),
+            ("fn mian():\n    print(1)\nfn mainn():\n    print(1)\n", ""),
+        ] {
+            let (code, err, _) = build_files("mian", &[("main.rus", &format!("{head}{src}"))]);
+            assert_eq!((code, err), (1, format!("main.rus:1:1: error: missing fn main{want}\n")), "{src}");
+        }
+    }
+}
+
+/// Without autofix a word that looks like a keyword does not hide an earlier error, and its own error keeps the hint.
+#[test]
+fn keyword_hints_wait_for_earlier_errors() {
+    for (body, want) in [
+        ("let x: int = \"s\"\n    print(x)\n    braek", "2:18: error: expected int, found str"),
+        ("braek\n    let x: int = \"s\"", "2:5: error: unknown name 'braek' (did you mean 'break'?)"),
+        ("print(cuont)\n    retrun\n    braek", "2:11: error: unknown name 'cuont'"),
+        ("let ok1 = true\n    if nto (ok1): print(1)", "3:8: error: unknown function 'nto' (did you mean 'not'?)"),
+    ] {
+        let (code, err, _) = build_files("hint_order", &[("main.rus", &format!("fn main():\n    {body}\n"))]);
+        assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{body}");
+    }
+    // each file has its own hint
+    let files = [("main.rus", "use other\nfn main():\n    print(other.f())\n"), ("other.rus", "fn f() -> int:\n    braek\n    return 1\n")];
+    assert_eq!(build_files("hint_order", &files).1, "other.rus:2:5: error: unknown name 'braek' (did you mean 'break'?)\n");
+    // with autofix a blocked word waits too, and later words are fixed
+    let src = "use autofix\nfn main():\n    let x: int = \"s\"\n    retry\n    while true: braek\n";
+    assert_eq!(build_files("hint_order", &[("main.rus", src)]).1, "main.rus:5:17: fixed 'braek' -> 'break'\nmain.rus:3:18: error: expected int, found str\n");
+}
+
+/// Runs `main.rus` of `files` with --leak-check: stdout, or the compile error.
+fn project_output(tag: &str, entry: &str, files: &[(&str, &str)]) -> Result<String, String> {
+    let dir = temp_project(tag, files);
+    let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", entry, "--leak-check"]).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (out, err) = (String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap());
+    if r.status.code() == Some(0) && err.is_empty() { Ok(out) } else { Err(err) }
+}
+
+/// A file `time.rus` in the folder is what `use time` means, as before there was a std module of that name; the entry
+/// file itself is not, and `fs`, `io` and `ui` are always the std modules.
+#[test]
+fn files_named_like_new_std_modules() {
+    let own = ("time.rus", "fn now() -> str:\n    return \"mine\"\n\nfn main():\n    print(now())\n");
+    let main = "use time\n\nfn main():\n    print(time.now())\n";
+    assert_eq!(project_output("ownmod", "main.rus", &[("main.rus", main), own]).as_deref(), Ok("mine\n"));
+    // the std functions are not mixed in, and the error says why
+    let ticks = "use time\n\nfn main():\n    print(time.ticks())\n";
+    assert_eq!(project_output("ownmod2", "main.rus", &[("main.rus", ticks), own]).unwrap_err(),
+        "main.rus:4:11: error: unknown function 'time.ticks' (this is the file time.rus; rename it to use the std module)\n");
+    let fixed = format!("use autofix\n{ticks}");
+    assert_eq!(project_output("ownmod3", "main.rus", &[("main.rus", &fixed), own]).unwrap_err(),
+        "main.rus:5:11: error: unknown function 'time.ticks' (this is the file time.rus; rename it to use the std module)\n");
+    // a program saved as time.rus may use the std module
+    let this = "use time\n\nfn main():\n    print(time.now() > 1.0)\n";
+    assert_eq!(project_output("ownmod4", "time.rus", &[("time.rus", this)]).as_deref(), Ok("true\n"));
+    // a file with only types counts
+    let types = ("time.rus", "struct Span:\n    ms: int\n");
+    let span = "use time\n\nfn main():\n    let s = time.Span(ms: 3)\n    print(s.ms)\n";
+    assert_eq!(project_output("ownmod5", "main.rus", &[("main.rus", span), types]).as_deref(), Ok("3\n"));
+    // a file next to the program that it does not `use` changes nothing
+    let plain = "fn main():\n    let time = \"t\"\n    print(time.len())\n";
+    assert_eq!(project_output("ownmod6", "main.rus", &[("main.rus", plain), own]).as_deref(), Ok("1\n"));
+}
+
+/// Names of the std modules and their functions are suggested and fixed.
+#[test]
+fn std_module_typos() {
+    let fix = |tag: &str, src: &str| project_output(tag, "main.rus", &[("main.rus", src)]).unwrap_err();
+    assert_eq!(fix("stdtypo1", "use autofix\nuse tmie\nfn main():\n    time.slepe(1)\n"),
+        "main.rus:2:5: fixed 'tmie' -> 'time'\nmain.rus:4:5: fixed 'time.slepe' -> 'time.sleep'\n");
+    assert_eq!(fix("stdtypo2", "use time\nfn main():\n    print(time.tick())\n"),
+        "main.rus:3:11: error: unknown function 'time.tick' (did you mean 'time.ticks'?)\n");
+    // not a use of the std module: the variable is meant
+    assert_eq!(fix("stdtypo3", "fn main():\n    let times = [1]\n    print(time.len())\n"),
+        "main.rus:3:11: error: unknown name 'time' (did you mean 'times'?)\n");
+}
+
+/// Without `random.seed` every run draws other numbers.
+#[test]
+fn unseeded_random_differs_between_runs() {
+    let src = "use random\n\nfn main():\n    print(random.int(-9223372036854775808, 9223372036854775807))\n    print(random.float())\n";
+    let runs = ["rnd1", "rnd2"].map(|tag| project_output(tag, "main.rus", &[("main.rus", src)]).unwrap());
+    let (a, b): (Vec<&str>, Vec<&str>) = (runs[0].lines().collect(), runs[1].lines().collect());
+    assert!(a.len() == 2 && b.len() == 2 && a[0] != b[0] && a[1] != b[1], "{runs:?}");
+}
+
+/// `os.args`, `os.env` and `os.exit`, through `ruster run x.rus -- ...`, static and with threads.
+#[test]
+fn args_env_and_exit_code() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack/args.rus")).unwrap();
+    // a string kept alive, so an exit that ran the leak check would report it
+    let in_thread = src.replace("fn main():\n", "fn main():\n    let t = spawn(show)\n    t.join()\n    print(\"not reached\")\n\nfn show():\n    let kept = \"a\" + os.args().len().to_str()\n")
+        .replace("os.exit(7)", "os.exit(7)\n    print(kept)");
+    let dir = temp_project("osargs", &[("args.rus", &src), ("thread.rus", &in_thread)]);
+    let args = ["a", "b c", "", "--leak-check", "-o", "--", "\"q\\\"", "zażółć"];
+    let shown: String = args.iter().map(|a| format!("[{a}]\n")).collect();
+    for file in ["args.rus", "thread.rus"] {
+        let run = |env: &[(&str, &str)], args: &[&str]| {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_ruster"));
+            c.args(["run", file, "--leak-check"]).args(args).current_dir(&dir).env_remove("RUSTER_TEST").envs(env.iter().copied());
+            let r = c.output().unwrap();
+            (r.status.code(), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+        };
+        let env = [("RUSTER_TEST", "x=1 żółw"), ("RUSTER_TEST_2", "no"), ("RUSTER_EMPTY", "")];
+        assert_eq!(run(&env, &[&["--"], &args[..]].concat()), (Some(7), format!("{shown}RUSTER_TEST=x=1 żółw\n0\n"), String::new()), "{file}");
+        assert_eq!(run(&[], &[]), (Some(7), "RUSTER_TEST is not set\nRUSTER_EMPTY is not set\n".into(), String::new()), "{file}");
+    }
+    let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["build", "args.rus", "--", "a"]).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r.stderr).starts_with("usage: "));
+}
+
+/// The exit code is the low 8 bits on every system.
+#[test]
+fn exit_codes() {
+    let dir = temp_project("exitcodes", &[]);
+    for (code, want) in [("0", 0), ("3", 3), ("255", 255), ("256", 0), ("-1", 255)] {
+        std::fs::write(dir.join("main.rus"), format!("use os\n\nfn main():\n    let x = [1]\n    os.exit({code})\n    print(x)\n").replace("print(x)", "print(x.len())")).unwrap();
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "main.rus", "--leak-check"]).current_dir(&dir).output().unwrap();
+        assert_eq!((r.status.code(), r.stdout.len(), r.stderr.len()), (Some(want), 0, 0), "{code}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `os` was fixed to `fs` before it was a module.
+#[test]
+fn use_os_is_not_a_typo() {
+    let src = "use autofix\nuse os\n\nfn main():\n    print(os.args().len())\n";
+    assert_eq!(project_output("useos", "main.rus", &[("main.rus", src)]).as_deref(), Ok("0\n"));
 }

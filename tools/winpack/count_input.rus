@@ -1,0 +1,13 @@
+use io
+
+# Counts the lines and bytes that arrive on standard input (the other end of `big_output | count_input`).
+fn main():
+    var lines = 0
+    var bytes = 0
+    while true:
+        match io.read_line():
+            some l:
+                lines += 1
+                bytes += l.len()
+            none: break
+    print(lines.to_str() + " lines, " + bytes.to_str() + " bytes")

@@ -1,0 +1,15 @@
+use autofix
+
+struct Person:
+    name: string
+    age: i32
+
+func greet(p: Person) -> String:
+    ret "hello " + p.nmae + ", " + p.age.to_string()
+
+fn main():
+    let people = [Person(name: "Żaneta", age: 41)]
+    for p in people:
+        prnt(greet(p))
+    whlie false:
+        print("never")

@@ -97,6 +97,15 @@ pub fn compile_mode(m: &Module, entry: &str, target: Target, gui: bool, mode: Mo
         sysv_imports.push((a.call_rip_mem(), "libc.so.6", "__libc_start_main"));
         a.ud2();
         start
+    } else if m.funcs.iter().any(|f| f.name == entry && f.abi == Abi::SysV) {
+        // Static Linux: the kernel leaves argc and then argv on the stack; hand them over like main(argc, argv).
+        let start = a.code.len();
+        a.pop(Rdi);
+        a.mov_rr(Rsi, Rsp);
+        let main_at = a.call_rel32();
+        a.patch_rel32(main_at, main_off);
+        a.ud2();
+        start
     } else {
         main_off
     };

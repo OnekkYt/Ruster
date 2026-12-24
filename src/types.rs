@@ -397,7 +397,13 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program, done: &mut usize) -> R<()> {
     }
     c.file = 0;
     match prog.fns.iter().find(|f| f.name == "main") {
-        None => return err(1, 1, "missing fn main"),
+        None => {
+            // Only suggested: which function starts the program is not for the compiler to guess.
+            let mut near = prog.fns.iter().filter(|f| f.file == 0 && f.params.is_empty() && f.ret.is_none())
+                .map(|f| (&f.name, autofix::best_match(&f.name, &["main"], &[]))).filter(|(_, m)| *m != Match::None);
+            let hint = match (near.next(), near.next()) { (Some((n, m)), None) => autofix::suggest_instead(&m, n), _ => String::new() };
+            return err(1, 1, format!("missing fn main{hint}"));
+        }
         Some(f) if !f.params.is_empty() || f.ret.is_some() => {
             return err(f.line, f.col, "main must take no parameters and return nothing")
         }
@@ -539,6 +545,7 @@ impl<'a> C<'a> {
         // Only the part after `m.` can be wrong: the parser knows the module.
         let m = match autofix::best_match(&word[q.len()..], &shown, &aliases) {
             Match::Fix(n) => Match::Fix(format!("{q}{n}")),
+            Match::Suggest(n) => Match::Suggest(format!("{q}{n}")),
             Match::Tie(v) => Match::Tie(v.iter().map(|n| format!("{q}{n}")).collect()),
             m => m,
         };
@@ -576,7 +583,8 @@ impl<'a> C<'a> {
     /// The functions `word` could mean whose signature `ok` accepts, except those hidden by a variable.
     fn fn_pool(&self, word: &str, ok: impl Fn(&(Vec<Type>, Type)) -> bool) -> Pool {
         let mut p = self.declared(word, self.fns.iter().filter(|(_, s)| ok(s)).map(|(n, _)| *n));
-        p.retain(|(w, _)| word.contains('.') || self.lookup(w).is_none());
+        // Nobody means `main`: `min()` would start the program again.
+        p.retain(|(w, _)| w != "main" && (word.contains('.') || self.lookup(w).is_none()));
         p
     }
 
@@ -806,8 +814,11 @@ impl<'a> C<'a> {
                         Some((_, false, true)) => return err(s.line, s.col, format!("cannot assign to let variable '{}'", n)),
                         Some((_, false, false)) => return err(s.line, s.col, format!("cannot assign to '{}'", n)),
                         None => {
-                            let (pool, at) = (self.locals(|_, mutable| mutable), (target.line, target.col, Place::Here));
-                            return self.unknown(addr(n), n, pool, &[], at, format!("unknown name '{}'", n));
+                            let (pool, at) = (self.locals(|_, _| true), (target.line, target.col, Place::Here));
+                            let r = self.unknown(addr(n), n, pool, &[], at, format!("unknown name '{}'", n));
+                            // Plain `=` may be a declaration without `let`, and a fix would overwrite another variable.
+                            if op.is_none() { *self.edit.borrow_mut() = None; }
+                            return r;
                         }
                         _ => {}
                     }
@@ -1176,7 +1187,8 @@ impl<'a> C<'a> {
                         }
                         _ => return err(args[0].line, args[0].col, "spawn needs a fn(): ... closure or top-level function"),
                     }
-                } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name)) {
+                } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name))
+                    .or_else(|| crate::sys::signature(name).filter(|_| crate::sys::is_std(self.prog, name))) {
                     self.args(&ps, args, l, c)?;
                     ret
                 } else {
@@ -1188,11 +1200,15 @@ impl<'a> C<'a> {
                         let mut pool = self.fn_pool(name, |_| true);
                         if name.contains('.') {
                             pool.extend(self.declared(name, crate::fs::FNS.iter().chain(crate::ui::FNS).copied()));
+                            pool.extend(self.declared(name, crate::sys::FNS.iter().copied().filter(|n| crate::sys::is_std(self.prog, n))));
                         } else {
                             pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
-                        let hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));
+                        let mut hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));
+                        if crate::sys::signature(name).is_some() {
+                            hint = format!(" (this is the file {}rus; rename it to use the std module)", prefix_of(name));
+                        }
                         return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name))
                             .map_err(|e| CompileError { msg: e.msg + &hint, ..e });
                     };
@@ -1247,7 +1263,10 @@ impl<'a> C<'a> {
             }
             ExprKind::Method { recv, name, args } => {
                 if let ExprKind::Name(m) = &recv.kind {
-                    if crate::modules::STD.contains(&m.as_str()) && self.lookup(m).is_none() {
+                    let std = crate::modules::STD.contains(&m.as_str());
+                    // `time` may also be a typo of a variable
+                    let std = std && (!crate::sys::MODULES.contains(&m.as_str()) || crate::sys::signature(&format!("{m}.{name}")).is_some());
+                    if std && self.lookup(m).is_none() {
                         return err(recv.line, recv.col, format!("'{}' is not imported (add 'use {}')", m, m));
                     }
                 }
@@ -1372,6 +1391,7 @@ mod tests {
             }
         }
         for f in crate::fs::FNS { assert!(crate::fs::signature(f).is_some(), "{f}"); }
+        for f in crate::sys::FNS { assert!(crate::sys::signature(f).is_some(), "{f}"); }
         for f in crate::ui::FNS { assert!(crate::ui::signature(f).is_some(), "{f}"); }
         for t in crate::ui::TYPES { assert!(crate::ui::type_of(t).is_some(), "{t}"); }
     }
