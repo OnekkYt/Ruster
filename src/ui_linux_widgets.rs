@@ -114,7 +114,37 @@ fn rt_ui_label() -> Func {
     f.push(CallSysV(None, GTK, "gtk_label_set_xalign", vec![gw], vec![left]));
     sysv_void(&mut f, GTK, "gtk_label_set_ellipsize", vec![gw, dots]); // else a long line would widen the window
     let w = new_widget(&mut f, p[0], gw, gw, 0);
+    f.push(Call(None, "ui_label_height".into(), vec![gw]));
     end(f, Some(w))
+}
+
+/// ui_label_height(gw): in a row, a label of one line is as high as the other one-line widgets, one of several lines has
+/// its own height and does not stretch the others.
+fn ui_label_height() -> Func {
+    let (mut f, p) = func("ui_label_height", 1);
+    let (gw, key, newline) = (p[0], data(&mut f, "ui_line"), k(&mut f, '\n' as i64));
+    let (row, several, done) = (f.block(), f.block(), f.block());
+    let b = sysv(&mut f, GTK, "gtk_widget_get_parent", vec![gw]);
+    let sg = sysv(&mut f, GOBJECT, "g_object_get_data", vec![b, key]);
+    f.push(Branch(sg, row, done));
+    f.switch_to(row);
+    sysv_void(&mut f, GTK, "gtk_size_group_add_widget", vec![sg, gw]); // does nothing when it is in it
+    let text = sysv(&mut f, GTK, "gtk_label_get_text", vec![gw]);
+    let found = sysv(&mut f, LIBC, "strchr", vec![text, newline]);
+    f.push(Branch(found, several, done));
+    f.switch_to(several);
+    sysv_void(&mut f, GTK, "gtk_size_group_remove_widget", vec![sg, gw]);
+    f.push(Jump(done));
+    f.switch_to(done);
+    end(f, None)
+}
+
+fn rt_ui_label_set_text() -> Func {
+    let (mut f, p) = method("rt_ui_label_set_text", 3);
+    let gw = load(&mut f, p[0], GTK_WIDGET);
+    with_cstr(&mut f, p[1], |f, c| sysv_void(f, GTK, "gtk_label_set_text", vec![gw, c]));
+    f.push(Call(None, "ui_label_height".into(), vec![gw]));
+    end(f, None)
 }
 
 fn rt_ui_input() -> Func {
@@ -323,14 +353,7 @@ fn rt_ui_dropdown() -> Func {
     let cell = load(&mut f, cells, 0);
     sysv_void(&mut f, GOBJECT, "g_object_set", vec![cell, prop, dots, zero]);
     sysv_void(&mut f, GLIB, "g_list_free", vec![cells]);
-    // A GtkComboBox does not tell where its line of text is: an empty label beside it does, for the others in its row.
-    let (one, baseline, empty) = (k(&mut f, 1), k(&mut f, GTK_ALIGN_BASELINE), data(&mut f, "ui_empty"));
-    let outer = sysv(&mut f, GTK, "gtk_box_new", vec![zero, zero]);
-    let line = sysv(&mut f, GTK, "gtk_label_new", vec![empty]);
-    sysv_void(&mut f, GTK, "gtk_widget_set_valign", vec![line, baseline]);
-    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![outer, line, zero, zero, zero]);
-    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![outer, gw, one, one, zero]);
-    let w = new_widget(&mut f, p[0], gw, outer, WIDE);
+    let w = new_widget(&mut f, p[0], gw, gw, WIDE);
     f.push(Call(None, "rt_ui_drop_set_items".into(), vec![w, p[1], p[2]]));
     connect(&mut f, gw, "ui_sig_changed", "ui_on_click_cb", w);
     end(f, Some(w))
@@ -825,7 +848,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
     m.funcs.extend([
         first_handler, signal_cb("ui_second_cb", 2, HANDLER2), signal_cb("ui_row_activated_cb", 4, HANDLER2),
         rt_ui_box("rt_ui_row", GTK_ORIENTATION_HORIZONTAL), rt_ui_box("rt_ui_column", GTK_ORIENTATION_VERTICAL),
-        rt_ui_label(), text_getter("rt_ui_label_text", "gtk_label_get_text"), text_setter("rt_ui_label_set_text", "gtk_label_set_text"),
+        rt_ui_label(), text_getter("rt_ui_label_text", "gtk_label_get_text"), ui_label_height(), rt_ui_label_set_text(),
         rt_ui_input(), text_getter("rt_ui_input_text", "gtk_entry_get_text"), text_setter("rt_ui_input_set_text", "gtk_entry_set_text"),
         set_handler("rt_ui_input_on_change", HANDLER), set_handler("rt_ui_input_on_enter", HANDLER2),
         rt_ui_checkbox(), rt_ui_checked(), bool_setter("rt_ui_set_checked", "gtk_toggle_button_set_active"),

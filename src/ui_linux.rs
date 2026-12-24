@@ -50,7 +50,8 @@ pub(crate) const HIGH: i64 = 2;
 const GTK_WINDOW_TOPLEVEL: i64 = 0;
 pub(crate) const GTK_ORIENTATION_HORIZONTAL: i64 = 0;
 pub(crate) const GTK_ORIENTATION_VERTICAL: i64 = 1;
-pub(crate) const GTK_ALIGN_BASELINE: i64 = 4;
+const GTK_ALIGN_START: i64 = 1;
+const GTK_SIZE_GROUP_VERTICAL: i64 = 2;
 pub(crate) const GTK_POLICY_AUTOMATIC: i64 = 1;
 pub(crate) const GTK_SHADOW_IN: i64 = 1;
 const GTK_WRAP_WORD_CHAR: i64 = 3;
@@ -257,17 +258,26 @@ fn rt_ui_window(threaded: bool) -> Func {
     f.finish()
 }
 
-/// ui_box_new(orientation) -> GtkBox* with 8 px between its children and its size group in the data "ui_share".
+/// ui_box_new(orientation) -> GtkBox* with 8 px between its children and its size groups in the data "ui_share" (the
+/// children sharing its free space) and, in a row, "ui_line" (its one-line widgets).
 fn ui_box_new() -> Func {
     let mut f = FnBuilder::new("ui_box_new", 1);
-    let orient = f.param(0);
-    let (zero, one, margin, key) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, MARGIN), data(&mut f, "ui_share"));
+    let (orient, row, done) = (f.param(0), f.block(), f.block());
+    let (one, margin) = (k(&mut f, 1), k(&mut f, MARGIN));
     let b = sysv(&mut f, GTK, "gtk_box_new", vec![orient, margin]);
-    sysv_void(&mut f, GTK, "gtk_box_set_baseline_position", vec![b, zero]); // a row's one-line widgets stay at the top
+    // shortcut: the groups are never freed; give them to the box's destruction if a program can have many windows
+    let add_group = |f: &mut FnBuilder, mode: V, key: &str| {
+        let (key, group) = (data(f, key), sysv(f, GTK, "gtk_size_group_new", vec![mode]));
+        sysv_void(f, GOBJECT, "g_object_set_data", vec![b, key, group]);
+    };
     let mode = bin(&mut f, BinOp::Add, orient, one); // GTK_SIZE_GROUP_HORIZONTAL or _VERTICAL
-    let group = sysv(&mut f, GTK, "gtk_size_group_new", vec![mode]);
-    // shortcut: the group is never freed; give it to the box's destruction if a program can have many windows
-    sysv_void(&mut f, GOBJECT, "g_object_set_data", vec![b, key, group]);
+    add_group(&mut f, mode, "ui_share");
+    f.push(Branch(orient, done, row));
+    f.switch_to(row);
+    let mode = k(&mut f, GTK_SIZE_GROUP_VERTICAL);
+    add_group(&mut f, mode, "ui_line");
+    f.push(Jump(done));
+    f.switch_to(done);
     f.push(Ret(Some(b)));
     f.finish()
 }
@@ -540,13 +550,14 @@ fn ui_attach_widget() -> Func {
     sysv_void(&mut f, GTK, "gtk_widget_set_vexpand", vec![outer, high]);
     let (line, show, head, row, column, group, next, up, done) =
         (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
-    let member = f.vreg(); // what goes into the size group
-    f.push(Copy(member, outer));
     f.push(Branch(high, show, line));
-    f.switch_to(line); // one-line widgets of a row stand on one line of text
-    f.push(Copy(member, gw)); // GTK gets that line wrong when the box around a drop-down is in a size group
-    let baseline = k(&mut f, GTK_ALIGN_BASELINE);
-    sysv_void(&mut f, GTK, "gtk_widget_set_valign", vec![outer, baseline]);
+    f.switch_to(line); // one-line widgets stay at the top of a row, all as high as the highest, so their texts line up
+    let (start, key, in_row) = (k(&mut f, GTK_ALIGN_START), data(&mut f, "ui_line"), f.block());
+    sysv_void(&mut f, GTK, "gtk_widget_set_valign", vec![outer, start]);
+    let sg = sysv(&mut f, GOBJECT, "g_object_get_data", vec![b, key]);
+    f.push(Branch(sg, in_row, show));
+    f.switch_to(in_row);
+    sysv_void(&mut f, GTK, "gtk_size_group_add_widget", vec![sg, outer]);
     f.push(Jump(show));
     f.switch_to(show);
     sysv_void(&mut f, GTK, "gtk_widget_show_all", vec![outer]);
@@ -569,7 +580,7 @@ fn ui_attach_widget() -> Func {
     f.switch_to(group);
     let key = data(&mut f, "ui_share");
     let sg = sysv(&mut f, GOBJECT, "g_object_get_data", vec![b, key]);
-    sysv_void(&mut f, GTK, "gtk_size_group_add_widget", vec![sg, member]); // does nothing when it is in it
+    sysv_void(&mut f, GTK, "gtk_size_group_add_widget", vec![sg, cur]); // does nothing when cur is in it
     f.push(Jump(next));
     f.switch_to(next);
     let top = cmp(&mut f, Cond::E, b, root);
@@ -577,7 +588,6 @@ fn ui_attach_widget() -> Func {
     f.switch_to(up);
     f.push(Bin(BinOp::Or, wide, wide, vertical)); // a column always shares the width of a row
     f.push(Copy(cur, b));
-    f.push(Copy(member, b));
     f.push(Jump(head));
     f.switch_to(done);
     f.push(Ret(Some(w)));
@@ -930,6 +940,7 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
     }
     for (n, s) in [
         ("ui_share", &b"ui_share\0"[..]),
+        ("ui_line", b"ui_line\0"),
         ("ui_sig_destroy", b"destroy\0"),
         ("ui_sig_clicked", b"clicked\0"),
         ("ui_sig_draw", b"draw\0"),
