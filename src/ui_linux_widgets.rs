@@ -320,7 +320,14 @@ fn rt_ui_dropdown() -> Func {
     let cell = load(&mut f, cells, 0);
     sysv_void(&mut f, GOBJECT, "g_object_set", vec![cell, prop, dots, zero]);
     sysv_void(&mut f, GLIB, "g_list_free", vec![cells]);
-    let w = new_widget(&mut f, p[0], gw, gw, WIDE);
+    // A GtkComboBox does not tell where its line of text is: an empty label beside it does, for the others in its row.
+    let (one, baseline, empty) = (k(&mut f, 1), k(&mut f, GTK_ALIGN_BASELINE), data(&mut f, "ui_empty"));
+    let outer = sysv(&mut f, GTK, "gtk_box_new", vec![zero, zero]);
+    let line = sysv(&mut f, GTK, "gtk_label_new", vec![empty]);
+    sysv_void(&mut f, GTK, "gtk_widget_set_valign", vec![line, baseline]);
+    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![outer, line, zero, zero, zero]);
+    sysv_void(&mut f, GTK, "gtk_box_pack_start", vec![outer, gw, one, one, zero]);
+    let w = new_widget(&mut f, p[0], gw, outer, WIDE);
     f.push(Call(None, "rt_ui_drop_set_items".into(), vec![w, p[1], p[2]]));
     connect(&mut f, gw, "ui_sig_changed", "ui_on_click_cb", w);
     end(f, Some(w))

@@ -50,7 +50,7 @@ pub(crate) const HIGH: i64 = 2;
 const GTK_WINDOW_TOPLEVEL: i64 = 0;
 pub(crate) const GTK_ORIENTATION_HORIZONTAL: i64 = 0;
 pub(crate) const GTK_ORIENTATION_VERTICAL: i64 = 1;
-const GTK_ALIGN_BASELINE: i64 = 4;
+pub(crate) const GTK_ALIGN_BASELINE: i64 = 4;
 pub(crate) const GTK_POLICY_AUTOMATIC: i64 = 1;
 pub(crate) const GTK_SHADOW_IN: i64 = 1;
 const GTK_WRAP_WORD_CHAR: i64 = 3;
@@ -502,7 +502,7 @@ fn ui_new_widget() -> Func {
 }
 
 /// ui_attach_widget(parent, gw, outer, share) -> widget object for gw. Packs outer (gw or the scrolled window around
-/// it) into parent, a window or a box, and shows it and the boxes around it, which are hidden while empty.
+/// it, or the box around a drop-down) into parent, a window or a box, and shows it and the boxes around it, which are hidden while empty.
 /// share: `WIDE | HIGH`; each box around it that then holds something sharing its free space shares too.
 fn ui_attach_widget() -> Func {
     let mut f = FnBuilder::new("ui_attach_widget", 4);
@@ -518,8 +518,11 @@ fn ui_attach_widget() -> Func {
     sysv_void(&mut f, GTK, "gtk_widget_set_vexpand", vec![outer, high]);
     let (line, show, head, row, column, group, next, up, done) =
         (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let member = f.vreg(); // what goes into the size group
+    f.push(Copy(member, outer));
     f.push(Branch(high, show, line));
     f.switch_to(line); // one-line widgets of a row stand on one line of text
+    f.push(Copy(member, gw)); // GTK gets that line wrong when the box around a drop-down is in a size group
     let baseline = k(&mut f, GTK_ALIGN_BASELINE);
     sysv_void(&mut f, GTK, "gtk_widget_set_valign", vec![outer, baseline]);
     f.push(Jump(show));
@@ -544,7 +547,7 @@ fn ui_attach_widget() -> Func {
     f.switch_to(group);
     let key = data(&mut f, "ui_share");
     let sg = sysv(&mut f, GOBJECT, "g_object_get_data", vec![b, key]);
-    sysv_void(&mut f, GTK, "gtk_size_group_add_widget", vec![sg, cur]); // does nothing when cur is in it
+    sysv_void(&mut f, GTK, "gtk_size_group_add_widget", vec![sg, member]); // does nothing when it is in it
     f.push(Jump(next));
     f.switch_to(next);
     let top = cmp(&mut f, Cond::E, b, root);
@@ -552,6 +555,7 @@ fn ui_attach_widget() -> Func {
     f.switch_to(up);
     f.push(Bin(BinOp::Or, wide, wide, vertical)); // a column always shares the width of a row
     f.push(Copy(cur, b));
+    f.push(Copy(member, b));
     f.push(Jump(head));
     f.switch_to(done);
     f.push(Ret(Some(w)));
