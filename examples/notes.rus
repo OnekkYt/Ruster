@@ -170,5 +170,6 @@ fn main():
     )
     win.run()
 
-    if app.typed != app.open.text:
-        if ui.ask("Save the changes in \"" + title(app.typed) + "\"?"): save(app.open, app.typed)
+    while app.typed != app.open.text:    # ask again if saving did not work
+        if not ui.ask("Save the changes in \"" + title(app.typed) + "\"?"): return
+        save(app.open, app.typed)

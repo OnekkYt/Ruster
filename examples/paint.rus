@@ -146,5 +146,7 @@ fn main():
     )
     win.run()
 
-    if not picture.saved and picture.strokes.len() > 0:
-        if ui.ask("Save the drawing before you go?"): save(picture)
+    # Ask again if saving failed or was cancelled.
+    while not picture.saved and picture.strokes.len() > 0:
+        if not ui.ask("Save the drawing before you go?"): return
+        save(picture)
