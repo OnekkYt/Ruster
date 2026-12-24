@@ -1,0 +1,1339 @@
+//! The widgets of `ui_windows.rs` beyond text box, push button and canvas drawing: nested rows and columns, labels,
+//! inputs, checkboxes, lists, drop-downs, menus, timers, dialogs, mouse and keyboard.
+//! Rows and columns are not Win32 windows: every control is a child of the top-level window, and only `ui_layout`
+//! knows about boxes. Notifications of edits and lists are posted to the window (WM_APP) and their handlers run from
+//! the message loop: a handler may close the window, which must not happen inside the control's own code.
+use super::*;
+
+const WM_SETREDRAW: i64 = 0xb;
+const WM_CHANGEUISTATE: i64 = 0x127;
+const EM_SETSEL: i64 = 0xb1;
+const BM_GETCHECK: i64 = 0xf0;
+const BM_SETCHECK: i64 = 0xf1;
+const CB_GETDROPPEDSTATE: i64 = 0x157;
+const WM_CHAR: i64 = 0x102;
+const WM_SYSKEYDOWN: i64 = 0x104;
+const WM_MOUSEMOVE: i64 = 0x200;
+const WM_LBUTTONDOWN: i64 = 0x201;
+const EN_CHANGE: i64 = 0x300;
+const BS_AUTOCHECKBOX: i64 = 0x3;
+const ES_AUTOHSCROLL: i64 = 0x80;
+const SS_LEFTNOWORDWRAP: i64 = 0xc;
+const SS_NOPREFIX: i64 = 0x80;
+const LBS_NOTIFY: i64 = 0x1;
+const LBS_NOINTEGRALHEIGHT: i64 = 0x100;
+const CBS_DROPDOWNLIST: i64 = 0x3;
+const SWP_NOSIZE_NOMOVE: i64 = 0x3;
+const SWP_NOZORDER: i64 = 0x4;
+const SWP_NOACTIVATE: i64 = 0x10;
+/// What a posted WM_APP says about the control in its lparam.
+const CHANGED: i64 = 1;
+const OPENED: i64 = 2;
+// sizes, in 96-DPI pixels
+const BUTTON_MIN_WIDTH: i64 = 75;
+const BUTTON_PADDING: i64 = 24; // left and right of the text together
+const CHECK_PADDING: i64 = 22; // the box and the gap before the text
+const EDIT_PADDING: i64 = 8; // above and below the text together, borders included
+const DROP_HEIGHT: i64 = 240; // room for the opened list
+/// OPENFILENAMEW, checked against the C declaration in the tests.
+const OFN_SIZE: i64 = 152;
+const OFN_OWNER: i32 = 8;
+const OFN_FILE: i32 = 48;
+const OFN_MAX_FILE: i32 = 56;
+const OFN_FLAGS: i32 = 96;
+/// Room for a chosen path, in UTF-16 units.
+const PATH_UNITS: i64 = 32768;
+
+/// The list messages of a control class, which otherwise work alike.
+struct ListMsgs { add: i64, reset: i64, count: i64, get: i64, set: i64 }
+const LB: ListMsgs = ListMsgs { add: 0x180, reset: 0x184, count: 0x18b, get: 0x188, set: 0x186 };
+const CB: ListMsgs = ListMsgs { add: 0x143, reset: 0x14b, count: 0x146, get: 0x147, set: 0x14e };
+
+/// `if c { body }`; `body` must not end its block.
+pub(super) fn when(f: &mut FnBuilder, c: V, body: impl FnOnce(&mut FnBuilder)) {
+    let (yes, next) = (f.block(), f.block());
+    f.push(Branch(c, yes, next));
+    f.switch_to(yes);
+    body(f);
+    f.push(Jump(next));
+    f.switch_to(next);
+}
+
+/// `if c { return v }`
+pub(super) fn ret_when(f: &mut FnBuilder, c: V, v: Option<V>) {
+    let (yes, next) = (f.block(), f.block());
+    f.push(Branch(c, yes, next));
+    f.switch_to(yes);
+    f.push(Ret(v));
+    f.switch_to(next);
+}
+
+/// c ? a : b
+fn pick(f: &mut FnBuilder, c: V, a: V, b: V) -> V {
+    let r = f.vreg();
+    f.push(Copy(r, b));
+    when(f, c, |f| f.push(Copy(r, a)));
+    r
+}
+
+/// v cond n
+pub(super) fn is(f: &mut FnBuilder, c: Cond, v: V, n: i64) -> V {
+    let n = k(f, n);
+    cmp(f, c, v, n)
+}
+
+fn add_field(f: &mut FnBuilder, obj: V, off: i32, v: V) {
+    let old = load(f, obj, off);
+    let new = bin(f, BinOp::Add, old, v);
+    f.push(Store(obj, off, new));
+}
+
+/// The one window (0 before it is made): valid while the widget at hand is not closed.
+fn window(f: &mut FnBuilder) -> V {
+    let cur = data(f, "ui_window");
+    load(f, cur, 0)
+}
+
+pub(super) fn send(f: &mut FnBuilder, h: V, msg: i64, wp: V, lp: V) -> V {
+    let msg = k(f, msg);
+    user(f, "SendMessageW", vec![h, msg, wp, lp])
+}
+
+/// Runs handler `cb` (0: nothing) with `args`, on a reference of its own: it may replace itself or close the window.
+pub(super) fn fire(f: &mut FnBuilder, cb: V, args: &[V]) {
+    when(f, cb, |f| {
+        f.push(Call(None, "rt_inc".into(), vec![cb]));
+        let code = load(f, cb, 16);
+        f.push(CallInd(None, code, [&[cb], args].concat()));
+        f.push(Call(None, "rt_dec".into(), vec![cb]));
+    });
+}
+
+/// ui_px(v) -> v 96-DPI pixels in pixels of the (open) window's monitor.
+fn ui_px() -> Func {
+    let mut f = FnBuilder::new("ui_px", 1);
+    let (v, win) = (f.param(0), window(&mut f));
+    let (dpi, c96) = (call(&mut f, "ui_canvas_dpi", vec![win]), k(&mut f, 96));
+    let r = call(&mut f, "ui_scale", vec![v, dpi, c96]);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+fn px(f: &mut FnBuilder, v: i64) -> V {
+    let v = k(f, v);
+    call(f, "ui_px", vec![v])
+}
+
+/// ui_measure(text) -> width | height << 32 of the NUL-terminated UTF-16 text (several lines) in the window's font.
+pub(super) fn ui_measure() -> Func {
+    let mut f = FnBuilder::new("ui_measure", 1);
+    let win = window(&mut f);
+    let (hwnd, font, size) = (load(&mut f, win, HWND), load(&mut f, win, FONT), k(&mut f, RECT_SIZE));
+    let r = call(&mut f, "rt_mem_alloc", vec![size]);
+    let dc = user(&mut f, "GetDC", vec![hwnd]);
+    let old = gdi(&mut f, "SelectObject", vec![dc, font]);
+    let (all, flags) = (k(&mut f, -1), k(&mut f, 0xc40)); // DT_CALCRECT | DT_NOPREFIX | DT_EXPANDTABS
+    f.push(CallImport(None, USER32, "DrawTextW", vec![dc, f.param(0), all, r, flags]));
+    f.push(CallImport(None, GDI32, "SelectObject", vec![dc, old]));
+    f.push(CallImport(None, USER32, "ReleaseDC", vec![hwnd, dc]));
+    let v = load(&mut f, r, RECT_RIGHT); // left and top are 0
+    f.push(Call(None, "rt_mem_free".into(), vec![r]));
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
+/// ui_amp(s) -> new str with every `&` doubled: a single one in a button or menu text underlines the next letter.
+/// Target-independent IR.
+pub(super) fn ui_amp() -> Func {
+    let mut f = FnBuilder::new("ui_amp", 1);
+    let s = f.param(0);
+    let (len, src, n, one) = (load(&mut f, s, 16), bytes(&mut f, s), f.vreg(), k(&mut f, 1));
+    f.push(Copy(n, len));
+    count_loop(&mut f, len, 1, |f, i| {
+        let (at, b) = (bin(f, BinOp::Add, src, i), f.vreg());
+        f.push(Load8(b, at, 0));
+        let amp = is(f, Cond::E, b, b'&' as i64);
+        f.push(Bin(BinOp::Add, n, n, amp));
+    });
+    let r = str_new(&mut f, n);
+    let o = bytes(&mut f, r);
+    count_loop(&mut f, len, 1, |f, i| {
+        let (at, b) = (bin(f, BinOp::Add, src, i), f.vreg());
+        f.push(Load8(b, at, 0));
+        f.push(Store8(o, 0, b));
+        f.push(Bin(BinOp::Add, o, o, one));
+        let amp = is(f, Cond::E, b, b'&' as i64);
+        when(f, amp, |f| {
+            f.push(Store8(o, 0, b));
+            f.push(Bin(BinOp::Add, o, o, one));
+        });
+    });
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// s with doubled `&` as UTF-16 (caller frees).
+fn amp_wide(f: &mut FnBuilder, s: V) -> V {
+    let (s, zero) = (call(f, "ui_amp", vec![s]), k(f, 0));
+    let w = call(f, "ui_wstr", vec![s, zero]);
+    f.push(Call(None, "rt_dec".into(), vec![s]));
+    w
+}
+
+// ---- the registry and the layout ----
+
+/// ui_add(parent, kind, hwnd) -> new widget object (hwnd 0: a box or menu), with one reference for the window's list and
+/// one for the caller. The list is kept depth first (a box, then all that is in it, then what follows), and the
+/// controls' z-order, which is the order of the tab stops, follows it.
+pub(super) fn ui_add() -> Func {
+    let mut f = FnBuilder::new("ui_add", 3);
+    let (parent, kind, h) = (f.param(0), f.param(1), f.param(2));
+    let (size, drop, zero, one) = (k(&mut f, WIDGET_SIZE), f.vreg(), k(&mut f, 0), k(&mut f, 1));
+    f.push(AddrFunc(drop, "ui_widget_drop".into()));
+    let w = call(&mut f, "rt_alloc", vec![size, drop]); // zeroed
+    let depth = load(&mut f, parent, DEPTH);
+    let deeper = bin(&mut f, BinOp::Add, depth, one);
+    let (control, unselected) = (cmp(&mut f, Cond::Ne, h, zero), k(&mut f, NO_SELECTION));
+    for (off, v) in [(HWND, h), (KIND, kind), (PARENT, parent), (DEPTH, deeper), (SHOWN, control), (SEL, unselected)] {
+        f.push(Store(w, off, v));
+    }
+    let win = window(&mut f);
+    let list = load(&mut f, win, WIDGETS);
+    let (n, pos, inside) = (load(&mut f, list, 16), f.vreg(), f.vreg());
+    f.push(Copy(pos, n)); // after everything, unless the parent is a box with something after its last widget
+    f.push(Copy(inside, zero));
+    count_loop(&mut f, n, 1, |f, i| {
+        let a = elem_at(f, list, i);
+        let e = load(f, a, 0);
+        let (d, unset) = (load(f, e, DEPTH), cmp(f, Cond::E, pos, n));
+        let outside = cmp(f, Cond::Le, d, depth);
+        let end = bin(f, BinOp::And, inside, outside);
+        let end = bin(f, BinOp::And, end, unset);
+        when(f, end, |f| f.push(Copy(pos, i)));
+        let here = cmp(f, Cond::E, e, parent);
+        f.push(Bin(BinOp::Or, inside, inside, here));
+    });
+    f.push(Call(None, "rt_inc".into(), vec![w]));
+    f.push(Call(None, "rt_list_push".into(), vec![list, w]));
+    let after = bin(&mut f, BinOp::Sub, n, pos);
+    count_loop(&mut f, after, 1, |f, i| {
+        let to = bin(f, BinOp::Sub, n, i);
+        let a = elem_at(f, list, to);
+        let moved = load(f, a, -8);
+        f.push(Store(a, 0, moved));
+    });
+    let a = elem_at(&mut f, list, pos);
+    f.push(Store(a, 0, w));
+    when(&mut f, h, |f| {
+        let (idx, font) = (k(f, GWLP_USERDATA), load(f, win, FONT));
+        f.push(CallImport(None, USER32, "SetWindowLongPtrW", vec![h, idx, w]));
+        send(f, h, WM_SETFONT, font, one);
+        when(f, after, |f| { // Windows put the new control last
+            let prev = f.vreg();
+            f.push(Copy(prev, zero)); // HWND_TOP
+            count_loop(f, pos, 1, |f, i| {
+                let a = elem_at(f, list, i);
+                let e = load(f, a, 0);
+                let eh = load(f, e, HWND);
+                when(f, eh, |f| f.push(Copy(prev, eh)));
+            });
+            let flags = k(f, SWP_NOSIZE_NOMOVE | SWP_NOACTIVATE);
+            f.push(CallImport(None, USER32, "SetWindowPos", vec![h, prev, zero, zero, zero, zero, flags]));
+        });
+    });
+    f.push(Ret(Some(w)));
+    f.finish()
+}
+
+/// Starts placing the widgets of box b, whose rectangle is known: CUR is where the first one goes, LEFT the pixels for
+/// its NFLEX (width in a row, height in a column) sharing widgets.
+fn begin_box(f: &mut FnBuilder, b: V, margin: V) {
+    let (kind, count, one) = (load(f, b, KIND), load(f, b, COUNT), k(f, 1));
+    let row = is(f, Cond::E, kind, ROW);
+    let between = bin(f, BinOp::Sub, count, one);
+    let gaps = bin(f, BinOp::Mul, between, margin);
+    let of = |f: &mut FnBuilder, r: i32, c: i32| { let (r, c) = (load(f, b, r), load(f, b, c)); pick(f, row, r, c) };
+    let (start, len, fixed, flex) = (of(f, X, Y), of(f, W, H), of(f, FIX_W, FIX_H), of(f, FLEX_WS, FLEX_HS));
+    let left = bin(f, BinOp::Sub, len, fixed);
+    let left = bin(f, BinOp::Sub, left, gaps);
+    let left = clamp0(f, left);
+    for (off, v) in [(CUR, start), (LEFT, left), (SHARES, flex)] {
+        f.push(Store(b, off, v));
+    }
+}
+
+/// ui_layout(): places every widget of the (open) window. Two passes over the depth-first list instead of a recursion:
+/// backwards, each widget adds what it needs to its box; forwards, each takes its place from its box.
+/// Column: full width, one below the other; row: side by side. MARGIN between widgets and around the whole. What is
+/// left after the fixed sizes is shared equally by the widgets with FLEX_H (FLEX_W in a row). In a row, lower one-line
+/// widgets are centred on the highest one. An empty box takes no space, not even a gap.
+/// Setting a position runs no Ruster code; only controls whose place changed are touched.
+pub(super) fn ui_layout() -> Func {
+    let mut f = FnBuilder::new("ui_layout", 0);
+    let win = window(&mut f);
+    let (hwnd, size) = (load(&mut f, win, HWND), k(&mut f, RECT_SIZE));
+    let r = call(&mut f, "rt_mem_alloc", vec![size]);
+    f.push(CallImport(None, USER32, "GetClientRect", vec![hwnd, r]));
+    let right_bottom = load(&mut f, r, RECT_RIGHT); // left and top are 0
+    f.push(Call(None, "rt_mem_free".into(), vec![r]));
+    let (c32, zero, one, c96) = (k(&mut f, 32), k(&mut f, 0), k(&mut f, 1), k(&mut f, 96));
+    let (cw, ch) = (dword(&mut f, right_bottom), bin(&mut f, BinOp::Shr, right_bottom, c32));
+    let dpi = call(&mut f, "ui_canvas_dpi", vec![win]);
+    let (margin, drop) = (px(&mut f, MARGIN), px(&mut f, DROP_HEIGHT));
+    let list = load(&mut f, win, WIDGETS);
+    let n = load(&mut f, list, 16);
+
+    let clear = |f: &mut FnBuilder, b: V| for off in [COUNT, FIX_W, FLEX_WS, FIX_H, FLEX_HS, MAX_H] { f.push(Store(b, off, zero)) };
+    clear(&mut f, win);
+    count_loop(&mut f, n, 1, |f, i| {
+        let a = elem_at(f, list, i);
+        let w = load(f, a, 0);
+        let kind = load(f, w, KIND);
+        let is_box = is(f, Cond::Le, kind, ROW);
+        when(f, is_box, |f| clear(f, w));
+    });
+    count_loop(&mut f, n, 1, |f, i| {
+        let last = bin(f, BinOp::Sub, n, one);
+        let i = bin(f, BinOp::Sub, last, i);
+        let a = elem_at(f, list, i);
+        let w = load(f, a, 0);
+        let kind = load(f, w, KIND);
+        let is_box = is(f, Cond::Le, kind, ROW);
+        when(f, is_box, |f| { // everything in it has been added up
+            let (row, count) = (is(f, Cond::E, kind, ROW), load(f, w, COUNT));
+            let between = bin(f, BinOp::Sub, count, one);
+            let gaps = bin(f, BinOp::Mul, between, margin);
+            let (fix_w, fix_h, max_h) = (load(f, w, FIX_W), load(f, w, FIX_H), load(f, w, MAX_H));
+            let (width, stacked) = (bin(f, BinOp::Add, fix_w, gaps), bin(f, BinOp::Add, fix_h, gaps));
+            let height = pick(f, row, max_h, stacked);
+            let (ws, hs) = (load(f, w, FLEX_WS), load(f, w, FLEX_HS));
+            let (any_w, any_h) = (cmp(f, Cond::Ne, ws, zero), cmp(f, Cond::Ne, hs, zero));
+            let flex_w = pick(f, row, any_w, one);
+            let shown = cmp(f, Cond::Ne, count, zero);
+            for (off, v) in [(NAT_W, width), (NAT_H, height), (FLEX_W, flex_w), (FLEX_H, any_h), (SHOWN, shown)] {
+                f.push(Store(w, off, v));
+            }
+        });
+        let shown = load(f, w, SHOWN);
+        when(f, shown, |f| {
+            let (p, flex_w, flex_h) = (load(f, w, PARENT), load(f, w, FLEX_W), load(f, w, FLEX_H));
+            let (nat_w, nat_h) = (load(f, w, NAT_W), load(f, w, NAT_H));
+            let (width, height) = (pick(f, flex_w, zero, nat_w), pick(f, flex_h, zero, nat_h));
+            for (off, v) in [(COUNT, one), (FLEX_WS, flex_w), (FLEX_HS, flex_h), (FIX_W, width), (FIX_H, height)] {
+                add_field(f, p, off, v);
+            }
+            let max = load(f, p, MAX_H);
+            let higher = cmp(f, Cond::G, height, max);
+            when(f, higher, |f| f.push(Store(p, MAX_H, height)));
+        });
+    });
+
+    for (off, len_off, all) in [(X, W, cw), (Y, H, ch)] {
+        let inner = bin(&mut f, BinOp::Sub, all, margin);
+        let inner = bin(&mut f, BinOp::Sub, inner, margin);
+        let inner = clamp0(&mut f, inner);
+        f.push(Store(win, off, margin));
+        f.push(Store(win, len_off, inner));
+    }
+    begin_box(&mut f, win, margin);
+    count_loop(&mut f, n, 1, |f, i| {
+        let a = elem_at(f, list, i);
+        let w = load(f, a, 0);
+        let shown = load(f, w, SHOWN);
+        when(f, shown, |f| {
+            let (p, kind) = (load(f, w, PARENT), load(f, w, KIND));
+            let (flex_w, flex_h, nat_w, nat_h) = (load(f, w, FLEX_W), load(f, w, FLEX_H), load(f, w, NAT_W), load(f, w, NAT_H));
+            let (px, py, pw, ph) = (load(f, p, X), load(f, p, Y), load(f, p, W), load(f, p, H));
+            let pkind = load(f, p, KIND);
+            let row = is(f, Cond::E, pkind, ROW);
+            // along the box: the natural size or an equal share of what is left
+            let (flex, len) = (pick(f, row, flex_w, flex_h), pick(f, row, nat_w, nat_h));
+            when(f, flex, |f| {
+                let (left, shares) = (load(f, p, LEFT), load(f, p, SHARES));
+                f.push(Div(len, left, shares));
+                let (left, shares) = (bin(f, BinOp::Sub, left, len), bin(f, BinOp::Sub, shares, one));
+                f.push(Store(p, LEFT, left));
+                f.push(Store(p, SHARES, shares));
+            });
+            let at = load(f, p, CUR);
+            let (right, bottom) = (bin(f, BinOp::Add, px, pw), bin(f, BinOp::Add, py, ph));
+            let end = pick(f, row, right, bottom);
+            let room = bin(f, BinOp::Sub, end, at);
+            let room = clamp0(f, room);
+            let too_long = cmp(f, Cond::G, len, room);
+            let len = pick(f, too_long, room, len); // a small window cuts things off inside their box
+            let next = bin(f, BinOp::Add, at, len);
+            let next = bin(f, BinOp::Add, next, margin);
+            f.push(Store(p, CUR, next));
+            // across the box
+            let max_h = load(f, p, MAX_H);
+            let lower = bin(f, BinOp::Sub, max_h, nat_h);
+            let lower = bin(f, BinOp::Shr, lower, one);
+            let lower = pick(f, flex_h, zero, lower);
+            let in_row = bin(f, BinOp::Add, py, lower);
+            let too_high = cmp(f, Cond::G, nat_h, ph);
+            let own = pick(f, too_high, ph, nat_h);
+            let own = pick(f, flex_h, ph, own);
+            let (x, y) = (pick(f, row, at, px), pick(f, row, in_row, at));
+            let (width, height) = (pick(f, row, len, pw), pick(f, row, own, len));
+            let canvas = is(f, Cond::E, kind, CANVAS);
+            when(f, canvas, |f| for v in [width, height] { // whole canvas units, so that width() and height() are exact
+                let units = call(f, "ui_scale", vec![v, c96, dpi]);
+                f.push(Call(Some(v), "ui_scale".into(), vec![units, dpi, c96]));
+            });
+            let changed = f.vreg();
+            f.push(Copy(changed, zero));
+            for (off, v) in [(X, x), (Y, y), (W, width), (H, height)] {
+                let old = load(f, w, off);
+                let c = cmp(f, Cond::Ne, old, v);
+                f.push(Bin(BinOp::Or, changed, changed, c));
+                f.push(Store(w, off, v));
+            }
+            let h = load(f, w, HWND);
+            let is_box = cmp(f, Cond::E, h, zero);
+            when(f, is_box, |f| begin_box(f, w, margin));
+            let control = cmp(f, Cond::Ne, h, zero);
+            let place = bin(f, BinOp::And, changed, control);
+            when(f, place, |f| {
+                let list_too = is(f, Cond::E, kind, DROPDOWN); // its height includes the opened list
+                let extra = pick(f, list_too, drop, zero);
+                let (full, flags) = (bin(f, BinOp::Add, height, extra), k(f, SWP_NOZORDER | SWP_NOACTIVATE));
+                f.push(CallImport(None, USER32, "SetWindowPos", vec![h, zero, x, y, width, full, flags]));
+            });
+        });
+    });
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_widget(parent, kind, class, style, ex_style, loc) -> widget: a control of `class` (UTF-16) without text in a window
+/// or box. The caller sets its sizes and calls ui_layout, so it has its size before the window is shown.
+pub(super) fn ui_widget() -> Func {
+    let mut f = FnBuilder::new("ui_widget", 6);
+    let (parent, kind, class, style, ex, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4), f.param(5));
+    f.push(Call(None, "ui_check_open".into(), vec![parent, loc]));
+    let win = window(&mut f);
+    let (list, first, zero, shared) = (load(&mut f, win, WIDGETS), k(&mut f, FIRST_ID), k(&mut f, 0), k(&mut f, WS_CHILD | WS_VISIBLE));
+    let n = load(&mut f, list, 16);
+    let (id, style) = (bin(&mut f, BinOp::Add, n, first), bin(&mut f, BinOp::Or, style, shared));
+    let (hwnd, inst) = (load(&mut f, win, HWND), f.vreg());
+    f.push(CallImport(Some(inst), "kernel32.dll", "GetModuleHandleW", vec![zero]));
+    let h = user(&mut f, "CreateWindowExW", vec![ex, class, zero, style, zero, zero, zero, zero, hwnd, id, inst, zero]);
+    let failed = cmp(&mut f, Cond::E, h, zero);
+    panic_if(&mut f, failed, "msg_ui_create", loc);
+    let w = call(&mut f, "ui_add", vec![parent, kind, h]);
+    f.push(Ret(Some(w)));
+    f.finish()
+}
+
+/// Calls ui_widget; `flex`: (shares the width of a row, shares the height of a column).
+pub(super) fn widget(f: &mut FnBuilder, parent: V, kind: i64, class: &str, style: i64, ex: i64, flex: (i64, i64), loc: V) -> V {
+    let (kind, class, style, ex) = (k(f, kind), data(f, class), k(f, style), k(f, ex));
+    let w = call(f, "ui_widget", vec![parent, kind, class, style, ex, loc]);
+    for (off, v) in [(FLEX_W, flex.0), (FLEX_H, flex.1)] {
+        let v = k(f, v);
+        f.push(Store(w, off, v));
+    }
+    w
+}
+
+/// Ends the function that made widget w.
+pub(super) fn laid_out(mut f: FnBuilder, w: V) -> Func {
+    f.push(Call(None, "ui_layout".into(), vec![]));
+    f.push(Ret(Some(w)));
+    f.finish()
+}
+
+/// h gets the keyboard focus when the window is shown, if it is the first text field.
+pub(super) fn first_focus(f: &mut FnBuilder, h: V) {
+    let win = window(f);
+    let had = load(f, win, FOCUS);
+    let first = is(f, Cond::E, had, 0);
+    when(f, first, |f| f.push(Store(win, FOCUS, h)));
+}
+
+/// rt_ui_row / rt_ui_column(parent, loc) -> an empty box.
+fn rt_ui_box(name: &str, kind: i64) -> Func {
+    let mut f = FnBuilder::new(name, 2);
+    let (parent, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![parent, loc]));
+    let (kind, zero) = (k(&mut f, kind), k(&mut f, 0));
+    let b = call(&mut f, "ui_add", vec![parent, kind, zero]);
+    f.push(Ret(Some(b)));
+    f.finish()
+}
+
+// ---- label, button, checkbox: natural sizes follow the text ----
+
+/// ui_set_label(w, s): the text of a label, button or checkbox, its natural size from that, and a new layout.
+fn ui_set_label() -> Func {
+    let mut f = FnBuilder::new("ui_set_label", 2);
+    let (w, s) = (f.param(0), f.param(1));
+    let (h, kind, zero, c32) = (load(&mut f, w, HWND), load(&mut f, w, KIND), k(&mut f, 0), k(&mut f, 32));
+    let plain = call(&mut f, "ui_wstr", vec![s, zero]);
+    let size = call(&mut f, "ui_measure", vec![plain]);
+    let (width, height) = (dword(&mut f, size), bin(&mut f, BinOp::Shr, size, c32));
+    let win = window(&mut f);
+    let line = load(&mut f, win, LINE);
+    let empty = cmp(&mut f, Cond::L, height, line);
+    let height = pick(&mut f, empty, line, height);
+    let (label, other, done) = (f.block(), f.block(), f.block());
+    let is_label = is(&mut f, Cond::E, kind, LABEL);
+    f.push(Branch(is_label, label, other));
+    f.switch_to(label);
+    f.push(Store(w, NAT_W, width));
+    f.push(Store(w, NAT_H, height));
+    f.push(CallImport(None, USER32, "SetWindowTextW", vec![h, plain]));
+    f.push(Jump(done));
+    f.switch_to(other);
+    let button = is(&mut f, Cond::E, kind, BUTTON);
+    let (check_pad, button_pad, min, check_h, button_h) = (px(&mut f, CHECK_PADDING), px(&mut f, BUTTON_PADDING),
+        px(&mut f, BUTTON_MIN_WIDTH), px(&mut f, 4), px(&mut f, BUTTON_HEIGHT));
+    let pad = pick(&mut f, button, button_pad, check_pad);
+    let width = bin(&mut f, BinOp::Add, width, pad);
+    let min = pick(&mut f, button, min, zero);
+    let short = cmp(&mut f, Cond::L, width, min);
+    let width = pick(&mut f, short, min, width);
+    let check_h = bin(&mut f, BinOp::Add, line, check_h);
+    let height = pick(&mut f, button, button_h, check_h);
+    f.push(Store(w, NAT_W, width));
+    f.push(Store(w, NAT_H, height));
+    let t = amp_wide(&mut f, s);
+    f.push(CallImport(None, USER32, "SetWindowTextW", vec![h, t]));
+    f.push(Call(None, "rt_mem_free".into(), vec![t]));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Call(None, "rt_mem_free".into(), vec![plain]));
+    f.push(Call(None, "ui_layout".into(), vec![]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_label / rt_ui_button / rt_ui_checkbox(parent, text, loc) -> widget.
+fn rt_ui_labelled(name: &str, kind: i64, class: &str, style: i64) -> Func {
+    let mut f = FnBuilder::new(name, 3);
+    let (parent, s, loc) = (f.param(0), f.param(1), f.param(2));
+    let w = widget(&mut f, parent, kind, class, style, 0, (0, 0), loc);
+    f.push(Call(None, "ui_set_label".into(), vec![w, s]));
+    f.push(Ret(Some(w)));
+    f.finish()
+}
+
+/// rt_ui_label_set_text / rt_ui_button_set_text(w, s, loc)
+fn rt_ui_relabel(name: &str) -> Func {
+    let mut f = FnBuilder::new(name, 3);
+    let (w, s, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    f.push(Call(None, "ui_set_label".into(), vec![w, s]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_checked(w, loc) -> bool
+fn rt_ui_checked() -> Func {
+    let mut f = FnBuilder::new("rt_ui_checked", 2);
+    let (w, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let (h, zero, one) = (load(&mut f, w, HWND), k(&mut f, 0), k(&mut f, 1));
+    let r = send(&mut f, h, BM_GETCHECK, zero, zero);
+    let r = bin(&mut f, BinOp::And, r, one); // BST_CHECKED
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_ui_set_checked(w, b, loc): sends no BN_CLICKED.
+fn rt_ui_set_checked() -> Func {
+    let mut f = FnBuilder::new("rt_ui_set_checked", 3);
+    let (w, on, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let (h, zero) = (load(&mut f, w, HWND), k(&mut f, 0));
+    send(&mut f, h, BM_SETCHECK, on, zero);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_set_enabled(btn, b, loc). A disabled control gets no keys, so the focus leaves it first (to the window: moving
+/// it to the next button would let a held Enter press that one).
+fn rt_ui_set_enabled() -> Func {
+    let mut f = FnBuilder::new("rt_ui_set_enabled", 3);
+    let (w, on, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let (h, off) = (load(&mut f, w, HWND), is(&mut f, Cond::E, on, 0));
+    let now = user(&mut f, "GetFocus", vec![]);
+    let focused = cmp(&mut f, Cond::E, now, h);
+    let leave = bin(&mut f, BinOp::And, focused, off);
+    when(&mut f, leave, |f| {
+        let win = window(f);
+        let top = load(f, win, HWND);
+        f.push(CallImport(None, USER32, "SetFocus", vec![top]));
+    });
+    f.push(CallImport(None, USER32, "EnableWindow", vec![h, on]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_input(parent, loc) -> a one-line edit without a length limit.
+fn rt_ui_input() -> Func {
+    let mut f = FnBuilder::new("rt_ui_input", 2);
+    let (parent, loc) = (f.param(0), f.param(1));
+    let w = widget(&mut f, parent, INPUT, "ui_edit_class", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, (1, 0), loc);
+    let (h, zero, pad, win) = (load(&mut f, w, HWND), k(&mut f, 0), px(&mut f, EDIT_PADDING), window(&mut f));
+    send(&mut f, h, EM_SETLIMITTEXT, zero, zero); // 0: the maximum
+    let line = load(&mut f, win, LINE);
+    let height = bin(&mut f, BinOp::Add, line, pad);
+    f.push(Store(w, NAT_H, height));
+    first_focus(&mut f, h);
+    laid_out(f, w)
+}
+
+// ---- list box and drop-down ----
+
+/// rt_ui_listbox(parent, loc)
+fn rt_ui_listbox() -> Func {
+    let mut f = FnBuilder::new("rt_ui_listbox", 2);
+    let (parent, loc) = (f.param(0), f.param(1));
+    let style = WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT;
+    let w = widget(&mut f, parent, LISTBOX, "ui_listbox_class", style, WS_EX_CLIENTEDGE, (1, 1), loc);
+    laid_out(f, w)
+}
+
+/// rt_ui_dropdown(parent, items, loc): as high as Windows makes the closed box for the font.
+fn rt_ui_dropdown() -> Func {
+    let mut f = FnBuilder::new("rt_ui_dropdown", 3);
+    let (parent, items, loc) = (f.param(0), f.param(1), f.param(2));
+    let w = widget(&mut f, parent, DROPDOWN, "ui_combobox_class", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, (1, 0), loc);
+    let (h, size, c32) = (load(&mut f, w, HWND), k(&mut f, RECT_SIZE), k(&mut f, 32));
+    let r = call(&mut f, "rt_mem_alloc", vec![size]);
+    f.push(CallImport(None, USER32, "GetWindowRect", vec![h, r]));
+    let (left_top, right_bottom) = (load(&mut f, r, 0), load(&mut f, r, RECT_RIGHT));
+    f.push(Call(None, "rt_mem_free".into(), vec![r]));
+    let (top, bottom) = (bin(&mut f, BinOp::Shr, left_top, c32), bin(&mut f, BinOp::Shr, right_bottom, c32));
+    let height = bin(&mut f, BinOp::Sub, bottom, top);
+    let height = dword(&mut f, height);
+    f.push(Store(w, NAT_H, height));
+    f.push(Call(None, "rt_ui_drop_set_items".into(), vec![w, items, loc]));
+    laid_out(f, w)
+}
+
+/// rt_ui_list_set_items / rt_ui_drop_set_items(w, items, loc): copies of the strings; a drop-down selects item 0.
+fn rt_ui_set_items(name: &str, m: ListMsgs, drop: bool) -> Func {
+    let mut f = FnBuilder::new(name, 3);
+    let (w, items, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let (h, n, zero, one, sel) = (load(&mut f, w, HWND), load(&mut f, items, 16), k(&mut f, 0), k(&mut f, 1), k(&mut f, NO_SELECTION));
+    if !drop { send(&mut f, h, WM_SETREDRAW, zero, zero); }
+    send(&mut f, h, m.reset, zero, zero);
+    count_loop(&mut f, n, 1, |f, i| {
+        let a = elem_at(f, items, i);
+        let s = load(f, a, 0);
+        let t = call(f, "ui_wstr", vec![s, zero]);
+        send(f, h, m.add, zero, t);
+        f.push(Call(None, "rt_mem_free".into(), vec![t]));
+    });
+    f.push(Store(w, SEL, sel));
+    if drop {
+        when(&mut f, n, |f| {
+            send(f, h, m.set, zero, zero);
+            f.push(Store(w, SEL, zero));
+        });
+    } else {
+        send(&mut f, h, WM_SETREDRAW, one, zero);
+        f.push(CallImport(None, USER32, "InvalidateRect", vec![h, zero, one]));
+    }
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_list_selected / rt_ui_drop_selected(w, loc) -> int?
+fn rt_ui_selected(name: &str) -> Func {
+    let mut f = FnBuilder::new(name, 2);
+    let (w, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let sel = call(&mut f, "ui_selection", vec![w]);
+    let some = is(&mut f, Cond::Ne, sel, NO_SELECTION);
+    crate::runtime::ret_int_opt(&mut f, sel, some);
+    f.finish()
+}
+
+/// ui_selection(w) -> what the list box or drop-down has selected now, or NO_SELECTION (LB_ERR and CB_ERR, -1, as a
+/// DWORD).
+fn ui_selection() -> Func {
+    let mut f = FnBuilder::new("ui_selection", 1);
+    let w = f.param(0);
+    let (h, kind, zero) = (load(&mut f, w, HWND), load(&mut f, w, KIND), k(&mut f, 0));
+    let (list, lb, cb) = (is(&mut f, Cond::E, kind, LISTBOX), k(&mut f, LB.get), k(&mut f, CB.get));
+    let msg = pick(&mut f, list, lb, cb);
+    let r = user(&mut f, "SendMessageW", vec![h, msg, zero, zero]);
+    let r = dword(&mut f, r);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_ui_list_select / rt_ui_drop_select(w, i, loc)
+fn rt_ui_select(name: &str, m: ListMsgs) -> Func {
+    let mut f = FnBuilder::new(name, 3);
+    let (w, i, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let (h, zero) = (load(&mut f, w, HWND), k(&mut f, 0));
+    let n = send(&mut f, h, m.count, zero, zero);
+    let n = dword(&mut f, n);
+    let out = cmp(&mut f, Cond::Ae, i, n); // unsigned: a negative index is huge
+    panic_if(&mut f, out, "msg_bounds", loc);
+    f.push(Store(w, SEL, i));
+    send(&mut f, h, m.set, i, zero);
+    f.push(Ret(None));
+    f.finish()
+}
+
+// ---- handlers ----
+
+/// rt_ui_*(w, f, loc): f moves into slot `off`, replacing (and releasing) the previous handler.
+pub(super) fn set_handler(name: &str, off: i32) -> Func {
+    let mut f = FnBuilder::new(name, 3);
+    let (w, cb, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let old = load(&mut f, w, off);
+    f.push(Store(w, off, cb));
+    f.push(Call(None, "rt_dec".into(), vec![old]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_command(hwnd, note, h): notification `note` from control h. A click runs its handler at once; the others are
+/// posted (see the top). Unknown ones are ignored: codes mean different things in different classes.
+pub(super) fn ui_command() -> Func {
+    let mut f = FnBuilder::new("ui_command", 3);
+    let (hwnd, note, h) = (f.param(0), f.param(1), f.param(2));
+    let (idx, zero, app) = (k(&mut f, GWLP_USERDATA), k(&mut f, 0), k(&mut f, WM_APP));
+    let w = user(&mut f, "GetWindowLongPtrW", vec![h, idx]);
+    let early = is(&mut f, Cond::E, w, 0); // a control being created
+    ret_when(&mut f, early, None);
+    let kind = load(&mut f, w, KIND);
+    let test = |f: &mut FnBuilder, kinds: &[i64], code: i64| {
+        let any = f.vreg();
+        f.push(Copy(any, zero));
+        for &x in kinds {
+            let hit = is(f, Cond::E, kind, x);
+            f.push(Bin(BinOp::Or, any, any, hit));
+        }
+        let c = is(f, Cond::E, note, code);
+        bin(f, BinOp::And, any, c)
+    };
+    let clicked = test(&mut f, &[BUTTON, CHECKBOX], 0); // BN_CLICKED
+    when(&mut f, clicked, |f| {
+        let cb = load(f, w, HANDLER);
+        fire(f, cb, &[]);
+    });
+    let post = |f: &mut FnBuilder, c: V, what: i64| when(f, c, |f| {
+        let what = k(f, what);
+        f.push(CallImport(None, USER32, "PostMessageW", vec![hwnd, app, what, h]));
+    });
+    let typed = test(&mut f, &[INPUT], EN_CHANGE);
+    when(&mut f, typed, |f| {
+        let quiet = load(f, w, QUIET); // set_text: not the user
+        let user_did = is(f, Cond::E, quiet, 0);
+        post(f, user_did, CHANGED);
+    });
+    let chosen = test(&mut f, &[LISTBOX, DROPDOWN], 1); // LBN_SELCHANGE, CBN_SELCHANGE
+    post(&mut f, chosen, CHANGED);
+    let opened = test(&mut f, &[LISTBOX], 2); // LBN_DBLCLK
+    post(&mut f, opened, OPENED);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_notified(what, h): a posted notification of control h. Windows also reports a click on the selected item: only a
+/// new selection counts. A double click below the last item opens nothing when nothing is selected.
+pub(super) fn ui_notified() -> Func {
+    let mut f = FnBuilder::new("ui_notified", 2);
+    let (what, h, idx) = (f.param(0), f.param(1), k(&mut f, GWLP_USERDATA));
+    let w = user(&mut f, "GetWindowLongPtrW", vec![h, idx]);
+    let kind = load(&mut f, w, KIND);
+    let input = is(&mut f, Cond::E, kind, INPUT);
+    let (typed, list) = (f.block(), f.block());
+    f.push(Branch(input, typed, list));
+    f.switch_to(typed);
+    let cb = load(&mut f, w, HANDLER);
+    fire(&mut f, cb, &[]);
+    f.push(Ret(None));
+    f.switch_to(list);
+    let (sel, old) = (call(&mut f, "ui_selection", vec![w]), load(&mut f, w, SEL));
+    let opened = is(&mut f, Cond::E, what, OPENED);
+    let some = is(&mut f, Cond::Ne, sel, NO_SELECTION);
+    let open = bin(&mut f, BinOp::And, opened, some);
+    when(&mut f, open, |f| {
+        let cb = load(f, w, HANDLER2);
+        fire(f, cb, &[]);
+    });
+    ret_when(&mut f, opened, None);
+    let same = cmp(&mut f, Cond::E, sel, old);
+    ret_when(&mut f, same, None);
+    f.push(Store(w, SEL, sel));
+    let cb = load(&mut f, w, HANDLER);
+    fire(&mut f, cb, &[]);
+    f.push(Ret(None));
+    f.finish()
+}
+
+// ---- menus and timers: their handlers are in the window's CALLS list, FIRST_ID + index is the id Windows gives back ----
+
+/// Appends cb (moves in) to the window's CALLS -> its id.
+fn new_call(f: &mut FnBuilder, cb: V) -> V {
+    let win = window(f);
+    let (calls, first) = (load(f, win, CALLS), k(f, FIRST_ID));
+    let n = load(f, calls, 16);
+    f.push(Call(None, "rt_list_push".into(), vec![calls, cb]));
+    bin(f, BinOp::Add, n, first)
+}
+
+/// ui_call(id): runs the handler of a menu item or timer. While it runs it is out of the list, so a timer whose handler
+/// shows a message box is not called again until that returns. The list is held: closing the window releases it.
+pub(super) fn ui_call() -> Func {
+    let mut f = FnBuilder::new("ui_call", 1);
+    let (id, first, win, zero) = (f.param(0), k(&mut f, FIRST_ID), window(&mut f), k(&mut f, 0));
+    let (i, calls) = (bin(&mut f, BinOp::Sub, id, first), load(&mut f, win, CALLS));
+    let n = load(&mut f, calls, 16);
+    let none = cmp(&mut f, Cond::Ae, i, n); // unsigned: IDOK and IDCANCEL are below FIRST_ID
+    ret_when(&mut f, none, None);
+    let a = elem_at(&mut f, calls, i);
+    let cb = load(&mut f, a, 0);
+    let running = is(&mut f, Cond::E, cb, 0);
+    ret_when(&mut f, running, None);
+    f.push(Store(a, 0, zero));
+    f.push(Call(None, "rt_inc".into(), vec![calls]));
+    let code = load(&mut f, cb, 16);
+    f.push(CallInd(None, code, vec![cb]));
+    let a = elem_at(&mut f, calls, i); // the handler may have made the list longer
+    f.push(Store(a, 0, cb));
+    f.push(Call(None, "rt_dec".into(), vec![calls]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_every(win, ms, f, loc). Windows itself rounds up to about 10 ms and never queues more than one WM_TIMER.
+fn rt_ui_every() -> Func {
+    let mut f = FnBuilder::new("rt_ui_every", 4);
+    let (win, ms, cb, loc) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    f.push(Call(None, "ui_check_open".into(), vec![win, loc]));
+    let short = is(&mut f, Cond::L, ms, 1);
+    panic_if(&mut f, short, "msg_ui_timer", loc);
+    let (max, zero, hwnd) = (k(&mut f, 0x7fff_ffff), k(&mut f, 0), load(&mut f, win, HWND)); // USER_TIMER_MAXIMUM
+    let long = cmp(&mut f, Cond::G, ms, max);
+    let ms = pick(&mut f, long, max, ms);
+    let id = new_call(&mut f, cb);
+    f.push(CallImport(None, USER32, "SetTimer", vec![hwnd, id, ms, zero]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_menu(win, title, loc) -> menu: a new entry in the menu bar, which the first one makes (WM_SIZE then lays the
+/// widgets out in the smaller client area). The menus are destroyed with the window.
+fn rt_ui_menu() -> Func {
+    let mut f = FnBuilder::new("rt_ui_menu", 3);
+    let (win, title, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![win, loc]));
+    let (hwnd, bar, popup) = (load(&mut f, win, HWND), load(&mut f, win, MENU_BAR), user(&mut f, "CreatePopupMenu", vec![]));
+    let first = is(&mut f, Cond::E, bar, 0);
+    when(&mut f, first, |f| {
+        f.push(CallImport(Some(bar), USER32, "CreateMenu", vec![]));
+        f.push(Store(win, MENU_BAR, bar));
+    });
+    let (t, flags) = (amp_wide(&mut f, title), k(&mut f, 0x10)); // MF_POPUP
+    f.push(CallImport(None, USER32, "AppendMenuW", vec![bar, flags, popup, t]));
+    f.push(Call(None, "rt_mem_free".into(), vec![t]));
+    when(&mut f, first, |f| f.push(CallImport(None, USER32, "SetMenu", vec![hwnd, bar])));
+    f.push(CallImport(None, USER32, "DrawMenuBar", vec![hwnd]));
+    let (kind, zero) = (k(&mut f, MENU), k(&mut f, 0));
+    let m = call(&mut f, "ui_add", vec![win, kind, zero]);
+    f.push(Store(m, HMENU, popup));
+    f.push(Ret(Some(m)));
+    f.finish()
+}
+
+/// rt_ui_menu_item(menu, label, f, loc)
+fn rt_ui_menu_item() -> Func {
+    let mut f = FnBuilder::new("rt_ui_menu_item", 4);
+    let (m, label, cb, loc) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    f.push(Call(None, "ui_check_open".into(), vec![m, loc]));
+    let (popup, id, zero) = (load(&mut f, m, HMENU), new_call(&mut f, cb), k(&mut f, 0)); // MF_STRING
+    let t = amp_wide(&mut f, label);
+    f.push(CallImport(None, USER32, "AppendMenuW", vec![popup, zero, id, t]));
+    f.push(Call(None, "rt_mem_free".into(), vec![t]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_menu_separator(menu, loc)
+fn rt_ui_menu_separator() -> Func {
+    let mut f = FnBuilder::new("rt_ui_menu_separator", 2);
+    let (m, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![m, loc]));
+    let (popup, flags, zero) = (load(&mut f, m, HMENU), k(&mut f, 0x800), k(&mut f, 0)); // MF_SEPARATOR
+    f.push(CallImport(None, USER32, "AppendMenuW", vec![popup, flags, zero, zero]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+// ---- dialogs ----
+
+/// ui_dialog_owner() -> the window's HWND (0: none, or closed), called before any dialog: also gives the mouse back (a
+/// handler that runs while the button is down would leave the dialog unreachable) and drops a pending WM_QUIT.
+fn ui_dialog_owner() -> Func {
+    let mut f = FnBuilder::new("ui_dialog_owner", 0);
+    f.push(CallImport(None, USER32, "ReleaseCapture", vec![]));
+    f.push(Call(None, "ui_drop_quit".into(), vec![]));
+    let (win, owner) = (window(&mut f), f.vreg());
+    let zero = k(&mut f, 0);
+    f.push(Copy(owner, zero));
+    when(&mut f, win, |f| {
+        let (hwnd, closed) = (load(f, win, HWND), load(f, win, CLOSED));
+        let v = pick(f, closed, zero, hwnd);
+        f.push(Copy(owner, v));
+    });
+    f.push(Ret(Some(owner)));
+    f.finish()
+}
+
+/// rt_ui_alert(msg, loc): an OK box. rt_ui_ask(msg, loc) -> bool: a Yes/No box. Modal to the window while it is open.
+fn rt_ui_message(name: &str, flags: i64, answer: bool, threaded: bool) -> Func {
+    let mut f = FnBuilder::new(name, 2);
+    let (msg, loc) = (f.param(0), f.param(1));
+    main_thread_only(&mut f, threaded, loc);
+    let zero = k(&mut f, 0);
+    let t = call(&mut f, "ui_wstr", vec![msg, zero]);
+    let (owner, title, flags) = (call(&mut f, "ui_dialog_owner", vec![]), data(&mut f, "ui_alert_title"), k(&mut f, flags));
+    let r = user(&mut f, "MessageBoxW", vec![owner, t, title, flags]);
+    f.push(Call(None, "rt_mem_free".into(), vec![t]));
+    let r = dword(&mut f, r);
+    let yes = is(&mut f, Cond::E, r, 6); // IDYES
+    f.push(Ret(answer.then_some(yes)));
+    f.finish()
+}
+
+/// rt_ui_open_file(loc) / rt_ui_save_file(name, loc) -> str?: the chosen path, none when cancelled.
+/// The current directory is put back (OFN_NOCHANGEDIR does not work for the open dialog). A proposed name Windows does
+/// not allow makes the dialog fail at once: it is shown again without one.
+fn rt_ui_file(name: &str, save: bool, threaded: bool) -> Func {
+    let mut f = FnBuilder::new(name, 1 + save as u32);
+    let loc = f.param(save as u32);
+    main_thread_only(&mut f, threaded, loc);
+    let (zero, units, size) = (k(&mut f, 0), k(&mut f, PATH_UNITS), k(&mut f, 2 * PATH_UNITS));
+    let (path, dir) = (call(&mut f, "rt_mem_alloc", vec![size]), call(&mut f, "rt_mem_alloc", vec![size]));
+    if save {
+        let name = f.param(0);
+        let t = call(&mut f, "ui_wstr", vec![name, zero]);
+        f.push(CallImport(None, "kernel32.dll", "lstrcpynW", vec![path, t, units]));
+        f.push(Call(None, "rt_mem_free".into(), vec![t]));
+    }
+    f.push(CallImport(None, "kernel32.dll", "GetCurrentDirectoryW", vec![units, dir]));
+    let (ofn_size, owner) = (k(&mut f, OFN_SIZE), call(&mut f, "ui_dialog_owner", vec![]));
+    let ofn = call(&mut f, "rt_mem_alloc", vec![ofn_size]);
+    f.push(Store(ofn, 0, ofn_size)); // lStructSize
+    f.push(Store(ofn, OFN_OWNER, owner));
+    f.push(Store(ofn, OFN_FILE, path));
+    f.push(Store32(ofn, OFN_MAX_FILE, units));
+    // OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT or OFN_FILEMUSTEXIST
+    let flags = k(&mut f, 0x8_080c | if save { 0x2 } else { 0x1000 });
+    f.push(Store32(ofn, OFN_FLAGS, flags));
+    let sym = if save { "GetSaveFileNameW" } else { "GetOpenFileNameW" };
+    let ok = f.vreg();
+    f.push(CallImport(Some(ok), COMDLG32, sym, vec![ofn]));
+    if save {
+        let r = dword(&mut f, ok);
+        let failed = is(&mut f, Cond::E, r, 0);
+        when(&mut f, failed, |f| {
+            let e = f.vreg();
+            f.push(CallImport(Some(e), COMDLG32, "CommDlgExtendedError", vec![])); // 0: cancelled
+            let e = dword(f, e);
+            let bad_name = is(f, Cond::E, e, 0x3002); // FNERR_INVALIDFILENAME
+            when(f, bad_name, |f| {
+                f.push(Store(path, 0, zero));
+                f.push(CallImport(Some(ok), COMDLG32, sym, vec![ofn]));
+            });
+        });
+    }
+    let ok = dword(&mut f, ok);
+    f.push(CallImport(None, "kernel32.dll", "SetCurrentDirectoryW", vec![dir]));
+    let (r, none) = (f.vreg(), data(&mut f, "opt_none"));
+    f.push(Copy(r, none));
+    when(&mut f, ok, |f| {
+        let n = f.vreg();
+        f.push(CallImport(Some(n), "kernel32.dll", "lstrlenW", vec![path]));
+        let n = dword(f, n);
+        let s = call(f, "ui_utf8", vec![path, n]);
+        let some = crate::fs::result(f, 1, s);
+        f.push(Copy(r, some));
+    });
+    for p in [path, dir, ofn] { f.push(Call(None, "rt_mem_free".into(), vec![p])); }
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+// ---- mouse and keyboard ----
+
+/// ui_mouse(cv, msg, wparam, lparam): WM_MOUSEMOVE, WM_LBUTTONDOWN or WM_LBUTTONUP on a canvas. The mouse is captured
+/// while the button is down, so on_drag also gets places outside. Windows sends moves without a movement: ignored.
+fn ui_mouse() -> Func {
+    let mut f = FnBuilder::new("ui_mouse", 4);
+    let (cv, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    let (h, place, one, c16) = (load(&mut f, cv, HWND), dword(&mut f, lp), k(&mut f, 1), k(&mut f, 16));
+    let (dpi, c96, low, sign) = (call(&mut f, "ui_canvas_dpi", vec![cv]), k(&mut f, 96), k(&mut f, 0xffff), k(&mut f, 0x8000));
+    let y = bin(&mut f, BinOp::Shr, place, c16);
+    let at = [place, y].map(|v| {
+        let v = bin(&mut f, BinOp::And, v, low); // a signed 16-bit number
+        let v = bin(&mut f, BinOp::Xor, v, sign);
+        let v = bin(&mut f, BinOp::Sub, v, sign);
+        call(&mut f, "ui_scale", vec![v, c96, dpi])
+    });
+    let (down, moving) = (is(&mut f, Cond::E, msg, WM_LBUTTONDOWN), is(&mut f, Cond::E, msg, WM_MOUSEMOVE));
+    let (pressed, moved, not_down, released) = (f.block(), f.block(), f.block(), f.block());
+    f.push(Branch(down, pressed, not_down));
+    f.switch_to(pressed);
+    f.push(CallImport(None, USER32, "SetCapture", vec![h]));
+    f.push(Store(cv, POINT, place));
+    let cb = load(&mut f, cv, HANDLER2);
+    fire(&mut f, cb, &at);
+    f.push(Ret(None));
+    f.switch_to(not_down);
+    let capture = user(&mut f, "GetCapture", vec![]);
+    let other = cmp(&mut f, Cond::Ne, capture, h);
+    ret_when(&mut f, other, None);
+    f.push(Branch(moving, moved, released));
+    f.switch_to(moved);
+    let (held, old) = (bin(&mut f, BinOp::And, wp, one), load(&mut f, cv, POINT)); // MK_LBUTTON
+    let new = cmp(&mut f, Cond::Ne, old, place);
+    let drag = bin(&mut f, BinOp::And, held, new);
+    when(&mut f, drag, |f| {
+        f.push(Store(cv, POINT, place));
+        let cb = load(f, cv, HANDLER3);
+        fire(f, cb, &at);
+    });
+    f.push(Ret(None));
+    f.switch_to(released);
+    f.push(CallImport(None, USER32, "ReleaseCapture", vec![]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// The names on_key gets, in the groups ui_key tells apart; the text after `=` is the key code (VK_*).
+const EVERYWHERE: &[(&str, u8)] = &[("Escape", 0x1b), ("F1", 0x70), ("F2", 0x71), ("F3", 0x72), ("F4", 0x73), ("F5", 0x74), ("F6", 0x75),
+    ("F7", 0x76), ("F8", 0x77), ("F9", 0x78), ("F10", 0x79), ("F11", 0x7a), ("F12", 0x7b)];
+const NOT_IN_TEXT: &[(&str, u8)] = &[("Left", 0x25), ("Up", 0x26), ("Right", 0x27), ("Down", 0x28), ("Home", 0x24), ("End", 0x23),
+    ("PageUp", 0x21), ("PageDown", 0x22), ("Enter", 0x0d), ("Backspace", 0x08), ("Delete", 0x2e)];
+/// Then the digits and letters, which only have a name with Ctrl.
+const WITH_CTRL: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+/// Bytes from one name (an immortal str object) to the next.
+const NAME_STRIDE: i64 = 40;
+
+/// `ui_key_names`: the str objects. `ui_key_index`: for each key code its place there + 1, or 0.
+fn key_tables() -> (Vec<u8>, Vec<u8>) {
+    let letters: Vec<(String, u8)> = WITH_CTRL.bytes().map(|b| ((b as char).to_string(), b)).collect();
+    let all = EVERYWHERE.iter().chain(NOT_IN_TEXT).map(|&(n, vk)| (n, vk)).chain(letters.iter().map(|(n, vk)| (n.as_str(), *vk)));
+    let (mut names, mut index) = (vec![], vec![0u8; 256]);
+    for (i, (name, vk)) in all.enumerate() {
+        index[vk as usize] = i as u8 + 1;
+        names.extend(str_object(name));
+        names.resize((i + 1) * NAME_STRIDE as usize, 0);
+    }
+    (names, index)
+}
+
+/// An immortal str (rc -1, no drop function).
+fn str_object(s: &str) -> Vec<u8> {
+    [&(-1i64).to_le_bytes()[..], &[0; 8], &(s.len() as i64).to_le_bytes(), s.as_bytes()].concat()
+}
+
+/// ui_key(win, msg) -> 1 when the message of the loop was a key that is used up here (Tab, Enter on a button or input,
+/// Ctrl+A in a text, and what on_key gets), 0 to go on with it.
+/// on_key: characters come from WM_CHAR, so the keyboard layout, dead keys and AltGr (Ctrl+Alt) are Windows' work; keys
+/// with a name from WM_KEYDOWN. Keys for a text go to it, except the ones of EVERYWHERE and Ctrl with a letter that is
+/// not one of its own. A list and a drop-down also use the keys themselves.
+fn ui_key() -> Func {
+    let mut f = FnBuilder::new("ui_key", 2);
+    let (win, msg) = (f.param(0), f.param(1));
+    let (zero, one, m, idx) = (k(&mut f, 0), k(&mut f, 1), f.vreg(), k(&mut f, GWLP_USERDATA));
+    f.push(Load32(m, msg, MSG_MESSAGE));
+    let (down, sys, chr) = (is(&mut f, Cond::E, m, WM_KEYDOWN), is(&mut f, Cond::E, m, WM_SYSKEYDOWN), is(&mut f, Cond::E, m, WM_CHAR));
+    let any = bin(&mut f, BinOp::Or, down, sys);
+    let any = bin(&mut f, BinOp::Or, any, chr);
+    let other = is(&mut f, Cond::E, any, 0);
+    ret_when(&mut f, other, Some(zero));
+    // the widget with the focus, 0 for the window itself
+    let (h, top, wp, lp) = (load(&mut f, msg, 0), load(&mut f, win, HWND), load(&mut f, msg, MSG_WPARAM), load(&mut f, msg, MSG_LPARAM));
+    let (w, kind) = (f.vreg(), f.vreg());
+    f.push(Copy(w, zero));
+    f.push(Copy(kind, zero));
+    let child = cmp(&mut f, Cond::Ne, h, top);
+    when(&mut f, child, |f| f.push(CallImport(Some(w), USER32, "GetWindowLongPtrW", vec![h, idx])));
+    when(&mut f, w, |f| f.push(Load(kind, w, KIND)));
+    let one_of = |f: &mut FnBuilder, v: V, xs: &[i64]| {
+        let r = f.vreg();
+        f.push(Copy(r, zero));
+        for &x in xs {
+            let hit = is(f, Cond::E, v, x);
+            f.push(Bin(BinOp::Or, r, r, hit));
+        }
+        r
+    };
+    let (text, button, lists) = (one_of(&mut f, kind, &[TEXTBOX, INPUT]), one_of(&mut f, kind, &[BUTTON, CHECKBOX]), one_of(&mut f, kind, &[LISTBOX, DROPDOWN]));
+    let key_down = |f: &mut FnBuilder, vk: i64| {
+        let (vk, high) = (k(f, vk), k(f, 0x8000));
+        let s = user(f, "GetKeyState", vec![vk]); // a SHORT
+        let s = bin(f, BinOp::And, s, high);
+        cmp(f, Cond::Ne, s, zero)
+    };
+
+    let tab = is(&mut f, Cond::E, wp, 9);
+    let tab = bin(&mut f, BinOp::And, tab, down);
+    let (moves, no_tab) = (f.block(), f.block());
+    f.push(Branch(tab, moves, no_tab));
+    f.switch_to(moves);
+    let (from, back) = (pick(&mut f, child, h, zero), key_down(&mut f, 0x10)); // VK_SHIFT
+    let to = user(&mut f, "GetNextDlgTabItem", vec![top, from, back]);
+    let show = k(&mut f, 0x1_0002); // UIS_CLEAR, UISF_HIDEFOCUS: draw focus rectangles from now on
+    send(&mut f, top, WM_CHANGEUISTATE, show, zero);
+    when(&mut f, to, |f| {
+        f.push(CallImport(None, USER32, "SetFocus", vec![to]));
+        let w = user(f, "GetWindowLongPtrW", vec![to, idx]);
+        let kind = load(f, w, KIND);
+        let input = is(f, Cond::E, kind, INPUT);
+        let all = k(f, -1);
+        when(f, input, |f| { send(f, to, EM_SETSEL, zero, all); });
+    });
+    f.push(Ret(Some(one)));
+    f.switch_to(no_tab);
+
+    // an open drop-down list has the keyboard for itself (Enter and Escape close it)
+    let drop = is(&mut f, Cond::E, kind, DROPDOWN);
+    let open = f.vreg();
+    f.push(Copy(open, zero));
+    when(&mut f, drop, |f| {
+        let r = send(f, h, CB_GETDROPPEDSTATE, zero, zero);
+        let r = dword(f, r);
+        f.push(Copy(open, r));
+    });
+    ret_when(&mut f, open, Some(zero));
+    let cb = load(&mut f, win, ON_KEY);
+    let no_cb = is(&mut f, Cond::E, cb, 0);
+    // after a handler: used up, except in a list, which also wants it, unless the window is gone
+    let finish = |f: &mut FnBuilder| {
+        let closed = load(f, win, CLOSED);
+        ret_when(f, closed, Some(one));
+        let used = is(f, Cond::E, lists, 0);
+        f.push(Ret(Some(used)));
+    };
+
+    let (character, named) = (f.block(), f.block());
+    f.push(Branch(chr, character, named));
+    f.switch_to(character);
+    let low16 = k(&mut f, 0xffff);
+    let c = bin(&mut f, BinOp::And, wp, low16);
+    let (control, delete, space) = (is(&mut f, Cond::L, c, 0x20), is(&mut f, Cond::E, c, 0x7f), is(&mut f, Cond::E, c, 0x20));
+    let press = bin(&mut f, BinOp::And, space, button); // Space presses the button when it goes up
+    let skip = [text, no_cb, control, delete].into_iter().fold(press, |a, b| bin(&mut f, BinOp::Or, a, b));
+    ret_when(&mut f, skip, Some(zero));
+    let (mask, high) = (k(&mut f, 0xfc00), data(&mut f, "ui_high_surrogate"));
+    let half = bin(&mut f, BinOp::And, c, mask);
+    let first_half = is(&mut f, Cond::E, half, 0xd800);
+    let (keep, whole) = (f.block(), f.block());
+    f.push(Branch(first_half, keep, whole));
+    f.switch_to(keep);
+    f.push(Store(high, 0, c));
+    f.push(Ret(Some(one)));
+    f.switch_to(whole);
+    let (second_half, eight, c16) = (is(&mut f, Cond::E, half, 0xdc00), k(&mut f, 8), k(&mut f, 16));
+    let (units, n) = (f.vreg(), bin(&mut f, BinOp::Add, second_half, one));
+    f.push(Copy(units, c));
+    when(&mut f, second_half, |f| {
+        let first = load(f, high, 0);
+        let second = bin(f, BinOp::Shl, c, c16);
+        f.push(Bin(BinOp::Or, units, first, second));
+    });
+    let buf = call(&mut f, "rt_mem_alloc", vec![eight]);
+    f.push(Store(buf, 0, units));
+    let s = call(&mut f, "ui_utf8", vec![buf, n]);
+    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    fire(&mut f, cb, &[s]);
+    finish(&mut f);
+
+    f.switch_to(named);
+    let (f10, c29) = (is(&mut f, Cond::E, wp, 0x79), k(&mut f, 29)); // F10 comes as a system key; bit 29: Alt is down
+    let alt = bin(&mut f, BinOp::Shr, lp, c29);
+    let alt = bin(&mut f, BinOp::And, alt, one);
+    let not_f10 = bin(&mut f, BinOp::Xor, f10, one);
+    let with_alt = bin(&mut f, BinOp::Or, alt, not_f10);
+    let system = bin(&mut f, BinOp::And, sys, with_alt);
+    ret_when(&mut f, system, Some(zero));
+    let enter = is(&mut f, Cond::E, wp, 0x0d);
+    let on = |f: &mut FnBuilder, kind_is: i64| { let hit = is(f, Cond::E, kind, kind_is); bin(f, BinOp::And, enter, hit) };
+    let (press, go, open) = (on(&mut f, BUTTON), on(&mut f, INPUT), on(&mut f, LISTBOX));
+    let (pressed, not_pressed) = (f.block(), f.block());
+    f.push(Branch(press, pressed, not_pressed));
+    f.switch_to(pressed);
+    let c30 = k(&mut f, 30); // bit 30: a repeat of a key held down
+    let repeat = bin(&mut f, BinOp::Shr, lp, c30);
+    let repeat = bin(&mut f, BinOp::And, repeat, one);
+    ret_when(&mut f, repeat, Some(one));
+    f.push(Call(None, "rt_ui_click".into(), vec![w, zero]));
+    f.push(Ret(Some(one)));
+    f.switch_to(not_pressed);
+    let (entered, not_entered) = (f.block(), f.block());
+    f.push(Branch(go, entered, not_entered));
+    f.switch_to(entered);
+    let enter_cb = load(&mut f, w, HANDLER2);
+    fire(&mut f, enter_cb, &[]);
+    f.push(Ret(Some(one))); // never to the edit, which would beep
+    f.switch_to(not_entered);
+    when(&mut f, open, |f| {
+        let (app, opened) = (k(f, WM_APP), k(f, OPENED));
+        f.push(CallImport(None, USER32, "PostMessageW", vec![top, app, opened, h]));
+    });
+    let (ctrl, alt) = (key_down(&mut f, 0x11), key_down(&mut f, 0x12)); // VK_CONTROL, VK_MENU
+    let not_alt = bin(&mut f, BinOp::Xor, alt, one);
+    let ctrl = bin(&mut f, BinOp::And, ctrl, not_alt); // both: AltGr
+    let own = one_of(&mut f, wp, &[b'C' as i64, b'V' as i64, b'X' as i64, b'A' as i64, b'Z' as i64]);
+    let select_all = is(&mut f, Cond::E, wp, b'A' as i64);
+    let select_all = bin(&mut f, BinOp::And, select_all, text);
+    let select_all = bin(&mut f, BinOp::And, select_all, ctrl);
+    let (selects, no_select) = (f.block(), f.block());
+    f.push(Branch(select_all, selects, no_select));
+    f.switch_to(selects); // a multi-line edit does not know Ctrl+A itself
+    let all = k(&mut f, -1);
+    send(&mut f, h, EM_SETSEL, zero, all);
+    f.push(Ret(Some(one)));
+    f.switch_to(no_select);
+    // Escape never reaches an edit: one that has been part of a dialog answers it by closing its parent
+    let escape = is(&mut f, Cond::E, wp, 0x1b);
+    let dropped = bin(&mut f, BinOp::And, escape, text);
+    ret_when(&mut f, no_cb, Some(dropped));
+    let (table, c255, i) = (data(&mut f, "ui_key_index"), k(&mut f, 255), f.vreg());
+    let vk = bin(&mut f, BinOp::And, wp, c255);
+    let at = bin(&mut f, BinOp::Add, table, vk);
+    f.push(Load8(i, at, 0));
+    let unnamed = is(&mut f, Cond::E, i, 0);
+    let (anywhere, letter) = (is(&mut f, Cond::Le, i, EVERYWHERE.len() as i64), is(&mut f, Cond::G, i, (EVERYWHERE.len() + NOT_IN_TEXT.len()) as i64));
+    let no_ctrl = bin(&mut f, BinOp::Xor, ctrl, one);
+    let plain_letter = bin(&mut f, BinOp::And, letter, no_ctrl); // comes again as WM_CHAR
+    let not_letter = bin(&mut f, BinOp::Xor, letter, one);
+    let texts_own = bin(&mut f, BinOp::Or, own, not_letter);
+    let not_anywhere = bin(&mut f, BinOp::Xor, anywhere, one);
+    let texts_own = bin(&mut f, BinOp::And, texts_own, not_anywhere);
+    let texts_own = bin(&mut f, BinOp::And, texts_own, text);
+    let skip = bin(&mut f, BinOp::Or, unnamed, plain_letter);
+    let skip = bin(&mut f, BinOp::Or, skip, texts_own);
+    ret_when(&mut f, skip, Some(zero));
+    let (names, stride) = (data(&mut f, "ui_key_names"), k(&mut f, NAME_STRIDE));
+    let i = bin(&mut f, BinOp::Sub, i, one);
+    let off = bin(&mut f, BinOp::Mul, i, stride);
+    let name = bin(&mut f, BinOp::Add, names, off);
+    when(&mut f, ctrl, |f| {
+        let pre = data(f, "ui_key_ctrl");
+        f.push(Call(Some(name), "rt_str_concat".into(), vec![pre, name]));
+    });
+    fire(&mut f, cb, &[name]);
+    finish(&mut f);
+    f.finish()
+}
+
+// ---- circles ----
+
+/// rt_ui_circle / rt_ui_fill_circle(cv, x, y, r, loc): every point at most r from (x, y), nothing for a negative r.
+/// Ellipse draws inside its box, whose right and bottom edges are excluded, like Rectangle's.
+fn rt_ui_circle(name: &str, fill: bool) -> Func {
+    let mut f = FnBuilder::new(name, 5);
+    let (cv, x, y, r, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
+    let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let none = is(&mut f, Cond::L, r, 0);
+    ret_when(&mut f, none, None);
+    let (left, top) = (bin(&mut f, BinOp::Sub, x, r), bin(&mut f, BinOp::Sub, y, r));
+    let (right, bottom) = (bin(&mut f, BinOp::Add, x, r), bin(&mut f, BinOp::Add, y, r));
+    let p = to_px(&mut f, cv, &[left, top, right, bottom]);
+    let one = k(&mut f, 1);
+    let (right, bottom) = (bin(&mut f, BinOp::Add, p[2], one), bin(&mut f, BinOp::Add, p[3], one));
+    let brush = if fill { load(&mut f, cv, BRUSH) } else {
+        let hollow = k(&mut f, 5); // NULL_BRUSH
+        gdi(&mut f, "GetStockObject", vec![hollow])
+    };
+    let old = gdi(&mut f, "SelectObject", vec![dc, brush]);
+    f.push(CallImport(None, GDI32, "Ellipse", vec![dc, p[0], p[1], right, bottom]));
+    f.push(CallImport(None, GDI32, "SelectObject", vec![dc, old]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+pub(super) fn add_widgets(m: &mut Module, threaded: bool) {
+    m.funcs.extend([ui_px(), ui_measure(), ui_add(), ui_layout(), ui_widget(), ui_set_label(), ui_selection(), ui_command(), ui_notified(),
+        ui_call(), ui_dialog_owner(), ui_mouse(), ui_key(),
+        rt_ui_box("rt_ui_row", ROW), rt_ui_box("rt_ui_column", COLUMN),
+        rt_ui_labelled("rt_ui_label", LABEL, "ui_static_class", SS_LEFTNOWORDWRAP | SS_NOPREFIX),
+        rt_ui_labelled("rt_ui_button", BUTTON, "ui_button_class", WS_TABSTOP), // BS_PUSHBUTTON is 0
+        rt_ui_labelled("rt_ui_checkbox", CHECKBOX, "ui_button_class", WS_TABSTOP | BS_AUTOCHECKBOX),
+        rt_ui_relabel("rt_ui_label_set_text"), rt_ui_relabel("rt_ui_button_set_text"),
+        rt_ui_checked(), rt_ui_set_checked(), rt_ui_set_enabled(), rt_ui_input(), rt_ui_listbox(), rt_ui_dropdown(),
+        rt_ui_set_items("rt_ui_list_set_items", LB, false), rt_ui_set_items("rt_ui_drop_set_items", CB, true),
+        rt_ui_selected("rt_ui_list_selected"), rt_ui_selected("rt_ui_drop_selected"),
+        rt_ui_select("rt_ui_list_select", LB), rt_ui_select("rt_ui_drop_select", CB),
+        rt_ui_every(), rt_ui_menu(), rt_ui_menu_item(), rt_ui_menu_separator(),
+        rt_ui_message("rt_ui_alert", 0, false, threaded), rt_ui_message("rt_ui_ask", 4, true, threaded), // MB_OK, MB_YESNO
+        rt_ui_file("rt_ui_open_file", false, threaded), rt_ui_file("rt_ui_save_file", true, threaded),
+        rt_ui_circle("rt_ui_circle", false), rt_ui_circle("rt_ui_fill_circle", true)]);
+    m.funcs.extend([("rt_ui_on_click", HANDLER), ("rt_ui_input_on_change", HANDLER), ("rt_ui_input_on_enter", HANDLER2),
+        ("rt_ui_check_on_change", HANDLER), ("rt_ui_list_on_select", HANDLER), ("rt_ui_list_on_open", HANDLER2),
+        ("rt_ui_drop_on_select", HANDLER), ("rt_ui_canvas_on_click", HANDLER2), ("rt_ui_on_drag", HANDLER3),
+        ("rt_ui_on_key", ON_KEY)].map(|(name, off)| set_handler(name, off)));
+    m.rodata.push(("msg_ui_timer".into(), lp(b"timer needs at least 1 ms")));
+    for (n, s) in [("ui_static_class", "STATIC"), ("ui_listbox_class", "LISTBOX"), ("ui_combobox_class", "COMBOBOX")] {
+        m.rodata.push((n.into(), wide(s)));
+    }
+    let (names, index) = key_tables();
+    m.rodata.extend([("ui_key_names".into(), names), ("ui_key_index".into(), index), ("ui_key_ctrl".into(), str_object("Ctrl+"))]);
+    m.data.push(("ui_high_surrogate".into(), 8));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    /// commdlg.h, for x64
+    #[repr(C)]
+    struct OPENFILENAMEW { struct_size: u32, owner: usize, instance: usize, filter: usize, custom_filter: usize, max_cust_filter: u32,
+        filter_index: u32, file: usize, max_file: u32, file_title: usize, max_file_title: u32, initial_dir: usize, title: usize,
+        flags: u32, file_offset: u16, file_extension: u16, def_ext: usize, cust_data: isize, hook: usize, template_name: usize,
+        reserved: usize, reserved2: u32, flags_ex: u32 }
+
+    #[test]
+    fn openfilenamew_layout() {
+        type O = OPENFILENAMEW;
+        let offs = [offset_of!(O, owner), offset_of!(O, file), offset_of!(O, max_file), offset_of!(O, file_title), offset_of!(O, flags),
+            offset_of!(O, def_ext), offset_of!(O, flags_ex)];
+        assert_eq!((size_of::<O>(), offs), (152, [8, 48, 56, 64, 96, 104, 148]));
+        assert_eq!((OFN_SIZE as usize, offs[0], offs[1]), (size_of::<O>(), OFN_OWNER as usize, OFN_FILE as usize));
+        assert_eq!((offs[2], offs[4]), (OFN_MAX_FILE as usize, OFN_FLAGS as usize));
+    }
+
+    /// Every key code leads to its own name, a str object that is never freed.
+    #[test]
+    fn key_names() {
+        let (names, index) = key_tables();
+        let name = |vk: u8| {
+            let at = (index[vk as usize] as usize).checked_sub(1)? * NAME_STRIDE as usize;
+            assert_eq!(names[at..at + 16], [[0xff; 8], [0; 8]].concat());
+            let len = names[at + 16] as usize;
+            Some(String::from_utf8(names[at + 24..at + 24 + len].to_vec()).unwrap())
+        };
+        for (vk, want) in [(0x1b, "Escape"), (0x70, "F1"), (0x79, "F10"), (0x7b, "F12"), (0x25, "Left"), (0x2e, "Delete"), (0x22, "PageDown"), (b'0', "0"), (b'S', "S"), (b'Z', "Z")] {
+            assert_eq!(name(vk).as_deref(), Some(want));
+        }
+        assert_eq!((name(0x20), name(0x09), name(0x10)), (None, None, None)); // Space is a character, Tab and Shift nothing
+        assert_eq!(names.len(), index.iter().filter(|&&i| i > 0).count() * NAME_STRIDE as usize);
+    }
+
+    /// Measuring a text gives back what it takes from Windows: its device context, with the font it had.
+    #[test]
+    fn measuring_restores_the_context() {
+        let f = ui_measure();
+        let syms: Vec<&str> = f.blocks.iter().flatten().filter_map(|i| match i { CallImport(_, _, s, _) => Some(*s), _ => None }).collect();
+        assert_eq!(syms, ["GetDC", "SelectObject", "DrawTextW", "SelectObject", "ReleaseDC"]);
+    }
+}

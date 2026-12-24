@@ -1927,13 +1927,12 @@ mod pe_tests {
             let user32 = &pe.imports.iter().find(|(d, _)| d == "user32.dll").unwrap_or_else(|| panic!("{name}: no user32")).1;
             let window = ["RegisterClassExW", "CreateWindowExW", "AdjustWindowRectExForDpi", "SetWindowLongPtrW", "GetWindowLongPtrW",
                 "DefWindowProcW", "PostQuitMessage", "DestroyWindow", "MessageBoxW", "PeekMessageW", "GetDpiForWindow",
-                "SystemParametersInfoForDpi", "MoveWindow", "GetClientRect", "SetFocus", "GetFocus", "GetNextDlgTabItem"];
+                "SystemParametersInfoForDpi", "SetWindowPos", "GetClientRect", "SetFocus", "GetFocus", "DrawTextW", "ReleaseDC"];
             // copy.rus never calls run() and makes no widgets; text() and set_text where they are used
-            let run = ["ShowWindow", "GetMessageW", "IsDialogMessageW", "TranslateMessage", "DispatchMessageW", "SendMessageW"].into_iter().filter(|_| name != "copy.rus");
+            let run = ["ShowWindow", "GetMessageW", "GetNextDlgTabItem", "TranslateMessage", "DispatchMessageW", "SendMessageW"].into_iter().filter(|_| name != "copy.rus");
             let text = ["GetWindowTextLengthW", "GetWindowTextW"].into_iter().filter(|_| name != "copy.rus");
             let set_text = ["SetWindowTextW"].into_iter().filter(|_| !["copy.rus", "example.rus", "ui_closed.rus"].contains(&name));
-            let click = ["GetParent", "GetDlgCtrlID"].into_iter().filter(|_| ["notes.rus", "ui_click.rus", "ui_reentry.rus"].contains(&name));
-            for sym in window.into_iter().chain(run).chain(text).chain(set_text).chain(click) {
+            for sym in window.into_iter().chain(run).chain(text).chain(set_text) {
                 assert!(user32.iter().any(|(n, _)| n == sym), "{name} lacks {sym}: {user32:?}");
             }
             let gdi32 = &pe.imports.iter().find(|(d, _)| d == "gdi32.dll").unwrap_or_else(|| panic!("{name}: no gdi32")).1;
