@@ -63,9 +63,14 @@ fn compile(path: &Path) -> (i32, String) {
 }
 
 /// Compile and run `path` with `--leak-check`; returns (exit code, stdout, stderr).
-fn run_program(path: &Path) -> (i32, String, String) {
+/// `codegen` is the value of RUSTER_CODEGEN (see `codegen::Mode`): a program must behave the same in every mode.
+fn run_program(path: &Path, codegen: &str) -> (i32, String, String) {
     let out = unique_out(path);
-    let b = ruster(&["build", path.to_str().unwrap(), "-o", out.to_str().unwrap(), "--leak-check"]);
+    let b = Command::new(env!("CARGO_BIN_EXE_ruster"))
+        .args(["build", path.to_str().unwrap(), "-o", out.to_str().unwrap(), "--leak-check"])
+        .env("RUSTER_CODEGEN", codegen)
+        .output()
+        .unwrap();
     assert_eq!(b.status.code(), Some(0), "{}: {}", path.display(), String::from_utf8_lossy(&b.stderr));
     let stdin = path.with_extension("stdin");
     let r = exec_retry(&out, stdin.is_file().then_some(&stdin));
@@ -76,6 +81,8 @@ fn run_program(path: &Path) -> (i32, String, String) {
         String::from_utf8_lossy(&r.stderr).into_owned(),
     )
 }
+
+const MODES: [&str; 2] = ["", "slots"];
 
 fn rus_files(dir: &str) -> Vec<PathBuf> {
     let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(dir);
@@ -100,8 +107,8 @@ fn header(path: &Path, key: &str) -> Option<String> {
 /// Each `tests/programs/x.rus` must exit 0 with stdout equal to `x.expected` and no stderr (no leak report).
 #[test]
 fn programs() {
-    for p in rus_files("programs") {
-        let (code, out, err) = run_program(&p);
+    for (p, mode) in rus_files("programs").into_iter().flat_map(|p| MODES.map(|m| (p.clone(), m))) {
+        let (code, out, err) = run_program(&p, mode);
         let want = std::fs::read_to_string(p.with_extension("expected"))
             .unwrap_or_else(|_| panic!("{}: missing .expected file", p.display()));
         assert_eq!(code, 0, "{}: stderr {}", p.display(), err);
@@ -113,9 +120,9 @@ fn programs() {
 /// Each `tests/panics/x.rus` has `# panic: <msg>`; expects exit 101 and stderr containing it.
 #[test]
 fn panics() {
-    for p in rus_files("panics") {
+    for (p, mode) in rus_files("panics").into_iter().flat_map(|p| MODES.map(|m| (p.clone(), m))) {
         let want = header(&p, "panic").unwrap_or_else(|| panic!("{}: no # panic: header", p.display()));
-        let (code, _, err) = run_program(&p);
+        let (code, _, err) = run_program(&p, mode);
         assert_eq!(code, 101, "{}", p.display());
         assert!(err.contains(&want), "{}: stderr {:?} lacks {:?}", p.display(), err, want);
     }
@@ -323,7 +330,7 @@ mod ir_tests {
                     s.push(Const(nr, 60));
                     s.push(Syscall(r, vec![nr, r]));
                     s.push(Jump(0));
-                    let c = codegen::generate(&module(vec![w, dbl.finish(), g.finish(), s.finish()]));
+                    let c = codegen::generate(&module(vec![w, dbl.finish(), g.finish(), s.finish()]), codegen::Mode::Slots);
 
                     let mut a = Asm { code: c.code };
                     let stub = a.code.len();
@@ -1393,7 +1400,7 @@ mod pe_tests {
         s.push(CallImport(None, "kernel32.dll", "ExitProcess", vec![v]));
         s.push(Trap);
         let m = Module { funcs: vec![pad.finish(), s.finish()], rodata: vec![], rodata_funcs: vec![], data: vec![] };
-        let c = codegen::generate(&m);
+        let c = codegen::generate(&m, codegen::Mode::Opt);
         let bin = codegen::compile(&m, "_start", Target::Windows);
         let pe = parse(bin.clone());
         let names: Vec<&str> = pe.sections.iter().map(|s| s.name.as_str()).collect();
@@ -1438,6 +1445,7 @@ mod pe_tests {
         s.push(Const(z, 0));
         s.push(CallImport(None, "kernel32.dll", "WriteFile", vec![h, p, n, w, z]));
         s.push(AddrData(clo, "clo".into()));
+        s.push(Store(w, 0, clo)); // an address nobody reads would be dropped
         s.push(CallImport(None, "kernel32.dll", "ExitProcess", vec![z]));
         s.push(Trap);
         let m = Module {
@@ -1446,7 +1454,7 @@ mod pe_tests {
             rodata_funcs: vec![("clo".into(), 8, "f".into())],
             data: vec![("x".into(), 3), ("written".into(), 8)],
         };
-        let c = codegen::generate(&m);
+        let c = codegen::generate(&m, codegen::Mode::Opt);
         let bin = codegen::compile(&m, "_start", Target::Windows);
         let pe = parse(bin.clone());
         let names: Vec<&str> = pe.sections.iter().map(|s| s.name.as_str()).collect();
@@ -1535,7 +1543,7 @@ mod pe_tests {
             let sub = ins[at + 1].strip_prefix("sub    $0x").and_then(|y| y.strip_suffix(",%rsp")).unwrap_or_else(|| panic!("{x}: {}", ins[at + 1]));
             let sub = u64::from_str_radix(sub, 16).unwrap();
             assert!(sub % 16 == 0 && sub >= 32, "{x}: sub {sub}");
-            assert!(ins[at + 2..i].iter().all(|y| y.starts_with("mov ")), "{x}: {:?}", &ins[at + 2..i]);
+            assert!(ins[at + 2..i].iter().all(|y| y.starts_with("mov ") || y.starts_with("movabs ")), "{x}: {:?}", &ins[at + 2..i]);
             n += 1;
         }
         n
@@ -2549,7 +2557,7 @@ fn main():
 "#,
     )
     .unwrap();
-    let (code, out, err) = run_program(&src);
+    let (code, out, err) = run_program(&src, "");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(code, 0, "stderr: {err}");
     assert_eq!(err, "");
@@ -3205,7 +3213,7 @@ fn main():
     greet(User(name: "Ada"))
     greet(User(name: "Bob"))
 "#)]);
-    let r = run_program(&dir.join("main.rus"));
+    let r = run_program(&dir.join("main.rus"), "");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(r, (0, "hi\ntrue\n".into(), String::new()));
 }

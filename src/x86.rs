@@ -1,10 +1,30 @@
 //! Minimal x86-64 encoder. Memory operands are always `[base + disp32]`.
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Reg { Rax = 0, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11 }
+pub enum Reg { Rax = 0, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cond { O = 0, E = 4, Ne = 5, L = 0xC, Le = 0xE, G = 0xF, Ge = 0xD, A = 7, Ae = 3, B = 2, Be = 6, P = 0xA, Np = 0xB }
+
+impl Cond {
+    /// The opposite condition (an x86 condition code and its opposite differ in the lowest bit).
+    pub fn not(self) -> Cond {
+        use Cond::*;
+        match self {
+            O => unreachable!("no caller inverts an overflow check"),
+            E => Ne, Ne => E, L => Ge, Ge => L, Le => G, G => Le, A => Be, Be => A, Ae => B, B => Ae, P => Np, Np => P,
+        }
+    }
+    /// The condition that holds for `b ? a` when `self` holds for `a ? b`.
+    pub fn swap(self) -> Cond {
+        use Cond::*;
+        match self { L => G, G => L, Le => Ge, Ge => Le, A => B, B => A, Ae => Be, Be => Ae, c => c }
+    }
+}
+
+/// Two-operand instructions that share their encodings; the value is the opcode extension.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Alu { Add = 0, Or = 1, And = 4, Sub = 5, Xor = 6, Cmp = 7 }
 
 #[derive(Default)]
 pub struct Asm { pub code: Vec<u8> }
@@ -54,6 +74,11 @@ impl Asm {
         self.b(&[0x48 | (d >> 3), 0xB8 + (d & 7)]);
         self.b(&v.to_le_bytes());
     }
+    /// dst = zero-extended low 32 bits of src
+    pub fn mov32_rr(&mut self, dst: Reg, src: Reg) {
+        let (d, s) = (dst as u8, src as u8);
+        self.b(&[0x40 | (s >> 3) << 2 | d >> 3, 0x89, 0xC0 | (s & 7) << 3 | (d & 7)]);
+    }
     pub fn load(&mut self, dst: Reg, base: Reg, disp: i32) { self.mem(&[0x8B], dst as u8, base, disp) }
     pub fn store(&mut self, base: Reg, disp: i32, src: Reg) { self.mem(&[0x89], src as u8, base, disp) }
     pub fn load32(&mut self, dst: Reg, base: Reg, disp: i32) { self.mem32(&[0x8B], dst as u8, base, disp) }
@@ -72,6 +97,17 @@ impl Asm {
     pub fn and_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x21], src as u8, dst as u8) }
     pub fn or_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x09], src as u8, dst as u8) }
     pub fn xor_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x31], src as u8, dst as u8) }
+    pub fn alu_rr(&mut self, op: Alu, dst: Reg, src: Reg) { self.rr(&[(op as u8) << 3 | 1], src as u8, dst as u8) }
+    pub fn alu_rm(&mut self, op: Alu, dst: Reg, base: Reg, disp: i32) { self.mem(&[(op as u8) << 3 | 3], dst as u8, base, disp) }
+    pub fn alu_ri32(&mut self, op: Alu, dst: Reg, v: i32) { self.imm(op as u8, dst, v) }
+    pub fn imul_rm(&mut self, dst: Reg, base: Reg, disp: i32) { self.mem(&[0x0F, 0xAF], dst as u8, base, disp) }
+    /// dst = src * v
+    pub fn imul_rri32(&mut self, dst: Reg, src: Reg, v: i32) { self.rr(&[0x69], dst as u8, src as u8); self.b(&v.to_le_bytes()) }
+    pub fn shl_ri(&mut self, r: Reg, n: u8) { self.ext(0xC1, 4, r); self.code.push(n) }
+    pub fn shr_ri(&mut self, r: Reg, n: u8) { self.ext(0xC1, 5, r); self.code.push(n) }
+    pub fn store_i32(&mut self, base: Reg, disp: i32, v: i32) { self.mem(&[0xC7], 0, base, disp); self.b(&v.to_le_bytes()) }
+    pub fn store32_i32(&mut self, base: Reg, disp: i32, v: i32) { self.mem32(&[0xC7], 0, base, disp); self.b(&v.to_le_bytes()) }
+    pub fn store8_i8(&mut self, base: Reg, disp: i32, v: u8) { self.mem(&[0xC6], 0, base, disp); self.code.push(v) }
     pub fn shl_cl(&mut self, r: Reg) { self.ext(0xD3, 4, r) }
     pub fn shr_cl(&mut self, r: Reg) { self.ext(0xD3, 5, r) }
     pub fn cmp_rr(&mut self, a: Reg, b: Reg) { self.rr(&[0x39], b as u8, a as u8) }
@@ -176,6 +212,30 @@ mod tests {
         a.ud2();
         a.patch_rel32(at, a.code.len());
         assert_eq!(a.code, [0xe9, 2, 0, 0, 0, 0x0f, 0x0b]);
+    }
+
+    /// Each comment is what `objdump -d -Mintel` prints for the bytes.
+    #[test]
+    fn objdump_verified_optimizer_forms() {
+        let h = |v: &[u8]| v.to_vec();
+        assert_eq!(enc(|a| a.alu_rr(Alu::Xor, R12, Rsi)), h(&[0x49,0x31,0xf4])); // xor r12,rsi
+        assert_eq!(enc(|a| a.alu_rr(Alu::Add, Rbx, R15)), h(&[0x4c,0x01,0xfb])); // add rbx,r15
+        assert_eq!(enc(|a| a.alu_rm(Alu::Add, R13, Rbp, -16)), h(&[0x4c,0x03,0xad,0xf0,0xff,0xff,0xff])); // add r13,QWORD PTR [rbp-0x10]
+        assert_eq!(enc(|a| a.alu_rm(Alu::Cmp, Rax, Rbp, -8)), h(&[0x48,0x3b,0x85,0xf8,0xff,0xff,0xff])); // cmp rax,QWORD PTR [rbp-0x8]
+        assert_eq!(enc(|a| a.alu_rm(Alu::Sub, Rsi, R12, 8)), h(&[0x49,0x2b,0xb4,0x24,0x08,0x00,0x00,0x00])); // sub rsi,QWORD PTR [r12+0x8]
+        assert_eq!(enc(|a| a.alu_ri32(Alu::Cmp, R14, -5)), h(&[0x49,0x81,0xfe,0xfb,0xff,0xff,0xff])); // cmp r14,0xfffffffffffffffb
+        assert_eq!(enc(|a| a.alu_ri32(Alu::Or, Rbx, 256)), h(&[0x48,0x81,0xcb,0x00,0x01,0x00,0x00])); // or rbx,0x100
+        assert_eq!(enc(|a| a.imul_rm(R12, Rbp, -8)), h(&[0x4c,0x0f,0xaf,0xa5,0xf8,0xff,0xff,0xff])); // imul r12,QWORD PTR [rbp-0x8]
+        assert_eq!(enc(|a| a.imul_rri32(Rax, R13, 1000)), h(&[0x49,0x69,0xc5,0xe8,0x03,0x00,0x00])); // imul rax,r13,0x3e8
+        assert_eq!(enc(|a| a.imul_rri32(R9, Rcx, -7)), h(&[0x4c,0x69,0xc9,0xf9,0xff,0xff,0xff])); // imul r9,rcx,0xfffffffffffffff9
+        assert_eq!(enc(|a| a.shl_ri(R12, 3)), h(&[0x49,0xc1,0xe4,0x03])); // shl r12,0x3
+        assert_eq!(enc(|a| a.shr_ri(Rax, 63)), h(&[0x48,0xc1,0xe8,0x3f])); // shr rax,0x3f
+        assert_eq!(enc(|a| a.store_i32(R12, 8, -1)), h(&[0x49,0xc7,0x84,0x24,0x08,0x00,0x00,0x00,0xff,0xff,0xff,0xff])); // mov QWORD PTR [r12+0x8],0xffffffffffffffff
+        assert_eq!(enc(|a| a.store_i32(Rcx, 256, 5)), h(&[0x48,0xc7,0x81,0x00,0x01,0x00,0x00,0x05,0x00,0x00,0x00])); // mov QWORD PTR [rcx+0x100],0x5
+        assert_eq!(enc(|a| a.store32_i32(R13, 0, 1)), h(&[0x41,0xc7,0x85,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00])); // mov DWORD PTR [r13+0x0],0x1
+        assert_eq!(enc(|a| a.store32_i32(Rcx, 0, -1)), h(&[0xc7,0x81,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff])); // mov DWORD PTR [rcx+0x0],0xffffffff
+        assert_eq!(enc(|a| a.store8_i8(R15, 0, 200)), h(&[0x49,0xc6,0x87,0x00,0x00,0x00,0x00,0xc8])); // rex.WB mov BYTE PTR [r15+0x0],0xc8
+        assert_eq!(enc(|a| a.store8_i8(Rcx, 5, 10)), h(&[0x48,0xc6,0x81,0x05,0x00,0x00,0x00,0x0a])); // rex.W mov BYTE PTR [rcx+0x5],0xa
     }
 
     #[test]
