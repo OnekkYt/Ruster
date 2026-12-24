@@ -3046,3 +3046,29 @@ mod semantic_autofix {
         assert_eq!(r, Ok((0, "1\n".into(), String::new())));
     }
 }
+
+/// Keyword typos (parser) and name typos (checker) of one file and its module: printed in source order, and the
+/// program is the one without typos. A module without `use autofix` stays as it is.
+#[test]
+fn keyword_and_name_typos_together() {
+    let good = "use autofix\nuse ui\nuse shapes\n\nfn main():\n    let win = ui.window(\"t\", 200, 100)\n    let b = win.button(\"x\")\n    b.on_click(fn():\n        print(shapes.area(shapes.Shape.Square(side: 3)))\n    )\n    b.click()\n    win.close()\n";
+    let typo = "use autofix\nimport ui\nuse shaps\n\ndef main():\n    val win = ui.windw(\"t\", 200, 100)\n    let b = win.buton(\"x\")\n    b.on_clik(func():\n        println(shapes.aera(shapes.Shpe.Square(sied: 3)))\n    )\n    b.clikc()\n    wni.close()\n";
+    let module = "use autofix\nenum Shape:\n    Square(side: int)\n    Empty\nfn area(s: Shape) -> int:\n    match s:\n        Square(n): return n * n\n        Empty: return 0\n";
+    let module_typo = "use autofix\nenmu Shape:\n    Square(side: int)\n    Empty\nfn area(s: Shape) -> int:\n    match s:\n        Sqaure(n): ret n * n\n        Empty: return 0\n";
+    let (code, err, want) = build_files("mixed", &[("main.rus", good), ("shapes.rus", module)]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let (code, err, bin) = build_files("mixed", &[("main.rus", typo), ("shapes.rus", module_typo)]);
+    assert_eq!(code, 0, "{err}");
+    assert!(bin == want);
+    let words: Vec<&str> = err.lines().map(|l| l.split("fixed ").nth(1).unwrap()).collect();
+    assert_eq!(words, [
+        "'import' -> 'use'", "'shaps' -> 'shapes'", "'def' -> 'fn'", "'val' -> 'let'", "'ui.windw' -> 'ui.window'",
+        "'buton' -> 'button'", "'on_clik' -> 'on_click'", "'func' -> 'fn'", "'println' -> 'print'",
+        "'shapes.aera' -> 'shapes.area'", "'Shpe' -> 'Shape'", "'sied' -> 'side'", "'clikc' -> 'click'", "'wni' -> 'win'",
+        "'enmu' -> 'enum'", "'Sqaure' -> 'Square'", "'ret' -> 'return'",
+    ]);
+    let (code, err, _) = build_files("mixed", &[("main.rus", typo), ("shapes.rus", &module.replace("use autofix", "").replace("Square(n)", "Sqaure(n)"))]);
+    assert_eq!(code, 1);
+    assert!(err.contains("main.rus:6:5: fixed 'val' -> 'let'\n"), "{err}");
+    assert!(err.ends_with("shapes.rus:7:9: error: enum 'shapes.Shape' has no variant 'Sqaure' (did you mean 'Square'?)\n"), "{err}");
+}
