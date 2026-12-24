@@ -23,7 +23,13 @@ pub enum Target { Linux, Windows }
 /// How to compile the functions. Programs always get `Opt`; `Slots` (one instruction at a time, every vreg in memory)
 /// is what the tests compare it with. `RUSTER_CODEGEN=slots` in the environment selects it.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Mode { Opt, Slots }
+pub enum Mode {
+    Opt,
+    Slots,
+    /// `Opt`, and after each call the registers it may change hold garbage: a Linux callee that happens to leave them
+    /// alone must not hide a mistake that a Windows one would show. `RUSTER_CODEGEN=poison`.
+    Poison,
+}
 
 /// Machine code before layout. Calls between functions are resolved; `data`, `imports`, and `sysv_imports` are the
 /// rip-relative disp32 sites still awaiting the address of a rodata/data symbol or of the IAT/GOT slot of (lib, symbol).
@@ -63,7 +69,7 @@ pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> { compile_ima
 
 /// `gui`: on Windows, a GUI image (subsystem 2 and the manifest); on Linux, a dynamic ELF for programs that use `ui`.
 pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<u8> {
-    let mode = match std::env::var("RUSTER_CODEGEN").as_deref() { Ok("slots") => Mode::Slots, _ => Mode::Opt };
+    let mode = match std::env::var("RUSTER_CODEGEN").as_deref() { Ok("slots") => Mode::Slots, Ok("poison") => Mode::Poison, _ => Mode::Opt };
     let Code { code, func_off, data, imports, mut sysv_imports } = generate(m, mode);
     let mut a = Asm { code };
     let main_off = *func_off.get(entry).unwrap_or_else(|| panic!("unknown entry function `{entry}`"));
@@ -188,8 +194,8 @@ fn emit_func(a: &mut Asm, f: &crate::ir::Func, fx: &mut Fixups, mode: Mode) {
         let mut insts = p.f.blocks[b as usize].iter().peekable();
         while let Some(inst) = insts.next() {
             // A comparison only the next branch reads becomes one compare and jump.
-            if let (Mode::Opt, Some(d), Some(&&Inst::Branch(c, t, el))) = (mode, inst.def(), insts.peek()) {
-                if d == c && p.uses[d as usize] == 1 && e.compare_branch(inst, t, el) {
+            if let (Some(d), Some(&&Inst::Branch(c, t, el))) = (inst.def(), insts.peek()) {
+                if mode != Mode::Slots && d == c && p.uses[d as usize] == 1 && e.compare_branch(inst, t, el) {
                     insts.next();
                     continue;
                 }
@@ -226,6 +232,7 @@ impl Emit<'_> {
     fn ld(&mut self, r: Reg, v: V) {
         match self.loc(v) {
             Loc::Slot(n) => self.a.load(r, Rbp, n),
+            Loc::Reg(s) => if s != r { self.a.mov_rr(r, s) },
             Loc::Imm(k) => self.a.mov_ri(r, k),
             Loc::None => unreachable!("v{v} is read but has no place (compiler bug)"),
         }
@@ -234,18 +241,30 @@ impl Emit<'_> {
     fn st(&mut self, v: V, r: Reg) {
         match self.loc(v) {
             Loc::Slot(n) => self.a.store(Rbp, n, r),
+            Loc::Reg(d) => if d != r { self.a.mov_rr(d, r) },
             Loc::None => {}
             Loc::Imm(_) => unreachable!("v{v} is a constant but is written (compiler bug)"),
         }
     }
 
     /// The register that holds `v`: its own, or `scratch` after loading it there.
-    fn reg(&mut self, v: V, scratch: Reg) -> Reg { self.ld(scratch, v); scratch }
+    fn reg(&mut self, v: V, scratch: Reg) -> Reg {
+        if let Loc::Reg(r) = self.loc(v) { return r }
+        self.ld(scratch, v);
+        scratch
+    }
+
+    /// Where to compute `d`: its own register, or rax for `st` to store. The operands may live in that register too,
+    /// so it must not be written before the last of them is read.
+    fn dst(&self, d: V) -> Reg { match self.loc(d) { Loc::Reg(r) => r, _ => Rax } }
+
+    /// Like `dst`, for an instruction that can jump away: rax if `d`'s old value is needed there.
+    fn dst_checked(&self, d: V) -> Reg { if self.mode != Mode::Slots && self.p.keep_old[d as usize] { Rax } else { self.dst(d) } }
 
     fn opnd(&mut self, v: V, scratch: Reg) -> Opnd {
         match self.loc(v) {
             Loc::Imm(_) if self.imm32(v).is_some() => Opnd::I(self.imm32(v).unwrap()),
-            Loc::Slot(n) if self.mode == Mode::Opt => Opnd::M(n),
+            Loc::Slot(n) if self.mode != Mode::Slots => Opnd::M(n),
             _ => Opnd::R(self.reg(v, scratch)),
         }
     }
@@ -276,7 +295,10 @@ impl Emit<'_> {
             if self.loc(v) == Loc::None { continue }
             match regs.get(i) {
                 Some(&r) => self.st(v, r),
-                None => { self.a.load(Rax, Rbp, stack + 8 * (i - regs.len()) as i32); self.st(v, Rax) }
+                None => {
+                    let (n, r) = (stack + 8 * (i - regs.len()) as i32, self.dst(v));
+                    if self.loc(v) != Loc::Slot(n) { self.a.load(r, Rbp, n); self.st(v, r); }
+                }
             }
         }
     }
@@ -301,6 +323,9 @@ impl Emit<'_> {
         self.a.ucomisd(0, 1);
     }
 
+    /// d = xmm0
+    fn stf(&mut self, d: V) { let r = self.dst(d); self.a.movq_rx(r, 0); self.st(d, r); }
+
     fn ldf(&mut self, x: u8, v: V) { let r = self.reg(v, Rax); self.a.movq_xr(x, r); }
 
     /// `inst` (a comparison) and a branch on its result; false if `inst` is something else.
@@ -324,13 +349,13 @@ impl Emit<'_> {
     fn jcc(&mut self, c: Cond, b: BlockId) { let at = self.a.jcc_rel32(c); self.jumps.push((at, b)); }
 
     fn jmp(&mut self, b: BlockId) {
-        if self.mode == Mode::Opt && self.next == Some(b) { return }
+        if self.mode != Mode::Slots && self.next == Some(b) { return }
         let at = self.a.jmp_rel32();
         self.jumps.push((at, b));
     }
 
     fn branch(&mut self, c: Cond, t: BlockId, e: BlockId) {
-        if self.mode == Mode::Opt && self.next == Some(t) { return self.jcc(c.not(), e) }
+        if self.mode != Mode::Slots && self.next == Some(t) { return self.jcc(c.not(), e) }
         self.jcc(c, t);
         self.jmp(e);
     }
@@ -338,26 +363,29 @@ impl Emit<'_> {
     /// d = x op y, with a jump to `ovf` on signed overflow (`d` keeps its old value then).
     fn alu(&mut self, op: BinOp, d: V, x: V, y: V, ovf: Option<BlockId>) {
         let commutes = !matches!(op, BinOp::Sub | BinOp::Shl | BinOp::Shr);
-        let (x, y) = if commutes && self.is_imm(x) { (y, x) } else { (x, y) };
-        self.ld(Rax, x);
-        let y = self.opnd(y, Rcx);
-        match (op, y) {
-            (BinOp::Mul, Opnd::R(y)) => self.a.imul_rr(Rax, y),
-            (BinOp::Mul, Opnd::M(n)) => self.a.imul_rm(Rax, Rbp, n),
-            (BinOp::Mul, Opnd::I(k)) => self.a.imul_rri32(Rax, Rax, k),
-            (BinOp::Shl, Opnd::I(k)) => self.a.shl_ri(Rax, k as u8 & 63),
-            (BinOp::Shr, Opnd::I(k)) => self.a.shr_ri(Rax, k as u8 & 63),
-            (BinOp::Shl | BinOp::Shr, y) => {
-                if let Opnd::M(n) = y { self.a.load(Rcx, Rbp, n); }
-                if op == BinOp::Shl { self.a.shl_cl(Rax) } else { self.a.shr_cl(Rax) }
+        let (mut x, mut y) = if commutes && self.is_imm(x) { (y, x) } else { (x, y) };
+        let mut r = if ovf.is_some() { self.dst_checked(d) } else { self.dst(d) };
+        if self.loc(y) == Loc::Reg(r) && x != y { // loading x into r first would lose y
+            if commutes { (x, y) = (y, x) } else { r = Rax }
+        }
+        self.ld(r, x);
+        match (op, self.opnd(y, Rcx)) {
+            (BinOp::Mul, Opnd::R(y)) => self.a.imul_rr(r, y),
+            (BinOp::Mul, Opnd::M(n)) => self.a.imul_rm(r, Rbp, n),
+            (BinOp::Mul, Opnd::I(k)) => self.a.imul_rri32(r, r, k),
+            (BinOp::Shl, Opnd::I(k)) => self.a.shl_ri(r, k as u8 & 63),
+            (BinOp::Shr, Opnd::I(k)) => self.a.shr_ri(r, k as u8 & 63),
+            (BinOp::Shl | BinOp::Shr, _) => {
+                self.ld(Rcx, y);
+                if op == BinOp::Shl { self.a.shl_cl(r) } else { self.a.shr_cl(r) }
             }
             (_, y) => {
                 let op = match op { BinOp::Add => Alu::Add, BinOp::Sub => Alu::Sub, BinOp::And => Alu::And, BinOp::Or => Alu::Or, _ => Alu::Xor };
-                self.alu_op(op, Rax, y);
+                self.alu_op(op, r, y);
             }
         }
         if let Some(o) = ovf { self.jcc(Cond::O, o); }
-        self.st(d, Rax);
+        self.st(d, r);
     }
 
     fn alu_op(&mut self, op: Alu, r: Reg, y: Opnd) {
@@ -375,17 +403,18 @@ impl Emit<'_> {
 
     fn inst(&mut self, inst: &Inst) {
         match inst {
-            Inst::Const(d, k) => { self.a.mov_ri(Rax, *k); self.st(*d, Rax) }
-            Inst::Copy(d, s) => { self.ld(Rax, *s); self.st(*d, Rax) }
+            Inst::Const(d, k) => { let r = self.dst(*d); self.a.mov_ri(r, *k); self.st(*d, r) }
+            Inst::Copy(d, s) => { let r = self.dst(*d); self.ld(r, *s); self.st(*d, r) }
             Inst::Bin(op, d, x, y) => self.alu(*op, *d, *x, *y, None),
             Inst::AddO(d, x, y, o) => self.alu(BinOp::Add, *d, *x, *y, Some(*o)),
             Inst::SubO(d, x, y, o) => self.alu(BinOp::Sub, *d, *x, *y, Some(*o)),
             Inst::MulO(d, x, y, o) => self.alu(BinOp::Mul, *d, *x, *y, Some(*o)),
             Inst::NegO(d, x, o) => {
-                self.ld(Rax, *x);
-                self.a.neg(Rax);
+                let r = self.dst_checked(*d);
+                self.ld(r, *x);
+                self.a.neg(r);
                 self.jcc(Cond::O, *o);
-                self.st(*d, Rax);
+                self.st(*d, r);
             }
             Inst::Div(d, x, y) | Inst::Rem(d, x, y) => {
                 self.ld(Rax, *x);
@@ -395,9 +424,9 @@ impl Emit<'_> {
                 self.st(*d, if matches!(inst, Inst::Div(..)) { Rax } else { Rdx });
             }
             Inst::Cmp(c, d, x, y) => {
-                let c = self.cmp(*c, *x, *y);
-                self.a.setcc(c, Rax);
-                self.st(*d, Rax);
+                let (c, r) = (self.cmp(*c, *x, *y), self.dst(*d));
+                self.a.setcc(c, r);
+                self.st(*d, r);
             }
             Inst::FBin(op, d, x, y) => {
                 self.ldf(0, *x);
@@ -408,24 +437,23 @@ impl Emit<'_> {
                     FOp::Mul => self.a.mulsd(0, 1),
                     FOp::Div => self.a.divsd(0, 1),
                 }
-                self.a.movq_rx(Rax, 0);
-                self.st(*d, Rax);
+                self.stf(*d);
             }
             Inst::FCmp(c, d, x, y) => {
                 self.fcmp(*c, *x, *y);
+                let r = self.dst(*d);
                 match c {
-                    FCond::Eq => { self.a.setcc(Cond::E, Rax); self.a.setcc(Cond::Np, Rcx); self.a.and_rr(Rax, Rcx) }
-                    FCond::Ne => { self.a.setcc(Cond::Ne, Rax); self.a.setcc(Cond::P, Rcx); self.a.or_rr(Rax, Rcx) }
-                    FCond::Lt | FCond::Gt => self.a.setcc(Cond::A, Rax),
-                    FCond::Le | FCond::Ge => self.a.setcc(Cond::Ae, Rax),
+                    FCond::Eq => { self.a.setcc(Cond::E, r); self.a.setcc(Cond::Np, Rcx); self.a.and_rr(r, Rcx) }
+                    FCond::Ne => { self.a.setcc(Cond::Ne, r); self.a.setcc(Cond::P, Rcx); self.a.or_rr(r, Rcx) }
+                    FCond::Lt | FCond::Gt => self.a.setcc(Cond::A, r),
+                    FCond::Le | FCond::Ge => self.a.setcc(Cond::Ae, r),
                 }
-                self.st(*d, Rax);
+                self.st(*d, r);
             }
             Inst::IntToF(d, x) => {
-                self.ld(Rax, *x);
-                self.a.cvtsi2sd(0, Rax);
-                self.a.movq_rx(Rax, 0);
-                self.st(*d, Rax);
+                let x = self.reg(*x, Rax);
+                self.a.cvtsi2sd(0, x);
+                self.stf(*d);
             }
             Inst::FToInt(d, x, bad) => {
                 self.ld(Rax, *x);
@@ -448,8 +476,8 @@ impl Emit<'_> {
                 self.a.xor_rr(Rax, Rcx);
                 self.st(*d, Rax);
             }
-            Inst::Load(d, b, off) => { self.ld(Rcx, *b); self.a.load(Rax, Rcx, *off); self.st(*d, Rax) }
-            Inst::Load8(d, b, off) => { self.ld(Rcx, *b); self.a.load8(Rax, Rcx, *off); self.st(*d, Rax) }
+            Inst::Load(d, b, off) => { let (b, r) = (self.reg(*b, Rcx), self.dst(*d)); self.a.load(r, b, *off); self.st(*d, r) }
+            Inst::Load8(d, b, off) => { let (b, r) = (self.reg(*b, Rcx), self.dst(*d)); self.a.load8(r, b, *off); self.st(*d, r) }
             Inst::Store(b, off, s) => {
                 let b = self.reg(*b, Rcx);
                 match self.imm32(*s) {
@@ -464,7 +492,7 @@ impl Emit<'_> {
                     _ => { let s = self.reg(*s, Rax); self.a.store8(b, *off, s) }
                 }
             }
-            Inst::Load32(d, b, off) => { self.ld(Rcx, *b); self.a.load32(Rax, Rcx, *off); self.st(*d, Rax) }
+            Inst::Load32(d, b, off) => { let (b, r) = (self.reg(*b, Rcx), self.dst(*d)); self.a.load32(r, b, *off); self.st(*d, r) }
             Inst::Store32(b, off, s) => {
                 let b = self.reg(*b, Rcx);
                 match self.loc(*s) {
@@ -472,21 +500,22 @@ impl Emit<'_> {
                     _ => { let s = self.reg(*s, Rax); self.a.store32(b, *off, s) }
                 }
             }
-            Inst::AtomicAdd64(d, addr, val) => { self.ld(Rcx, *addr); self.ld(Rax, *val); self.a.lock_xadd64(Rcx, 0, Rax); self.st(*d, Rax) }
-            Inst::AtomicAdd32(d, addr, val) => { self.ld(Rcx, *addr); self.ld(Rax, *val); self.a.lock_xadd32(Rcx, 0, Rax); self.st(*d, Rax) }
+            Inst::AtomicAdd64(d, addr, val) => { let p = self.reg(*addr, Rcx); self.ld(Rax, *val); self.a.lock_xadd64(p, 0, Rax); self.st(*d, Rax) }
+            Inst::AtomicAdd32(d, addr, val) => { let p = self.reg(*addr, Rcx); self.ld(Rax, *val); self.a.lock_xadd32(p, 0, Rax); self.st(*d, Rax) }
             Inst::AtomicCas32(d, addr, exp, des) => {
-                self.ld(Rcx, *addr);
+                let p = self.reg(*addr, Rcx);
                 match self.loc(*exp) { // zero-extended: a successful cmpxchg leaves rax as it is
                     Loc::Slot(n) => self.a.load32(Rax, Rbp, n),
+                    Loc::Reg(r) => self.a.mov32_rr(Rax, r),
                     Loc::Imm(k) => self.a.mov_ri(Rax, k as u32 as i64),
                     Loc::None => unreachable!(),
                 }
-                self.ld(Rdx, *des);
-                self.a.lock_cmpxchg32(Rcx, 0, Rdx);
+                let des = self.reg(*des, Rdx);
+                self.a.lock_cmpxchg32(p, 0, des);
                 self.st(*d, Rax);
             }
-            Inst::AtomicXchg32(d, addr, val) => { self.ld(Rcx, *addr); self.ld(Rax, *val); self.a.xchg32(Rcx, 0, Rax); self.st(*d, Rax) }
-            Inst::TlsFs0(d) => { self.a.load_fs0(Rax); self.st(*d, Rax) }
+            Inst::AtomicXchg32(d, addr, val) => { let p = self.reg(*addr, Rcx); self.ld(Rax, *val); self.a.xchg32(p, 0, Rax); self.st(*d, Rax) }
+            Inst::TlsFs0(d) => { let r = self.dst(*d); self.a.load_fs0(r); self.st(*d, r) }
             Inst::LinuxClone(d, flags, stack_top, ctid, tls, entry, arg) => {
                 // Child starts on a 16-aligned child stack (stack_top - 16 holds entry, arg) with no parent frame.
                 self.ld(Rsi, *stack_top);
@@ -513,7 +542,7 @@ impl Emit<'_> {
                 self.a.ud2();
                 let here = self.a.code.len();
                 self.a.patch_rel32(parent, here);
-                self.st(*d, Rax);
+                self.called(Some(*d));
             }
             Inst::Call(d, name, args) => {
                 self.push_args(args);
@@ -522,8 +551,8 @@ impl Emit<'_> {
             }
             Inst::CallInd(d, f, args) => {
                 self.push_args(args);
-                self.ld(Rax, *f);
-                self.a.call_reg(Rax);
+                let f = self.reg(*f, Rax);
+                self.a.call_reg(f);
                 self.finish_call(*d, args.len());
             }
             Inst::CallImport(d, dll, sym, args) => {
@@ -540,7 +569,7 @@ impl Emit<'_> {
                 // back to the frame: outside a Call's arg pushes rsp is always rbp - frame size
                 self.a.mov_rr(Rsp, Rbp);
                 self.a.sub_ri32(Rsp, self.frame);
-                if let Some(d) = d { self.st(*d, Rax); }
+                self.called(*d);
             }
             Inst::CallSysV(d, lib, sym, iargs, fargs) => {
                 assert!(fargs.len() <= 8, "CallSysV supports at most 8 float args");
@@ -565,22 +594,22 @@ impl Emit<'_> {
                 self.fx.sysv_imports.push((self.a.call_rip_mem(), *lib, *sym));
                 self.a.mov_rr(Rsp, Rbp);
                 self.a.sub_ri32(Rsp, self.frame);
-                if let Some(d) = d { self.st(*d, Rax); }
+                self.called(*d);
             }
-            Inst::AddrFunc(d, name) => { let at = self.a.lea_rip(Rax); self.fx.funcs.push((at, name.clone())); self.st(*d, Rax) }
-            Inst::AddrData(d, name) => { let at = self.a.lea_rip(Rax); self.fx.data.push((at, name.clone())); self.st(*d, Rax) }
+            Inst::AddrFunc(d, name) => { let r = self.dst(*d); let at = self.a.lea_rip(r); self.fx.funcs.push((at, name.clone())); self.st(*d, r) }
+            Inst::AddrData(d, name) => { let r = self.dst(*d); let at = self.a.lea_rip(r); self.fx.data.push((at, name.clone())); self.st(*d, r) }
             Inst::Syscall(d, args) => {
                 assert!((1..=7).contains(&args.len()), "syscall takes nr and at most 6 args");
                 for (r, v) in SYS_ARGS.iter().zip(&args[1..]) { self.ld(*r, *v); }
                 self.ld(Rax, args[0]);
                 self.a.syscall();
-                self.st(*d, Rax);
+                self.called(Some(*d));
             }
             Inst::Jump(b) => self.jmp(*b),
             Inst::Trap => self.a.ud2(),
             Inst::Branch(c, t, e) => {
-                self.ld(Rax, *c);
-                self.a.test_rr(Rax, Rax);
+                let c = self.reg(*c, Rax);
+                self.a.test_rr(c, c);
                 self.branch(Cond::Ne, *t, *e);
             }
             Inst::Ret(v) => {
@@ -592,13 +621,21 @@ impl Emit<'_> {
         }
     }
 
+    /// The result of a call is in rax; the other caller-saved registers hold nothing.
+    fn called(&mut self, d: Option<V>) {
+        if self.mode == Mode::Poison {
+            for r in opt::CALLER_SAVED.into_iter().chain([Rcx, Rdx]) { self.a.mov_ri(r, 0x0bad_0bad_0bad_0bad); }
+        }
+        if let Some(d) = d { self.st(d, Rax); }
+    }
+
     fn push_args(&mut self, args: &[V]) {
         for v in args.iter().rev() { let r = self.reg(*v, Rax); self.a.push(r); }
     }
 
     fn finish_call(&mut self, d: Option<V>, n: usize) {
         if n > 0 { self.a.add_ri32(Rsp, 8 * n as i32); }
-        if let Some(d) = d { self.st(d, Rax); }
+        self.called(d);
     }
 }
 

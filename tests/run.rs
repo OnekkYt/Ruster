@@ -82,7 +82,7 @@ fn run_program(path: &Path, codegen: &str) -> (i32, String, String) {
     )
 }
 
-const MODES: [&str; 2] = ["", "slots"];
+const MODES: [&str; 3] = ["", "slots", "poison"];
 
 fn rus_files(dir: &str) -> Vec<PathBuf> {
     let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(dir);
@@ -285,15 +285,17 @@ mod ir_tests {
 
     /// Linux stand-in for a DLL import: `CallImport` goes through an IAT slot in rodata to a hand-written
     /// Win64 stub. The stub dies (SIGILL) unless rsp was 16-aligned at the call, scribbles over its shadow
-    /// space, then calls the Win64-ABI IR function `sum6` with rbx/rsi/rdi set and dies unless they survive.
-    /// `sum6` itself makes an internal `Call` and a nested `CallImport` (to `Probe2`, which also checks alignment).
+    /// space, then calls the Win64-ABI IR function `sum6` with the callee-saved registers set and dies unless they
+    /// survive. `sum6` itself makes an internal `Call` and a nested `CallImport` (to `Probe2`, which also checks
+    /// alignment) with more values live across them than there are registers. Both stubs change all volatile registers.
     #[test]
     fn call_import_reaches_win64_function() {
         use ruster::ir::{Abi, BinOp::*};
         use ruster::x86::{Asm, Cond::Ne, Reg::*};
         const K: i64 = 0x5a5a_1234_5678_9abc;
-        for nvregs in [1u32, 3, 513] {
-            for nargs in [0usize, 4, 6] {
+        const SAVED: [ruster::x86::Reg; 7] = [Rbx, Rsi, Rdi, R12, R13, R14, R15];
+        for mode in [codegen::Mode::Slots, codegen::Mode::Opt, codegen::Mode::Poison] {
+            for (nvregs, nargs) in [1u32, 3, 513].into_iter().flat_map(|v| [(v, 0usize), (v, 4), (v, 6)]) {
                 for pad in [0usize, 1] {
                     // sum6(a..f) = Probe2(dbl(1a + 2b + ... + 6f), 6) = 2(1a + ... + 6f) + 6;
                     // its syscall (getpid) writes rsi and rdi
@@ -304,6 +306,12 @@ mod ir_tests {
                     let mut w = FnBuilder::new("sum6", 6);
                     let (acc, k, t, nr) = (w.vreg(), w.vreg(), w.vreg(), w.vreg());
                     w.push(Const(acc, 0));
+                    let extra: Vec<_> = (0..8).map(|i| { // 1..=8, as every arg is 1
+                        let e = w.vreg();
+                        w.push(Const(k, i));
+                        w.push(Bin(Add, e, w.param(i as u32 % 6), k));
+                        e
+                    }).collect();
                     for i in 0..6 {
                         w.push(Const(k, i as i64 + 1));
                         w.push(Bin(Mul, t, w.param(i), k));
@@ -313,6 +321,9 @@ mod ir_tests {
                     w.push(Syscall(t, vec![nr, acc, acc, acc, acc, acc, acc]));
                     w.push(Call(Some(t), "dbl".into(), vec![acc]));
                     w.push(CallImport(Some(acc), "kernel32.dll", "Probe2", vec![t, k]));
+                    for e in extra { w.push(Bin(Add, acc, acc, e)); }
+                    w.push(Const(k, 36));
+                    w.push(Bin(Sub, acc, acc, k));
                     w.push(Ret(Some(acc)));
                     let mut w = w.finish();
                     w.abi = Abi::Win64;
@@ -330,7 +341,7 @@ mod ir_tests {
                     s.push(Const(nr, 60));
                     s.push(Syscall(r, vec![nr, r]));
                     s.push(Jump(0));
-                    let c = codegen::generate(&module(vec![w, dbl.finish(), g.finish(), s.finish()]), codegen::Mode::Slots);
+                    let c = codegen::generate(&module(vec![w, dbl.finish(), g.finish(), s.finish()]), mode);
 
                     let mut a = Asm { code: c.code };
                     let stub = a.code.len();
@@ -342,27 +353,24 @@ mod ir_tests {
                     bad.push(a.jcc_rel32(Ne));
                     a.mov_ri(Rax, -1);
                     for off in [8, 16, 24, 32] { a.store(Rsp, off, Rax); }
-                    a.push(Rbx);
-                    a.push(Rsi);
-                    a.push(Rdi);
-                    for r in [Rbx, Rsi, Rdi] { a.mov_ri(r, K); }
-                    // args 6 then 5: at [rsp+40+24], [rsp+48+24] after the three pushes
-                    a.load(Rax, Rsp, 72);
+                    for r in SAVED { a.push(r); }
+                    for r in SAVED { a.mov_ri(r, K); }
+                    // args 6 then 5: at [rsp+48+56], [rsp+40+56] after the seven pushes
+                    a.load(Rax, Rsp, 104);
                     a.push(Rax);
-                    a.load(Rax, Rsp, 72);
+                    a.load(Rax, Rsp, 104);
                     a.push(Rax);
                     a.sub_ri32(Rsp, 32);
                     let at = a.call_rel32();
                     a.patch_rel32(at, c.func_off["sum6"]);
                     a.add_ri32(Rsp, 48);
                     a.mov_ri(R10, K);
-                    for r in [Rbx, Rsi, Rdi] {
+                    for r in SAVED {
                         a.cmp_rr(r, R10);
                         bad.push(a.jcc_rel32(Ne));
                     }
-                    a.pop(Rdi);
-                    a.pop(Rsi);
-                    a.pop(Rbx);
+                    for r in SAVED.into_iter().rev() { a.pop(r); }
+                    for r in [Rcx, Rdx, R8, R9, R10, R11] { a.mov_ri(r, K); }
                     a.ret();
                     // Probe2(x, y) = x + y, after the same alignment check and shadow-space scribble
                     let stub2 = a.code.len();
@@ -375,6 +383,7 @@ mod ir_tests {
                     for off in [8, 16, 24, 32] { a.store(Rsp, off, Rax); }
                     a.mov_rr(Rax, Rcx);
                     a.add_rr(Rax, Rdx);
+                    for r in [Rcx, Rdx, R8, R9, R10, R11] { a.mov_ri(r, K); }
                     a.ret();
                     for at in bad { a.patch_rel32(at, a.code.len()); }
                     a.ud2();
@@ -386,7 +395,7 @@ mod ir_tests {
                     let iat_bytes = [stub, stub2].map(|o| (elf::CODE_VADDR + o as u64).to_le_bytes()).concat();
                     let bin = elf::write_static(&a.code, &iat_bytes, 0, c.func_off["_start"]);
                     let want = if nargs == 6 { 48 } else { 1 };
-                    assert_eq!(run_elf(bin).0, want, "nvregs {nvregs}, nargs {nargs}, pad {pad}");
+                    assert_eq!(run_elf(bin).0, want, "{mode:?}, nvregs {nvregs}, nargs {nargs}, pad {pad}");
                 }
             }
         }

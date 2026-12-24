@@ -3,12 +3,15 @@
 //! Nothing in the IR can take the address of a vreg, and the IR is not SSA: a vreg may be written in several blocks.
 use crate::ir::{Abi, BinOp, BlockId, Func, Inst, V};
 use crate::x86::{Cond, Reg, Reg::*};
+use std::collections::BTreeMap;
 
 /// Where a vreg lives.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Loc {
     /// [rbp + n]
     Slot(i32),
+    /// its own register for as long as it is live; never rax, rcx or rdx, codegen's scratch registers
+    Reg(Reg),
     /// never in memory: the instruction that defines the vreg is dropped and each use gets the constant
     Imm(i64),
     /// nothing reads it
@@ -22,6 +25,8 @@ pub struct Plan {
     pub loc: Vec<Loc>,
     /// Per vreg, how many instruction operands read it.
     pub uses: Vec<u32>,
+    /// Per vreg: a checked operation writes it, but its old value is read where that operation jumps to on failure.
+    pub keep_old: Vec<bool>,
     /// Bytes of frame below rbp.
     pub frame: i32,
     /// Callee-saved registers this function writes and the rbp offsets that keep them.
@@ -36,6 +41,7 @@ pub fn all_slots(f: &Func) -> Plan {
         order: (0..f.blocks.len() as BlockId).collect(),
         loc: (0..f.nvregs as i32).map(|v| Loc::Slot(-8 * (v + 1))).collect(),
         uses: vec![],
+        keep_old: vec![],
         frame: 8 * (f.nvregs as i32 + saved.len() as i32),
         saved,
         f: f.clone(),
@@ -47,13 +53,201 @@ pub fn plan(f: &Func) -> Plan {
     thread_jumps(&mut f);
     let (mut loc, uses) = fold(&mut f);
     let order = order(&mut f);
+    let live = Liveness::of(&mut f, &order, &uses);
+    let mut saved = if f.abi == Abi::Win64 { vec![Rsi, Rdi] } else { vec![] }; // any internal callee may write these two
+    assign(&f, &order, &live, &mut loc, &mut saved);
     let mut frame = 0;
     let mut slot = || { frame += 8; -frame };
-    let saved = if f.abi == Abi::Win64 { vec![(Rsi, slot()), (Rdi, slot())] } else { vec![] };
+    let saved = saved.into_iter().map(|r| (r, slot())).collect();
     for v in 0..f.nvregs as usize {
-        if loc[v] == Loc::None && uses[v] > 0 { loc[v] = Loc::Slot(slot()); }
+        if loc[v] != Loc::None || uses[v] == 0 { continue }
+        let param = f.params.iter().position(|&p| p as usize == v).filter(|_| f.abi == Abi::Internal);
+        loc[v] = Loc::Slot(match param { Some(i) => 16 + 8 * i as i32, None => slot() }); // a param can stay where it was pushed
     }
-    Plan { f, order, loc, uses, frame, saved }
+    Plan { f, order, loc, uses, keep_old: live.keep_old, frame, saved }
+}
+
+/// Registers a call may change. (On Windows rsi and rdi survive one, but internal functions write them.)
+pub const CALLER_SAVED: [Reg; 6] = [Rsi, Rdi, R8, R9, R10, R11];
+/// Registers every function gives back as it got them, in all three conventions.
+pub const CALLEE_SAVED: [Reg; 5] = [Rbx, R12, R13, R14, R15];
+
+/// Instruction `i` (counted from 1 in emission order) reads at position 2i and writes at 2i + 1.
+/// A vreg whose last read is at 2i can share its register with one first written at 2i + 1.
+struct Liveness {
+    /// Per vreg: first and last position where its value matters (first > last: never).
+    range: Vec<(u32, u32)>,
+    /// Not analysed (see `MAX_BITS`): has to live in memory.
+    memory: Vec<bool>,
+    keep_old: Vec<bool>,
+}
+
+/// Bits of liveness sets (vregs live between blocks x blocks) one function may use: 32 MiB. A single function of tens of
+/// thousands of lines passes it; there, only vregs used within one block get registers.
+const MAX_BITS: usize = 1 << 28;
+
+impl Liveness {
+    fn of(f: &mut Func, order: &[BlockId], uses: &[u32]) -> Liveness {
+        let n = f.nvregs as usize;
+        const NONE: u32 = u32::MAX;
+        // Give a number to each vreg that can be live where a block starts.
+        let (mut home, mut num, mut globals) = (vec![NONE; n], vec![NONE; n], 0u32);
+        let mut global = |v: V| if num[v as usize] == NONE { num[v as usize] = globals; globals += 1; };
+        for &p in &f.params { if uses[p as usize] > 0 { global(p) } }
+        for &b in order {
+            for i in &f.blocks[b as usize] {
+                i.uses(|v| if home[v as usize] != b { global(v) });
+                if let Some(d) = i.def() {
+                    if home[d as usize] == NONE { home[d as usize] = b } else if home[d as usize] != b { global(d) }
+                }
+            }
+        }
+        let mut l = Liveness { range: vec![(NONE, 0); n], memory: vec![false; n], keep_old: vec![false; n] };
+        let words = (globals as usize).div_ceil(64);
+        let analysed = words * 64 * f.blocks.len() <= MAX_BITS;
+        if !analysed {
+            for v in 0..n { l.memory[v] = num[v] != NONE; }
+        }
+        let words = if analysed { words } else { 0 };
+        // Per block: the numbers read before a write, those written, and those live at its start.
+        let size = words * f.blocks.len();
+        let (mut read, mut written, mut live) = (vec![0u64; size], vec![0u64; size], vec![0u64; size]);
+        let row = |b: BlockId| b as usize * words..(b as usize + 1) * words;
+        let bit = |v: V| Some(num[v as usize]).filter(|&g| g != NONE && words > 0).map(|g| (g as usize / 64, 1u64 << (g % 64)));
+        for &b in order {
+            let (read, written) = (&mut read[row(b)], &mut written[row(b)]);
+            for i in &f.blocks[b as usize] {
+                i.uses(|v| if let Some((w, m)) = bit(v) { if written[w] & m == 0 { read[w] |= m } });
+                if let Some((w, m)) = i.def().and_then(bit) { written[w] |= m }
+            }
+        }
+        // (block, target, leaves from the middle of the block)
+        let mut edges: Vec<Vec<(BlockId, bool)>> = vec![vec![]; f.blocks.len()];
+        for &b in order {
+            let last = f.blocks[b as usize].len() - 1;
+            edges[b as usize] = f.blocks[b as usize].iter_mut().enumerate().flat_map(|(k, i)| i.targets().into_iter().map(move |t| (*t, k < last))).collect();
+        }
+        let mut changed = words > 0;
+        while changed {
+            changed = false;
+            for &b in order.iter().rev() {
+                for w in 0..words {
+                    let at = |b: BlockId| b as usize * words + w;
+                    let (mut out, mut mid) = (0, 0);
+                    // What a jump from the middle needs counts as needed since the block's start: simple, and never too little.
+                    for &(t, m) in &edges[b as usize] { if m { mid |= live[at(t)] } else { out |= live[at(t)] } }
+                    let new = read[at(b)] | (out & !written[at(b)]) | mid;
+                    if new != live[at(b)] { live[at(b)] = new; changed = true; }
+                }
+            }
+        }
+        let vregs: Vec<V> = { let mut x = vec![0; globals as usize]; for v in 0..n { if num[v] != NONE { x[num[v] as usize] = v as V } } x };
+        let mut at = 1; // instruction number
+        let mut extend = |v: V, p: u32| { let r = &mut l.range[v as usize]; r.0 = r.0.min(p); r.1 = r.1.max(p); };
+        let live_at = |b: BlockId, f: &mut dyn FnMut(V)| for (w, bits) in live[row(b)].iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 { f(vregs[w * 64 + bits.trailing_zeros() as usize]); bits &= bits - 1; }
+        };
+        for &p in &f.params { if uses[p as usize] > 0 { extend(p, 0) } }
+        for &b in order {
+            live_at(b, &mut |v| extend(v, 2 * at));
+            for i in &mut f.blocks[b as usize] {
+                i.uses(|v| extend(v, 2 * at));
+                if let Some(d) = i.def() { extend(d, 2 * at + 1); }
+                let d = i.def();
+                for t in i.targets() {
+                    // still needed after the write at 2 * at + 1, which the jump skips
+                    live_at(*t, &mut |v| { extend(v, 2 * at + 2); if d == Some(v) { l.keep_old[v as usize] = true } });
+                }
+                at += 1;
+            }
+        }
+        l
+    }
+}
+
+/// Does the instruction change the caller-saved registers, and does it (`true`) load argument registers before that?
+fn clobbers(i: &Inst) -> Option<bool> {
+    match i {
+        Inst::Call(..) | Inst::CallInd(..) => Some(false),
+        Inst::CallImport(..) | Inst::CallSysV(..) | Inst::Syscall(..) | Inst::LinuxClone(..) => Some(true),
+        _ => None,
+    }
+}
+
+/// Estimated runs of each block per run of the function: 8 per loop level, half for each side of a branch, 0 if cold.
+fn frequency(f: &mut Func, order: &[BlockId]) -> Vec<f32> {
+    let mut idx = vec![usize::MAX; f.blocks.len()];
+    for (k, &b) in order.iter().enumerate() { idx[b as usize] = k; }
+    let last: Vec<Vec<BlockId>> = order.iter().map(|&b| f.blocks[b as usize].last_mut().map_or(vec![], |i| i.targets().into_iter().map(|t| *t).collect())).collect();
+    // A jump back from k to h makes h..=k a loop.
+    let mut end = vec![0; order.len()];
+    for (k, ts) in last.iter().enumerate() { for t in ts { let h = idx[*t as usize]; if h <= k { end[h] = k + 1; } } }
+    let mut delta = vec![0i32; order.len() + 1];
+    for (h, &e) in end.iter().enumerate().filter(|(_, e)| **e > 0) { delta[h] += 1; delta[e] -= 1; }
+    let mut sum = 0;
+    let depth: Vec<i32> = delta.iter().map(|d| { sum += d; sum }).collect();
+    let (mut p, mut freq) = (vec![0f32; order.len()], vec![0f32; f.blocks.len()]);
+    p[0] = 1.0;
+    for (k, ts) in last.iter().enumerate() {
+        let b = order[k];
+        if cold(f, b) { continue }
+        p[k] = p[k].min(1.0);
+        freq[b as usize] = p[k] * 8f32.powi(depth[k].min(8));
+        let splits = ts.len() == 2 && ts.iter().all(|&t| !cold(f, t) && depth[idx[t as usize]] >= depth[k]);
+        for t in ts { let t = idx[*t as usize]; if t > k { p[t] += if splits { p[k] / 2.0 } else { p[k] } } }
+    }
+    freq
+}
+
+/// Give registers to the vregs that are read and written most, as long as nothing else live at the same time has them.
+fn assign(f: &Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: &mut Vec<Reg>) {
+    let freq = frequency(&mut f.clone(), order);
+    let n = f.nvregs as usize;
+    let (mut weight, mut hint) = (vec![0f32; n], vec![V::MAX; n]);
+    // Positions of calls, and of those that load argument registers one by one from where the vregs are.
+    let (mut calls, mut loads, mut at) = (vec![], vec![], 1u32);
+    for &b in order {
+        let w = freq[b as usize];
+        for i in &f.blocks[b as usize] {
+            i.uses(|v| weight[v as usize] += w);
+            if let Some(d) = i.def() { weight[d as usize] += w; }
+            match *i {
+                Inst::Copy(d, s) => { hint[d as usize] = s; hint[s as usize] = d; }
+                Inst::Bin(_, d, x, _) | Inst::AddO(d, x, ..) | Inst::SubO(d, x, ..) | Inst::MulO(d, x, ..) =>
+                    if hint[d as usize] == V::MAX { hint[d as usize] = x; },
+                _ => {}
+            }
+            if let Some(args) = clobbers(i) { calls.push(at); if args { loads.push(at); } }
+            at += 1;
+        }
+    }
+    // A param has to be loaded first, or is written to its slot if it came in a register: only the first counts against one.
+    if f.abi == Abi::Internal { for &p in &f.params { weight[p as usize] -= 1.0; } }
+    let mut by_weight: Vec<V> = (0..n as V).filter(|&v| {
+        let (s, e) = live.range[v as usize];
+        s <= e && weight[v as usize] > 0.0 && loc[v as usize] == Loc::None && !live.memory[v as usize]
+    }).collect();
+    by_weight.sort_by(|&a, &b| weight[b as usize].total_cmp(&weight[a as usize]));
+    let mut taken: Vec<BTreeMap<u32, u32>> = vec![BTreeMap::new(); 16]; // per register: start -> end of the ranges that have it
+    for v in by_weight {
+        let (s, e) = live.range[v as usize];
+        // the first call whose result is written after `s`
+        let next = |c: &[u32]| c.get(c.partition_point(|&i| 2 * i + 1 <= s)).copied();
+        let across = next(&calls).is_some_and(|i| 2 * i + 1 < e)
+            || next(&loads).is_some_and(|i| 2 * i <= e)
+            || f.abi != Abi::Internal && f.params.contains(&v); // comes in an argument register: moving it must not hit another
+        let free = |r: Reg| taken[r as usize].range(..=e).next_back().is_none_or(|(_, &end)| end < s);
+        let usable = |r: &Reg| {
+            // Another callee-saved register costs a store and a load.
+            free(*r) && if CALLEE_SAVED.contains(r) { saved.contains(r) || weight[v as usize] > 2.0 } else { !across }
+        };
+        let hinted = loc.get(hint[v as usize] as usize).and_then(|l| match l { Loc::Reg(r) => Some(*r), _ => None });
+        let Some(r) = hinted.into_iter().chain(CALLER_SAVED).chain(CALLEE_SAVED).find(usable) else { continue };
+        loc[v as usize] = Loc::Reg(r);
+        taken[r as usize].insert(s, e);
+        if CALLEE_SAVED.contains(&r) && !saved.contains(&r) { saved.push(r); }
+    }
 }
 
 /// A block that never leaves: it ends in a call that does not return (`Jump` to itself) or in `Trap`.
@@ -193,4 +387,81 @@ fn fold(f: &mut Func) -> (Vec<Loc>, Vec<u32>) {
         f.blocks[b as usize] = kept;
     }
     (loc, uses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Follow every path through the plan's blocks, tracking which vreg's value each register holds, and complain when
+    /// an instruction reads a vreg whose register holds something else. Shares nothing with `Liveness` and `assign`.
+    fn check(p: &Plan) {
+        type State = [Option<V>; 16];
+        let name = &p.f.name;
+        let reg = |v: V| match p.loc[v as usize] { Loc::Reg(r) => Some(r), _ => None };
+        for v in 0..p.f.nvregs {
+            let Some(r) = reg(v) else { continue };
+            assert!(CALLER_SAVED.contains(&r) || p.saved.iter().any(|(s, _)| *s == r), "{name}: v{v} in unsaved {r:?}");
+        }
+        let mut slots: Vec<i32> = p.loc.iter().filter_map(|l| match l { Loc::Slot(n) => Some(*n), _ => None }).chain(p.saved.iter().map(|s| s.1)).collect();
+        slots.sort();
+        assert!(slots.windows(2).all(|w| w[0] != w[1]), "{name}: two values share a slot");
+        assert!(slots.first().is_none_or(|&n| n >= -p.frame), "{name}: a slot below the frame");
+
+        let mut entry: State = [None; 16];
+        for &v in &p.f.params {
+            let Some(r) = reg(v) else { continue };
+            assert!(p.f.abi == Abi::Internal || CALLEE_SAVED.contains(&r), "{name}: param v{v} in {r:?}");
+            assert!(entry[r as usize].replace(v).is_none(), "{name}: two params in {r:?}");
+        }
+        let mut at: Vec<Option<State>> = vec![None; p.f.blocks.len()];
+        at[0] = Some(entry);
+        let mut todo = vec![0 as BlockId];
+        while let Some(b) = todo.pop() {
+            let mut s = at[b as usize].unwrap();
+            for i in &p.f.blocks[b as usize] {
+                i.uses(|v| if let Some(r) = reg(v) {
+                    assert_eq!(s[r as usize], Some(v), "{name}: block {b}: {i:?} reads v{v} from {r:?}");
+                    assert!(clobbers(i) != Some(true) || CALLEE_SAVED.contains(&r), "{name}: {i:?} loads {r:?} after overwriting it");
+                });
+                if clobbers(i).is_some() { for r in CALLER_SAVED { s[r as usize] = None } }
+                let (d, mut left) = (i.def(), s);
+                if let Some(d) = d {
+                    // A checked operation may work in its result's register before it jumps.
+                    if let Some(r) = reg(d) { s[r as usize] = Some(d); if !p.keep_old[d as usize] { left[r as usize] = None } }
+                }
+                for t in i.clone().targets() {
+                    let old = at[*t as usize];
+                    let new = match old { None => left, Some(o) => std::array::from_fn(|r| o[r].filter(|_| o[r] == left[r])) };
+                    if old != Some(new) { at[*t as usize] = Some(new); todo.push(*t) }
+                }
+            }
+        }
+    }
+
+    /// The checker above on every function of every test program, for both targets, with and without --leak-check.
+    #[test]
+    fn registers_hold_what_is_read() {
+        use crate::{codegen::Target, lower, modules, types};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut dirs, mut files, mut funcs, mut in_regs) = (vec![root.join("tests"), root.join("tools/winpack")], vec![], 0, 0);
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                if e.is_dir() { dirs.push(e) } else if e.extension().is_some_and(|x| x == "rus") { files.push(e) }
+            }
+        }
+        for path in files {
+            let Ok((mut prog, names, mut fixes, autofix)) = modules::load(&path) else { continue };
+            if types::check_with_autofix(&mut prog, &autofix, &mut fixes).is_err() { continue }
+            for (target, leak) in [(Target::Linux, false), (Target::Linux, true), (Target::Windows, false), (Target::Windows, true)] {
+                for f in &lower::lower(&prog, &names, leak, target).funcs {
+                    let p = plan(f);
+                    check(&p);
+                    funcs += 1;
+                    in_regs += p.loc.iter().filter(|l| matches!(l, Loc::Reg(_))).count();
+                }
+            }
+        }
+        assert!(funcs > 10_000 && in_regs > 100_000, "only {funcs} functions with {in_regs} vregs in registers checked");
+    }
 }
