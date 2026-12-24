@@ -1122,12 +1122,11 @@ impl<'a> C<'a> {
                     self.args(&ps, args, l, c)?;
                     *ret
                 } else if name == "print" {
-                    if args.len() != 1 {
-                        return err(l, c, arg_count(1, args.len()));
-                    }
-                    let t = self.expr(&args[0], None)?;
-                    if !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str) {
-                        return err(args[0].line, args[0].col, format!("cannot print {}", self.show(&t)));
+                    for a in args {
+                        let t = self.expr(a, None)?;
+                        if !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str) {
+                            return err(a.line, a.col, format!("cannot print {}", self.show(&t)));
+                        }
                     }
                     Type::Void
                 } else if name == "error" {

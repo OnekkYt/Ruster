@@ -1,0 +1,18 @@
+n = 3
+1 2.5 true false xy -0.0 inf
+
+
+ 
+a  b
+żółw -9223372036854775808 日本
+say 1
+say 2
+say 3
+2 then 4 6
+Ada! 2 Bob
+1 2 2 3
+n4 4! 2 end
+ok 4
+err odd 5
+
+done

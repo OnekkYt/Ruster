@@ -1409,6 +1409,34 @@ impl<'a> Cx<'a> {
         b
     }
 
+    /// The int, float, bool or str `e` as a str.
+    fn text(&mut self, e: &Expr) -> V {
+        match ty(e) {
+            Type::Float => {
+                let x = self.val(e);
+                self.call("rt_float_to_str", vec![x])
+            }
+            Type::Int => {
+                let n = self.val(e);
+                self.call("rt_int_to_str", vec![n])
+            }
+            Type::Bool => {
+                let (r, t, end) = (self.f.vreg(), self.f.block(), self.f.block());
+                let (b, no) = (self.val(e), self.strlit("false"));
+                self.push(Copy(r, no));
+                self.push(Branch(b, t, end));
+                self.goto(t);
+                let yes = self.strlit("true");
+                self.push(Copy(r, yes));
+                self.push(Jump(end));
+                self.goto(end);
+                r
+            }
+            Type::Str => self.val(e),
+            t => unreachable!("checker rejects {t:?} as text"),
+        }
+    }
+
     fn expr_unwrapped(&mut self, e: &Expr) -> Option<V> {
         Some(match &e.kind {
             ExprKind::Int(n) => self.konst(*n),
@@ -1506,6 +1534,22 @@ impl<'a> Cx<'a> {
                 self.dec(c);
                 return dst;
             }
+            ExprKind::Call { name, args } if name == "print" && args.len() != 1 => {
+                let (n, refs) = (self.konst(args.len() as i64), self.konst(1));
+                let l = self.call("rt_list_new", vec![n, refs]);
+                let mark = self.mark();
+                self.hold(l);
+                for a in args {
+                    let t = self.text(a);
+                    self.push(Call(None, "rt_list_push".into(), vec![l, t]));
+                }
+                self.unhold(mark);
+                let sep = self.strlit(" ");
+                let line = self.call_rt("rt_list_join", vec![l, sep]);
+                self.push(Call(None, "rt_print_str".into(), vec![line]));
+                self.dec(line);
+                return None;
+            }
             ExprKind::Call { name, args } if name == "print" => {
                 let rt = match ty(&args[0]) {
                     Type::Int => "rt_print_int",
@@ -1594,26 +1638,7 @@ impl<'a> Cx<'a> {
                 self.push(FToInt(r, x, bad));
                 r
             }
-            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Float && name == "to_str" => {
-                let x = self.val(recv);
-                self.call("rt_float_to_str", vec![x])
-            }
-            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Int && name == "to_str" => {
-                let n = self.val(recv);
-                self.call("rt_int_to_str", vec![n])
-            }
-            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Bool && name == "to_str" => {
-                let (r, t, end) = (self.f.vreg(), self.f.block(), self.f.block());
-                let (b, no) = (self.val(recv), self.strlit("false"));
-                self.push(Copy(r, no));
-                self.push(Branch(b, t, end));
-                self.goto(t);
-                let yes = self.strlit("true");
-                self.push(Copy(r, yes));
-                self.push(Jump(end));
-                self.goto(end);
-                r
-            }
+            ExprKind::Method { recv, name, .. } if name == "to_str" => self.text(recv),
             ExprKind::Method { recv, name, .. } if name == "unwrap" => {
                 let (o, ok, tag) = (self.val(recv), self.f.block(), self.f.vreg());
                 self.push(Load(tag, o, 16));

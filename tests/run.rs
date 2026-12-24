@@ -3611,3 +3611,18 @@ fn keyword_hints_wait_for_earlier_errors() {
     let src = "use autofix\nfn main():\n    let x: int = \"s\"\n    retry\n    while true: braek\n";
     assert_eq!(build_files("hint_order", &[("main.rus", src)]).1, "main.rus:5:17: fixed 'braek' -> 'break'\nmain.rus:3:18: error: expected int, found str\n");
 }
+
+/// `print` of several values from many threads: every line arrives whole.
+#[test]
+fn printed_values_of_many_threads_stay_on_their_line() {
+    let src = "fn work(id: int):\n    for i in 0..200:\n        print(\"thread\", id, \"line\", i, i.to_float() / 2.0, true)\n\nfn main():\n    let ts: list[thread] = []\n    for id in 0..8:\n        ts.push(spawn(fn(): work(id)))\n    for t in ts:\n        t.join()\n";
+    let dir = temp_project("print_threads", &[("main.rus", src)]);
+    let (code, out, err) = run_program(&dir.join("main.rus"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let mut got: Vec<&str> = out.lines().collect();
+    let mut want: Vec<String> = (0..8).flat_map(|t| (0..200).map(move |i| format!("thread {t} line {i} {:?} true", i as f64 / 2.0))).collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
