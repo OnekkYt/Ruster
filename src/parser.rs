@@ -701,6 +701,9 @@ impl<'a> P<'a> {
                         Pattern::Err(self.ident()?)
                     } else if matches!(self.peek(), Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Kw("true" | "false") | Tok::Op("-")) {
                         Pattern::Lit(self.literal()?)
+                    } else if self.is_kw("else") {
+                        let (l, c) = self.pos();
+                        return err(l, c, "expected a name, found `else` (write '_:' for all other values)");
                     } else {
                         let name = self.ident()?;
                         self.variant_pattern(name)?

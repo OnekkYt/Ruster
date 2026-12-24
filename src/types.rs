@@ -43,6 +43,8 @@ use crate::error::{err, CompileError};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+/// Hint for a number or bool that is added to a str.
+const TO_TEXT: &str = " (use '.to_str()' to make it text)";
 type R<T> = Result<T, CompileError>;
 
 struct C<'a> {
@@ -828,7 +830,11 @@ impl<'a> C<'a> {
                     }
                 }
                 let tt = self.expr(target, None)?;
-                self.coerce(&tt, value)?;
+                self.coerce(&tt, value).map_err(|mut e| {
+                    let number = ["int", "float", "bool"].iter().any(|t| e.msg == format!("expected str, found {t}"));
+                    if *op == Some(BinOp::Add) && number && (e.line, e.col) == (value.line, value.col) { e.msg += TO_TEXT; }
+                    e
+                })?;
                 match op {
                     None => {}
                     Some(BinOp::Add) if matches!(tt, Type::Int | Type::Float | Type::Str) => {}
@@ -1091,7 +1097,7 @@ impl<'a> C<'a> {
                     return err(l, c, format!("cannot {} {} and {}", verb, self.show(&ta), self.show(&tb)));
                 }
                 if (op, &ta) == (&BinOp::Add, &Type::Str) && matches!(tb, Type::Int | Type::Float | Type::Bool) {
-                    return err(b.line, b.col, format!("expected str, found {} (use '.to_str()' to make it text)", self.show(&tb)));
+                    return err(b.line, b.col, format!("expected str, found {}{TO_TEXT}", self.show(&tb)));
                 }
                 self.want(&ta, &tb, b.line, b.col)?;
                 match op {
@@ -1320,6 +1326,10 @@ impl<'a> C<'a> {
                     (Type::List(t), "sort") if matches!(**t, Type::Int | Type::Float | Type::Str) => { self.args(&[], args, l, c)?; Type::Void }
                     (Type::List(_), "sort") => return err(l, c, format!("cannot sort {} (use sort_by)", self.show(&tr))),
                     (Type::List(t), "sort_by") => {
+                        if let [Expr { kind: ExprKind::Closure { ret: None, .. }, line, col, .. }] = args.as_slice() {
+                            let t = self.show(t);
+                            return err(*line, *col, format!("sort_by needs a function with a bool result (write 'fn(a: {t}, b: {t}) -> bool: ...')"));
+                        }
                         self.args(&[Type::Fn(vec![(**t).clone(), (**t).clone()], Box::new(Type::Bool))], args, l, c)?;
                         Type::Void
                     }

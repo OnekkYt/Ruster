@@ -161,7 +161,7 @@ pub const METHOD_ALIASES: &[(&str, &str)] = &[
 const OTHER_MEANING: &[&str] = &[
     "xor", "nor", "nand", "band", "bor", "bnot", // operators
     "splice", "substr", "Substring", "top", "rfind", "clone", "cloned", "closed", "check", "weight", "right", "set", // methods
-    "sorted", "reversed", "reserve", "lstrip", "rstrip", "ltrim", "rtrim", "isupper", "islower", "is_upper", "is_lower", "isUpperCase", "isLowerCase",
+    "sorted", "reversed", "reserve", "lstrip", "rstrip", "ltrim", "rtrim", "triml", "trimr", "sorted_by", "sortedBy", "revert", "isupper", "islower", "is_upper", "is_lower", "isUpperCase", "isLowerCase",
     "eprint", "eprintln", "sprint", "sprintf", "perror", "paint", "point", "front", "prime", "min", "max", "abs", "sum", // functions
     "catch", "retry", // statements
 ];

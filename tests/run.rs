@@ -3588,6 +3588,9 @@ fn beginner_hints() {
         ("print(\"n = \" + 5)", "3:20: error: expected str, found int (use '.to_str()' to make it text)"),
         ("print(\"n = \" + 5.5 + \"!\")", "3:20: error: expected str, found float (use '.to_str()' to make it text)"),
         ("print(\"n = \" + true)", "3:20: error: expected str, found bool (use '.to_str()' to make it text)"),
+        ("var s = \"n\"\n    s += 5", "4:10: error: expected str, found int (use '.to_str()' to make it text)"),
+        ("[\"b\"].sort_by(fn(a: str, b: str): return a < b)", "3:19: error: sort_by needs a function with a bool result (write 'fn(a: str, b: str) -> bool: ...')"),
+        ("match 5:\n        1: print(1)\n        else: print(2)", "5:9: error: expected a name, found `else` (write '_:' for all other values)"),
         // no hint: nothing to convert, or another operator
         ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int]"),
         ("print(\"5\" == 5)", "3:18: error: expected str, found int"),
@@ -3610,6 +3613,9 @@ fn beginner_hints() {
 #[test]
 fn unsafe_fixes_are_only_suggested() {
     for (body, want) in [
+        // trims one end only; returns a new list; undoes
+        ("print(\" a\".triml())", "3:11: error: no method 'triml' on str (did you mean 'trim'?)"),
+        ("[2, 1].revert()", "3:5: error: no method 'revert' on list[int] (did you mean 'reverse'?)"),
         // a forgotten `let`: the fix would overwrite `names`
         ("var names = [\"x\"]\n    name = [\"n\"]\n    name.push(\"q\")", "4:5: error: unknown name 'name' (did you mean 'names'?)"),
         // the closest variable is a `let`
