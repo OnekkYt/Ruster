@@ -9,7 +9,10 @@ A compiler written in Rust (std only) that emits Linux x86-64 ELF (static with n
     ./target/release/ruster run app.rus        # build and run
     ./target/release/ruster run app.rus -- a b # the same with arguments for the program
     ./target/release/ruster build --target windows app.rus   # writes ./app.exe
+    ./target/release/ruster check app.rus      # only looks for errors, writes nothing
     # options: -o <out>, --leak-check (exit 102 and report if objects leak), --target linux|windows
+
+Colours, a Run button and red underlines for errors in VS Code: `bash tools/vscode/build.sh` makes the extension, see [its README](tools/vscode/README.md).
 
 ## Supported now
 

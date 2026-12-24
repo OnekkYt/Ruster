@@ -4215,3 +4215,35 @@ fn list_folders() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `ruster check` says what `build` says, writes nothing and runs nothing.
+#[test]
+fn check_command() {
+    let files = [
+        ("good.rus", "use part\n\nfn main():\n    print(part.f(1))\n"),
+        ("part.rus", "fn f(n: int) -> int:\n    return n + 1\n"),
+        ("bad.rus", "fn main():\n    print(cuont)\n"),
+        ("fixed.rus", "use autofix\n\nfn main():\n    println(\"hi\")\n"),
+        ("fixed_bad.rus", "use autofix\n\nfn main():\n    println(\"hi\")\n    print(1 + \"a\")\n"),
+    ];
+    let dir = temp_project("check", &files);
+    let run = |args: &[&str]| {
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(args).current_dir(&dir).output().unwrap();
+        (r.status.code(), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+    };
+    let fixed = "fixed.rus:4:5: fixed 'println' -> 'print'\n";
+    assert_eq!(run(&["check", "good.rus"]), (Some(0), String::new(), String::new()));
+    assert_eq!(run(&["check", "fixed.rus"]), (Some(0), String::new(), fixed.into()));
+    for bad in ["bad.rus", "fixed_bad.rus", "none.rus"] {
+        let r = run(&["check", bad]);
+        assert_eq!((r.0, r.1.as_str()), (Some(1), ""), "{bad}");
+        assert_eq!(r, run(&["build", bad]), "{bad}");
+    }
+    assert!(run(&["check", "bad.rus"]).2.starts_with("bad.rus:2:11: error: unknown name 'cuont'"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len(), "check wrote a file");
+    for args in [&["check"][..], &["check", "good.rus", "-o", "x"], &["check", "good.rus", "--", "a"], &["check", "good.rus", "--leak-check"], &["check", "good.rus", "bad.rus"]] {
+        let r = run(args);
+        assert!(r.0 == Some(2) && r.2.starts_with("usage: "), "{args:?}: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

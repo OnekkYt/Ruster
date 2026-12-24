@@ -31,10 +31,11 @@ their own PC. Read this whole file before changing anything.
 | `src/x86.rs`, `src/codegen.rs` | Own instruction encoder (every encoding has an objdump-verified byte test) and IR → machine code. |
 | `src/opt.rs` | Per function, before codegen: constant folding, dropping `rt_inc`/`rt_dec` pairs that cancel out, block order, liveness, and a register or stack slot for every vreg. The IR is not SSA and nothing can take a vreg's address; keep it that way. |
 | `src/elf.rs`, `src/pe.rs` | Executable writers. PE image base is **0x400000** (must stay below 4 GiB, see below). `.rsrc` manifest for GUI builds. |
-| `src/main.rs` | CLI: `ruster build|run <file.rus> [-o out] [--leak-check] [--target windows|linux] [-- <program arguments>]`. |
+| `src/main.rs` | CLI: `ruster build|run <file.rus> [-o out] [--leak-check] [--target windows|linux] [-- <program arguments>]`, `ruster check <file.rus>` (errors only; the VS Code extension uses it). |
 | `tests/run.rs` | Integration harness (see Testing). |
 | `tests/programs`, `tests/panics`, `tests/errors`, `tests/ui` | Test programs (see Testing). |
 | `tools/winpack.sh`, `tools/winpack/` | Builds the Windows test pack zip the owner runs on their PC. |
+| `tools/vscode/` | The VS Code extension (plain JavaScript, no dependencies); `build.sh` writes `target/ruster-<version>.vsix`. A new keyword, built-in function or type needs a word in `syntaxes/ruster.tmLanguage.json`. |
 
 ## Commands
 
