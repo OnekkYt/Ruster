@@ -348,7 +348,8 @@ fn rt_ui_list_select() -> Func {
     let path = sysv(&mut f, GTK, "gtk_tree_path_new_from_indices", vec![i, stop]);
     quietly(&mut f, |f| {
         sysv_void(f, GTK, "gtk_tree_view_set_cursor", vec![tv, path, zero, zero]);
-        sysv_void(f, GTK, "gtk_tree_view_scroll_to_cell", vec![tv, path, zero, zero]);
+        // its last two arguments are floats (0 has the bits of 0.0f)
+        f.push(CallSysV(None, GTK, "gtk_tree_view_scroll_to_cell", vec![tv, path, zero, zero], vec![zero, zero]));
     });
     sysv_void(&mut f, GTK, "gtk_tree_path_free", vec![path]);
     f.push(Store(w, LAST_INDEX, i));
