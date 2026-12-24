@@ -1,0 +1,18 @@
+use random
+
+# Threads that draw at the same moment, the first draws included, never get the same number.
+fn main():
+    let ch: channel[list[int]] = channel()
+    for i in 0..8:
+        spawn(fn():
+            var xs: list[int] = []
+            for j in 0..2000:
+                xs.push(random.int(-9223372036854775808, 9223372036854775807))
+            ch.send(xs)
+        )
+    var seen: map[int, bool] = {}
+    for i in 0..8:
+        if let xs = ch.recv():
+            for x in xs:
+                seen[x] = true
+    print(seen.len())

@@ -1554,13 +1554,15 @@ mod pe_tests {
     }
 
     /// `ruster build --target windows` on every test program: a well-formed PE (strict walk and `objdump -x`),
-    /// kernel32 imports only, every import call 16-aligned.
+    /// kernel32 imports only (and the one DLL that `random` and `os` need), every import call 16-aligned.
     #[test]
     fn programs_build_for_windows() {
         for p in super::rus_files("programs").into_iter().chain(super::rus_files("panics")) {
             let bin = build_windows(&p);
             let pe = parse(bin.clone());
-            assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"), "{}: {:?}", p.display(), pe.imports);
+            let src = std::fs::read_to_string(&p).unwrap();
+            let extra = |d: &str| (d == "bcrypt.dll" && src.contains("use random")) || (d == "shell32.dll" && src.contains("use os"));
+            assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll" || extra(d)), "{}: {:?}", p.display(), pe.imports);
             assert_eq!(pe.subsystem, 3, "{}: console programs stay console programs", p.display());
             let path = tmp_exe(&format!("{}.exe", p.file_stem().unwrap().to_string_lossy()), &bin);
             let (x, d) = (objdump("-x", &path), objdump("-d", &path));
@@ -1664,6 +1666,32 @@ mod pe_tests {
         for s in ["GetConsoleMode", "ReadConsoleW", "WideCharToMultiByte", "ReadFile"] {
             assert!(io.contains(&s.to_string()), "nul_path.rus lacks {s}: {io:?}");
         }
+    }
+
+    /// Each function of `time`, `random` and `os` brings its own imports and no others, each from the DLL that exports it.
+    #[test]
+    fn std_modules_import_only_what_they_call() {
+        let dir = std::env::temp_dir().join(format!("ruster_stdimp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (module, call, want) in [
+            ("time", "print(time.now())", &["kernel32.dll!GetSystemTimePreciseAsFileTime"][..]),
+            ("time", "print(time.ticks())", &["kernel32.dll!QueryPerformanceCounter", "kernel32.dll!QueryPerformanceFrequency"]),
+            ("time", "time.sleep(1)", &["kernel32.dll!Sleep"]),
+            ("random", "print(random.int(1, 6))", &["bcrypt.dll!BCryptGenRandom", "kernel32.dll!QueryPerformanceCounter"]),
+            ("random", "print(random.float())", &["bcrypt.dll!BCryptGenRandom", "kernel32.dll!QueryPerformanceCounter"]),
+            ("random", "random.seed(1)", &[]),
+        ] {
+            let imports = |src: String| -> std::collections::BTreeSet<String> {
+                std::fs::write(dir.join("main.rus"), src).unwrap();
+                parse(build_windows(&dir.join("main.rus"))).imports.into_iter().flat_map(|(d, s)| s.into_iter().map(move |(n, _)| format!("{d}!{n}"))).collect()
+            };
+            // the program without the call has everything else it needs: memory, printing numbers
+            let base = "fn main():\n    print([1.5, 2.0].len())\n    print(1.5)\n";
+            let plain = imports(base.into());
+            let with = imports(format!("use {module}\n\n{base}    {call}\n"));
+            assert_eq!(with.difference(&plain).map(String::as_str).collect::<Vec<_>>(), want, "{call}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3658,4 +3686,13 @@ fn std_module_typos() {
     // not a use of the std module: the variable is meant
     assert_eq!(fix("stdtypo3", "fn main():\n    let times = [1]\n    print(time.len())\n"),
         "main.rus:3:11: error: unknown name 'time' (did you mean 'times'?)\n");
+}
+
+/// Without `random.seed` every run draws other numbers.
+#[test]
+fn unseeded_random_differs_between_runs() {
+    let src = "use random\n\nfn main():\n    print(random.int(-9223372036854775808, 9223372036854775807))\n    print(random.float())\n";
+    let runs = ["rnd1", "rnd2"].map(|tag| project_output(tag, "main.rus", &[("main.rus", src)]).unwrap());
+    let (a, b): (Vec<&str>, Vec<&str>) = (runs[0].lines().collect(), runs[1].lines().collect());
+    assert!(a.len() == 2 && b.len() == 2 && a[0] != b[0] && a[1] != b[1], "{runs:?}");
 }

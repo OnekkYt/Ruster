@@ -1,0 +1,6 @@
+# panic: random_range.rus:6: random.int needs lo <= hi
+use random
+
+fn main():
+    print(random.int(3, 3))
+    print(random.int(4, 3))

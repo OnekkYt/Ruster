@@ -758,9 +758,23 @@ fn rt_time_sleep() -> Func {
     f.finish()
 }
 
+/// os_random_seed() -> 64 bits from Windows' random generator, or the performance counter if that fails.
+/// BCryptGenRandom(no handle, buffer, bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG); kernel32 has no such function.
+fn os_random_seed() -> Func {
+    let mut f = FnBuilder::new("os_random_seed", 0);
+    let (zero, eight, system) = (k(&mut f, 0), k(&mut f, 8), k(&mut f, 2));
+    let p = call(&mut f, "rt_mem_alloc", vec![eight]);
+    f.push(CallImport(None, K32, "QueryPerformanceCounter", vec![p]));
+    f.push(CallImport(None, "bcrypt.dll", "BCryptGenRandom", vec![zero, p, eight, system]));
+    let v = load(&mut f, p, 0);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
 /// The Win32 calls behind `time`, `random` and `os` (see sys.rs).
 pub fn add_std_os(m: &mut Module) {
-    m.funcs.extend([rt_time_now(), rt_time_ticks(), rt_time_sleep()]);
+    m.funcs.extend([rt_time_now(), rt_time_ticks(), rt_time_sleep(), os_random_seed()]);
 }
 
 pub fn add_os_windows(m: &mut Module, threaded: bool) {

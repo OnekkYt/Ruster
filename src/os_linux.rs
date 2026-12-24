@@ -566,6 +566,20 @@ fn rt_time_sleep() -> Func {
     f.finish()
 }
 
+/// os_random_seed() -> 64 bits from getrandom, or the nanoseconds of the clock if a kernel or sandbox refuses it.
+fn os_random_seed() -> Func {
+    let mut f = FnBuilder::new("os_random_seed", 0);
+    let (size, zero, eight) = (k(&mut f, 16), k(&mut f, 0), k(&mut f, 8));
+    let p = call(&mut f, "rt_mem_alloc", vec![size]);
+    sys(&mut f, 228, &[zero, p]);
+    let nsec = bin(&mut f, BinOp::Add, p, eight);
+    sys(&mut f, 318, &[nsec, eight, zero]);
+    let v = load(&mut f, nsec, 0);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
 /// The system calls behind `time`, `random` and `os` (see sys.rs).
 pub fn add_std_os(m: &mut Module) {
     m.funcs.extend([
@@ -577,6 +591,7 @@ pub fn add_std_os(m: &mut Module) {
             bin(f, BinOp::Add, whole, ms)
         }),
         rt_time_sleep(),
+        os_random_seed(),
     ]);
 }
 

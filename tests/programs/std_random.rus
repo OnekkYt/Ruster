@@ -1,0 +1,47 @@
+use random
+
+fn show(lo: int, hi: int, n: int):
+    var parts: list[str] = []
+    for i in 0..n:
+        parts.push(random.int(lo, hi).to_str())
+    print(parts.join(" "))
+
+fn main():
+    let min = -9223372036854775808
+    let max = 9223372036854775807
+    # a seed gives the same numbers on every system
+    random.seed(1234567)
+    show(min, max, 4)
+    show(1, 6, 20)
+    show(-3, 3, 20)
+    show(5, 5, 3)
+    show(max - 1, max, 6)
+    show(min, min + 1, 6)
+    for i in 0..3:
+        print(random.float())
+    random.seed(0)
+    show(0, 999, 8)
+    random.seed(-1)
+    show(0, 999, 8)
+    random.seed(0)
+    show(0, 999, 8)
+    # no bias: a remainder of 64 bits would hit the lower part of this range 75% of the time, not 67%
+    let third = 2305843009213693952
+    var low = 0
+    for i in 0..30000:
+        if random.int(-third, third * 2 - 1) < third:
+            low += 1
+    print(low > 19600 and low < 20400)
+    var faces = [0, 0, 0, 0, 0, 0]
+    var sum = 0.0
+    for i in 0..60000:
+        let face = random.int(0, 5)
+        faces[face] = faces[face] + 1
+        let x = random.float()
+        if x < 0.0 or x >= 1.0:
+            print("float out of range")
+        sum += x
+    for n in faces:
+        if n < 9500 or n > 10500:
+            print("biased")
+    print(sum > 29500.0 and sum < 30500.0)
