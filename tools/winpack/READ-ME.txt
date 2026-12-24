@@ -29,7 +29,10 @@ PART 2 - BY HAND (about 5 minutes; after part 1; everything is in the folder "by
    blue, orange, red.
 7. Resize and maximize that window, minimize it and bring it back: the grid always fills it, the numbers in the text
    change with the size, nothing of the old picture is left behind.
-8. Optional: set Settings > System > Display > Scale to 125% or 150% and repeat steps 6 and 7. The picture looks the
+8. Double-click widgets_demo.exe. Type a task and press Enter: it joins the list. Double-click a task and answer Yes: it is
+   gone. Draw dots with the mouse, change the colour and "Filled". File > Save notes... saves the big text box; save a
+   second time with the same name: Windows asks first. Type Polish letters with the right Alt key in the text box.
+9. Optional: set Settings > System > Display > Scale to 125% or 150% and repeat steps 6 to 8. The picture looks the
    same, only bigger. Then set the scale back.
 
 Write down the number of every step where something was different, and what you saw (a screenshot helps).

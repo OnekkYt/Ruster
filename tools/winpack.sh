@@ -60,7 +60,7 @@ done
 seq -f 'line %.0f zażółć gęślą jaźń' 0 99999 > "$pack/files/src/big_output.expected"
 
 # By hand.
-for n in echo notes_window canvas_demo; do
+for n in echo notes_window canvas_demo widgets_demo; do
   (cd "$mine" && "$rus" build --target "$target" --leak-check $n.rus -o "$pack/by-hand/$n.exe")
 done
 cp "$mine/echo-test.bat" "$pack/by-hand/"

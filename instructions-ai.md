@@ -30,7 +30,7 @@ their own PC. Read this whole file before changing anything.
 | `src/sys.rs` | `time`, `random`, `os`: signatures and runtime (`rt_time_*`, `rt_random_*`, `rt_os_*`); their system calls are in `add_std_os` of the `os_*` files. Data is added only for a module in use, because unused data is not dropped. With `use os` on Linux, `_start` is `start_with_args` and the usual one is `rt_start`. |
 | `src/thread.rs` | Threads and channels runtime: `spawn`, `join`, `channel[T]`. The OS threads, locks and thread-local slots are in the `os_*` layer. |
 | `src/os_linux.rs`, `src/os_windows.rs` | The `os_*` layer (write/read/exit/alloc/free/open/close/delete/exists/init). Errors are **negative Linux errno numbers on both targets**. |
-| `src/ui_windows.rs` | Win32 UI runtime: window, message loop, EDIT/BUTTON, canvas + GDI, window procedures (Win64-entered IR functions). |
+| `src/ui_windows.rs`, `src/ui_windows_widgets.rs` | Win32 UI runtime: window, message loop, layout, EDIT/BUTTON, canvas + GDI, window procedures (Win64-entered IR functions); the second file has the parts of milestone 9 (labels, inputs, lists, menus, timers, dialogs, mouse, keys). |
 | `src/ui_linux.rs` | The same over GTK 3 (System V calls and callbacks). |
 | `src/ui_linux_widgets.rs` | Its second part: boxes, labels, inputs, checkboxes, lists, drop-downs, menus, timers, dialogs, mouse and keys. Object layout and box layout are described at the top of `ui_linux.rs`. |
 | `src/x86.rs`, `src/codegen.rs` | Own instruction encoder (every encoding has an objdump-verified byte test) and IR → machine code. |
@@ -99,7 +99,7 @@ cargo build --release --target x86_64-unknown-linux-musl  # portable Linux compi
 
 - Done: M1 Linux console core, M2 core language (floats, enums/match, `T?`, `T!`/try, maps, closures, modules, files/stdin, weak, copy), M3 Windows `.exe` output + `ruster.exe`, M4 Windows UI (window, text box, buttons, canvas), M5 Linux UI (GTK 3, dynamic ELF; plan `docs/superpowers/plans/2026-12-15-m5-linux-ui.md`), M6 threads + channels and M7 typo fixer (`use autofix`), M8 everyday library (`print` with several values, more `str`/`list` methods, `min`/`max`/`abs`, exponent floats; plan `docs/superpowers/plans/2026-12-24-m8-everyday-library.md`) and std modules `time`, `random`, `os`, `fs.append`, `fs.delete`, `fs.list`; M6 to M8 only on this branch.
 - **Run on Windows 11:** everything up to `2a16ac1` (M1–M8 and the optimizer in `src/opt.rs`), 281 of 281 pack tests on 2026-12-24. `main` is there. `print`/`to_str` of whole values, `==` by content and `in` came later and ran only on Linux and under Wine. Not tried by hand: Tab/Space/Esc in `notes_window`, 125%/150% display scaling. No further milestone is planned.
-- Known limits are listed in README "Limits" and the plans' deferred items (e.g. Windows paths > 260 chars, decimal printing 15 digits, canvas width/height truncation at fractional DPI, Enter on a focused button does nothing).
+- Known limits are listed in README "Limits" and the plans' deferred items (e.g. Windows paths > 260 chars, decimal printing 15 digits, moving an open window to a monitor with another scale).
 
 ## Notes from the M5 handoff (M5 is done; kept for reference)
 
