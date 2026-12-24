@@ -121,6 +121,7 @@ fn pass(prog: &Program, autofix: &[bool], edit: &RefCell<Option<Edit>>, done: &m
 fn apply(prog: &mut Program, e: Edit) {
     let enums = prog.enums.iter().map(|e| e.name.clone()).collect();
     let mut a = Apply { modules: prog.uses[e.fix.file].clone(), enums, e, hit: false };
+    for t in prog.consts.iter_mut().filter_map(|c| c.ty.as_mut()) { a.ty(t); }
     for s in &mut prog.structs {
         for (_, t, _) in &mut s.fields { a.ty(t); }
     }
@@ -377,11 +378,39 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program, done: &mut usize) -> R<()> {
             }
         }
     }
+    for (i, k) in prog.consts.iter().enumerate() {
+        c.file = k.file;
+        c.prefix = prefix_of(&k.name);
+        let short = &k.name[c.prefix.len()..];
+        let what = if BUILTINS.contains(&short) || NUMBER_FNS.iter().any(|(n, _)| *n == short) {
+            "a built-in function"
+        } else if prog.fns.iter().any(|f| f.name == k.name) {
+            "a function name"
+        } else if prog.structs.iter().any(|s| s.name == k.name) {
+            "a struct name"
+        } else if prog.enums.iter().any(|e| e.name == k.name) {
+            "an enum name"
+        } else if prog.uses[k.file].iter().any(|m| m == short) {
+            "a module name"
+        } else if short == "_" {
+            return err(k.line, k.col, "'_' cannot be the name of a constant");
+        } else if prog.consts[..i].iter().any(|o| o.name == k.name) {
+            return err(k.line, k.col, format!("duplicate constant '{short}'"));
+        } else {
+            let t = c.expr(&k.value, None)?;
+            if let Some(want) = &k.ty {
+                let want = c.resolve(want, k.line, k.col)?;
+                c.want(&want, &t, k.value.line, k.value.col)?;
+            }
+            continue;
+        };
+        return err(k.line, k.col, format!("'{short}' is {what}"));
+    }
     for f in &prog.fns {
         c.file = f.file;
         c.prefix = prefix_of(&f.name);
         let short = &f.name[c.prefix.len()..];
-        if matches!(short, "print" | "error" | "copy" | "channel" | "spawn") {
+        if BUILTINS.contains(&short) {
             return err(f.line, f.col, format!("'{}' is a built-in function", short));
         }
         if short == "_" {
@@ -490,6 +519,9 @@ pub fn type_name(prog: &Program, t: &Type, short: bool) -> String {
         }
     }
 }
+
+/// Built-in functions whose names no function or constant may have.
+const BUILTINS: &[&str] = &["print", "error", "copy", "channel", "spawn"];
 
 /// Built-in functions on int or float, with their number of arguments; a function of the program with that name wins.
 pub const NUMBER_FNS: &[(&str, usize)] = &[("min", 2), ("max", 2), ("abs", 1)];
@@ -643,6 +675,7 @@ impl<'a> C<'a> {
                 pool.extend(plain(self.prog.uses[self.file].iter().map(|m| m.as_str()).filter(|m| *m != "autofix")));
             }
         }
+        pool.extend(self.declared(n, self.prog.consts.iter().map(|c| c.name.as_str())).into_iter().filter(|(w, _)| n.contains('.') || self.lookup(w).is_none()));
         if base == Some(true) {
             pool.extend(self.declared(n, self.prog.enums.iter().map(|e| e.name.as_str())));
         }
@@ -655,7 +688,7 @@ impl<'a> C<'a> {
     /// Type of `x` in `x.name`; `enums`: `x` could be meant as an enum.
     fn base(&self, x: &Expr, enums: bool) -> R<Type> {
         match &x.kind {
-            ExprKind::Name(n) if self.lookup(n).is_none() && !self.fns.contains_key(n.as_str()) => self.unknown_name(x, n, None, Some(enums)),
+            ExprKind::Name(n) if self.lookup(n).is_none() && !self.fns.contains_key(n.as_str()) && self.prog.constant(n).is_none() => self.unknown_name(x, n, None, Some(enums)),
             _ => self.expr(x, None),
         }
     }
@@ -771,6 +804,9 @@ impl<'a> C<'a> {
         }
     }
 
+    /// `n` as this file writes it: without the module's own `m.`.
+    fn short<'n>(&self, n: &'n str) -> &'n str { n.strip_prefix(self.prefix.as_str()).unwrap_or(n) }
+
     fn show(&self, t: &Type) -> String { type_name(self.prog, t, false) }
 
     fn want(&self, want: &Type, got: &Type, line: u32, col: u32) -> R<()> {
@@ -865,6 +901,9 @@ impl<'a> C<'a> {
                     match self.lookup(n) {
                         Some((_, false, true)) => return err(s.line, s.col, format!("cannot assign to let variable '{}'", n)),
                         Some((_, false, false)) => return err(s.line, s.col, format!("cannot assign to '{}'", n)),
+                        None if self.prog.constant(n).is_some() => {
+                            return err(s.line, s.col, format!("cannot assign to the constant '{}'", self.short(n)));
+                        }
                         None => {
                             let (pool, at) = (self.locals(|_, _| true), (target.line, target.col, Place::Here));
                             let r = self.unknown(addr(n), n, pool, &[], at, format!("unknown name '{}'", n));
@@ -999,6 +1038,9 @@ impl<'a> C<'a> {
                     let Some((_, fields)) = variants.iter().find(|(v, _)| v == name) else {
                         let used = |v: &str| arms.iter().any(|a| !matches!(a.pat, Pattern::Wildcard) && pattern_parts(&a.pat).0 == v);
                         let pool = plain(variants.iter().map(|(v, _)| v.as_str()).filter(|v| !used(v)));
+                        if literals && self.prog.constant(&format!("{}{name}", self.prefix)).is_some() {
+                            return err(a.line, a.col, format!("expected {what}, found '{name}' (a constant cannot be a match arm; use `if`)"));
+                        }
                         let msg = if literals { format!("expected {what}, found '{name}'") } else { format!("{what} has no variant '{name}'") };
                         return self.unknown(addr(pat), name, pool, autofix::EXPR_ALIASES, (a.line, a.col, Place::Here), msg);
                     };
@@ -1094,6 +1136,7 @@ impl<'a> C<'a> {
             ExprKind::Name(n) => match (self.lookup(n), self.fns.get(n.as_str())) {
                 (Some((t, ..)), _) => t.clone(),
                 (None, Some((ps, r))) => Type::Fn(ps.clone(), Box::new(r.clone())),
+                (None, None) if let Some(k) = self.prog.constant(n) => self.expr(&k.value, None)?,
                 (None, None) => return self.unknown_name(e, n, expect, None),
             },
             ExprKind::List(items) => {
@@ -1201,6 +1244,8 @@ impl<'a> C<'a> {
                     };
                     self.args(&ps, args, l, c)?;
                     *ret
+                } else if self.prog.constant(name).is_some() {
+                    return err(l, c, format!("'{}' is not a function", self.short(name)));
                 } else if name == "print" {
                     for a in args {
                         let t = self.expr(a, None)?;
@@ -1252,7 +1297,7 @@ impl<'a> C<'a> {
                             }
                             Type::Thread
                         }
-                        ExprKind::Name(fn_name) if self.lookup(fn_name).is_none() => {
+                        ExprKind::Name(fn_name) if self.lookup(fn_name).is_none() && self.prog.constant(fn_name).is_none() => {
                             let Some((ps, ret)) = self.fns.get(fn_name.as_str()) else {
                                 let pool = self.fn_pool(fn_name, |(ps, ret)| ps.is_empty() && *ret == Type::Void);
                                 let at = (args[0].line, args[0].col, Place::Here);
@@ -1296,7 +1341,7 @@ impl<'a> C<'a> {
                             pool.extend(self.declared(name, crate::fs::FNS.iter().chain(crate::ui::FNS).copied()));
                             pool.extend(self.declared(name, crate::sys::FNS.iter().copied().filter(|n| crate::sys::is_std(self.prog, n))));
                         } else {
-                            pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
+                            pool.extend(plain(BUILTINS.iter().copied()));
                             pool.extend(plain(NUMBER_FNS.iter().filter(|(_, n)| *n == args.len()).map(|(n, _)| *n)));
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
@@ -1318,6 +1363,9 @@ impl<'a> C<'a> {
             }
             ExprKind::StructLit { name, fields } => {
                 let Some(i) = self.prog.structs.iter().position(|s| &s.name == name) else {
+                    if self.prog.constant(name).is_some() {
+                        return err(l, c, format!("'{}' is not a function", self.short(name))); // `LIMIT()` looks like a struct
+                    }
                     let pool = self.declared(name, self.prog.structs.iter().map(|s| s.name.as_str()));
                     return self.unknown(addr(name), name, pool, &[], (l, c, Place::Here), format!("unknown struct '{}'", name));
                 };
@@ -1366,7 +1414,7 @@ impl<'a> C<'a> {
                     let std = crate::modules::STD.contains(&m.as_str());
                     // `time` may also be a typo of a variable
                     let std = std && (!crate::sys::MODULES.contains(&m.as_str()) || crate::sys::signature(&format!("{m}.{name}")).is_some());
-                    if std && self.lookup(m).is_none() {
+                    if std && self.lookup(m).is_none() && self.prog.constant(m).is_none() {
                         return err(recv.line, recv.col, format!("'{}' is not imported (add 'use {}')", m, m));
                     }
                 }
@@ -1493,7 +1541,7 @@ mod tests {
     fn suggestion_pools_match_the_checker() {
         let b = |t| Box::new(t);
         let ex = |kind| Expr { kind, line: 1, col: 1, ty: RefCell::new(None), wrap: RefCell::new(None) };
-        let prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![vec![]] };
+        let prog = Program { consts: vec![], structs: vec![], enums: vec![], fns: vec![], uses: vec![vec![]] };
         let types = [
             Type::Int, Type::Float, Type::Bool, Type::Str, Type::Error, Type::Thread, Type::Channel(b(Type::Int)),
             Type::List(b(Type::Int)), Type::List(b(Type::Float)), Type::List(b(Type::Str)), Type::List(b(Type::Error)), Type::Option(b(Type::Int)), Type::Result(b(Type::Int)),

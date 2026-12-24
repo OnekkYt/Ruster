@@ -60,6 +60,18 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
                 notes = text.split("\n")
         return notes
 
+## Constants
+
+    let WIDTH = 640
+    let TITLE = "Snake"
+    let GRAVITY: float = -9.81
+
+    fn main():
+        print(f"{TITLE} is {WIDTH} wide")
+
+A `let` at the left edge is a constant: one number, text, `true` or `false`, seen in the whole file, also above its line, and as `game.WIDTH` in a file that says
+`use game`. Variables and parameters of the same name win where they are declared. Calculations, lists and `var` are not possible there: write a function, or pass a struct.
+
 ## Everyday library
 
     fn main():

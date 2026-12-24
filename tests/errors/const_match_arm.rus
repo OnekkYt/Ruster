@@ -1,0 +1,6 @@
+# error: 5:9: error: expected an int literal, found 'LIMIT' (a constant cannot be a match arm; use `if`)
+let LIMIT = 1
+fn main():
+    match 1:
+        LIMIT: print(1)
+        _: print(2)

@@ -4728,3 +4728,30 @@ fn deeply_nested_fstrings() {
         assert!(code == want && err.contains("nested too deeply") == (want == 1), "{n}: {code} {err}");
     }
 }
+
+/// A constant is its literal: the program is the same, byte for byte, as with the values written out.
+#[test]
+fn constants_are_their_literals() {
+    let body = "fn f(k: int) -> int: return k * N\nfn main():\n    var i = N\n    while B and i < 20:\n        i += N\n    print(S + \"!\", f(i), X * 2.0, N - 1, S.len(), [N], i % N)\n    \
+                let g = fn() -> str: return S\n    print(g(), f\"{N} {S}\")\n";
+    let named = format!("let N = 7\nlet S: str = \"ab\"\nlet X = 1.5\nlet B = true\n{body}");
+    let written = body.replace('N', "7").replace('S', "\"ab\"").replace('X', "1.5").replace('B', "true"); // no other capitals in it
+    let (c1, e1, a) = build_files("const_a", &[("main.rus", &named)]);
+    let (c2, e2, b) = build_files("const_b", &[("main.rus", &format!("\n\n\n\n{written}"))]);
+    assert_eq!((c1, e1.as_str(), c2, e2.as_str()), (0, "", 0, ""));
+    assert!(a == b);
+}
+
+#[test]
+fn constants_and_typos() {
+    let src = "use autofix\nuse m\nconst LIMIT = 5\nlte TOP: string = \"a\"\nfn main():\n    lte LIMIT = 6\n    print(LIMTI, f\"{TPO}\", m.LIMTI, m.NAEM.len())\n";
+    let (code, err, _) = build_files("const_fix", &[("main.rus", src), ("m.rus", "let LIMIT = 1\nlet NAME = \"b\"\n")]);
+    assert_eq!((code, err.as_str()), (0, "main.rus:3:1: fixed 'const' -> 'let'\nmain.rus:4:1: fixed 'lte' -> 'let'\nmain.rus:4:10: fixed 'string' -> 'str'\nmain.rus:6:5: fixed 'lte' -> 'let'\n\
+        main.rus:7:11: fixed 'LIMTI' -> 'LIMIT'\nmain.rus:7:21: fixed 'TPO' -> 'TOP'\nmain.rus:7:28: fixed 'm.LIMTI' -> 'm.LIMIT'\nmain.rus:7:37: fixed 'm.NAEM' -> 'm.NAME'\n"));
+    // an assignment to a name that is not there is never turned into one to a constant
+    let (code, err, _) = build_files("const_set", &[("main.rus", "use autofix\nlet LIMIT = 5\nfn main():\n    LIMTI = 6\n")]);
+    assert_eq!((code, err.as_str()), (1, "main.rus:4:5: error: unknown name 'LIMTI'\n"));
+    // a file with only constants replaces the std module of its name
+    let (code, err, _) = build_files("const_std", &[("main.rus", "use time\nfn main():\n    print(time.ZONE, time.now())\n"), ("time.rus", "let ZONE = 1\n")]);
+    assert!(code == 1 && err.contains("unknown function 'time.now' (this is the file time.rus"), "{err}");
+}

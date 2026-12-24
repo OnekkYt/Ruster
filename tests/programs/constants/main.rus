@@ -1,0 +1,58 @@
+use limits
+
+let WIDTH = 7
+let NAME: str = "Ada\t{x}"
+let RATIO: float = -2.5
+let MIN = -9223372036854775808
+
+fn area(h: int) -> int:
+    return WIDTH * h
+
+let DEBUG = true
+
+struct P:
+    x: int
+    name: str
+
+fn hidden(WIDTH: str) -> str:
+    return WIDTH + "!"
+
+fn scale(x: float) -> float: return x * RATIO
+
+fn main():
+    print(WIDTH, NAME, RATIO, MIN, DEBUG, LATER)
+    print(area(2), WIDTH - 1, -WIDTH, 100 / WIDTH, scale(2.0), -RATIO, RATIO.to_fixed(3))
+    print(NAME.len(), NAME + "!", NAME.upper(), f"{NAME} is {WIDTH}", NAME == "Ada", "d" in NAME, WIDTH in [7])
+    # locals and parameters of the same name win
+    print(hidden("p"))
+    let xs: list[int] = []
+    for i in 0..WIDTH: xs.push(i * WIDTH)
+    if DEBUG:
+        let WIDTH = 100
+        print(WIDTH)
+        for NAME in xs.slice(0, 2): print(NAME)
+        match "5".to_int():
+            some RATIO: print(RATIO)
+            none: print("none")
+    let f = fn(n: int) -> int: return n + WIDTH
+    let g = fn(DEBUG: int) -> int: return DEBUG + LATER
+    print(f(1), g(1), xs)
+    var n = WIDTH
+    n += WIDTH
+    n *= -WIDTH
+    let o: int? = WIDTH
+    let p = P(name: NAME, x: WIDTH)
+    p.x += limits.TOP
+    print(n, o, p, {NAME: WIDTH}, [NAME, "b"], xs[WIDTH - 1])
+    # constants of another file, which has its own WIDTH
+    print(limits.WIDTH, limits.TOP, limits.HELLO.len(), limits.twice(), limits.TOP + WIDTH, limits.show(limits.Kind.Big(n: limits.TOP)))
+    let ch: channel[str] = channel()
+    let t = spawn(fn(): ch.send(NAME + limits.HELLO))
+    print(ch.recv())
+    t.join()
+    match WIDTH:
+        7: print("seven")
+        _: print("other")
+    print(max(WIDTH, 3), copy(NAME), WIDTH.to_float(), error(NAME))
+
+let LATER = 3

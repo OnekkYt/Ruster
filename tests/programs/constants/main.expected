@@ -1,0 +1,14 @@
+7 Ada	{x} -2.5 -9223372036854775808 true 3
+14 6 -7 14 -5.0 2.5 -2.500
+7 Ada	{x}! ADA	{X} Ada	{x} is 7 false true true
+p!
+100
+0
+7
+5
+8 4 [0, 7, 14, 21, 28, 35, 42]
+-98 7 P(x: 17, name: "Ada\t{x}") {"Ada\t{x}": 7} ["Ada\t{x}", "b"] 42
+20 10 2 40 17 hi true Kind.Big(n: 20)
+Ada	{x}hi
+seven
+7 Ada	{x} 7.0 error("Ada\t{x}")

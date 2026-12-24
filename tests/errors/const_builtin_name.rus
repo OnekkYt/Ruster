@@ -1,0 +1,3 @@
+# error: 2:1: error: 'max' is a built-in function
+let max = 1
+fn main(): print(1)

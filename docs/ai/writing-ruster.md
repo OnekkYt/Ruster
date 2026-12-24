@@ -11,8 +11,8 @@ of a program that fails while running. A test of the compiler builds every one o
 
 ## 1. The rules that prevent most mistakes
 
-1. Only `use` lines (first), `struct`, `enum` and `fn` may stand at the left edge. No global variables, constants or
-   statements. The program starts in `fn main():`, which takes no parameters and returns nothing.
+1. Only `use` lines (first), `struct`, `enum`, `fn` and constants may stand at the left edge. A constant is `let MAX_SIZE = 100` with a plain number, text, `true` or
+   `false`: no calculation, no list. No global variables (`var`) or statements. The program starts in `fn main():`, which takes no parameters and returns nothing.
 2. A new variable needs `let` (never assigned again) or `var` (may be assigned again): `let a = 1`, `var n = 0`, then
    `n = 5` or `n += 1`. `x = 5` alone does not create `x`. There is no `n++`.
 3. Parameters, loop variables and names bound by `match` or `if let` cannot be assigned. Copy them: `var m = n`.
@@ -212,6 +212,25 @@ fn main():
 - A name you declare hides a built-in function of that name (`min`, `max`, `abs`; a variable also `print`). You cannot declare a function named `print`,
   `error`, `copy`, `channel` or `spawn`.
 - Very deep recursion (hundreds of thousands of calls) ends in `panic: stack overflow`; use a loop with a list as a stack there.
+
+Constants, visible in every function of the file and as `file.NAME` in others:
+
+```ruster
+let MAX_SIZE = 100
+let TITLE: str = "Snake"                 # the type may be left out
+let GRAVITY = -9.81
+
+fn area(side: int) -> int: return min(side, MAX_SIZE) * MAX_SIZE
+
+fn main():
+    print(f"{TITLE}: {area(7)}")         # -> Snake: 700
+    print(GRAVITY * 2.0)                 # -> -19.62
+    let MAX_SIZE = 5                     # a variable or parameter of the same name hides the constant
+    print(MAX_SIZE)                      # -> 5
+```
+
+The value is one `int`, `float`, `bool` or `str` literal, with `-` for a negative number. For a list, a struct or a calculated value write a function without parameters. A constant cannot be
+assigned, cannot have the name of a function, struct, enum, module or built-in function of the file, and cannot stand as a `match` arm: use `if`.
 
 ## 6. Statements
 
@@ -413,7 +432,7 @@ fn main():
 | `Shape::Circle { r: 2 }`, `mod::f()` | `Shape.Circle(r: 2)`, `mod.f()` |
 | `&x`, `clone()`, lifetimes, `impl`, traits, macros | nothing, `copy(x)`, nothing, functions |
 
-Things without a counterpart: a constant is a function, `fn max_size() -> int: return 100`. "One of several kinds" is an `enum`, a set is a `map[T, bool]`, bit operations are arithmetic (`x * 8`, `x / 8`, `x % 8`). For
+Things without a counterpart: "One of several kinds" is an `enum`, a set is a `map[T, bool]`, bit operations are arithmetic (`x * 8`, `x / 8`, `x % 8`). For
 data files use simple lines such as `name;value` with `split`. There are no regular expressions, JSON, dates, HTTP, other programs, databases, images, sound, second windows, or
 input without Enter in the console.
 
@@ -1273,7 +1292,8 @@ fn main():
         print(1))  # error: expected end of line, found `)`
 ```
 
-Others: ``expected `fn`, `struct` or `enum`, found ...`` (a statement or variable at the left edge); `main must take no parameters and return nothing`; `inconsistent indentation`;
+Others: ``expected `fn`, `struct` or `enum`, found ...`` (a statement at the left edge); `a top-level let needs a plain value`; `var is not allowed outside functions; pass the value or use a struct`;
+`cannot assign to the constant 'X'`; `main must take no parameters and return nothing`; `inconsistent indentation`;
 `tabs are not allowed for indentation`; `expected an indented block, found ...` (an empty block); `use must be at the top of the file`; `cannot find module 'x' (looked for x.rus)`;
 `struct 'A' contains itself` (make the field `A?` or a list); `map key must be int or str`; `cannot sort list[P] (use sort_by)`; `cannot search list[fn()]` (functions cannot be compared);
 `sort_by needs a function with a bool result (write ...)`; `'x' is a module name`, `'X' is an enum name` (rename the variable);

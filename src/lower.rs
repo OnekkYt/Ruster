@@ -1507,6 +1507,7 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Name(n) => match self.local(n) {
                 Some(slot) => self.read_var(slot, ty(e).is_ref()), // a ref read is a new owner
+                None if let Some(c) = self.prog.constant(n) => return self.expr_unwrapped(&c.value),
                 None => {
                     let v = self.f.vreg(); // a top-level fn as a value: its immortal closure
                     self.push(AddrData(v, format!("clo#{n}")));

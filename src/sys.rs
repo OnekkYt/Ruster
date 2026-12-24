@@ -39,7 +39,7 @@ pub fn is_std(prog: &Program, name: &str) -> bool {
 /// Whether `m` is a file of the program: its items are named `m.<item>`.
 fn is_file(prog: &Program, m: &str) -> bool {
     let of_m = |n: &str| n.strip_prefix(m).is_some_and(|r| r.starts_with('.'));
-    prog.fns.iter().any(|f| of_m(&f.name)) || prog.structs.iter().any(|s| of_m(&s.name)) || prog.enums.iter().any(|e| of_m(&e.name))
+    prog.fns.iter().any(|f| of_m(&f.name)) || prog.consts.iter().any(|c| of_m(&c.name)) || prog.structs.iter().any(|s| of_m(&s.name)) || prog.enums.iter().any(|e| of_m(&e.name))
 }
 
 /// `whole + part / unit` as a float.

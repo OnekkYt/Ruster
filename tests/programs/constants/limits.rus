@@ -1,0 +1,14 @@
+let TOP = 10
+let WIDTH = 20
+let HELLO = "hi"
+
+enum Kind:
+    Big(n: int)
+
+fn twice() -> int:
+    let TOP = WIDTH * 2
+    return TOP
+
+fn show(k: Kind) -> str:
+    match k:
+        Big(n): return f"{HELLO} {n == TOP} {Kind.Big(n: WIDTH)}"

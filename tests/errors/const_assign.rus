@@ -1,0 +1,4 @@
+# error: 4:5: error: cannot assign to the constant 'LIMIT'
+let LIMIT = 1
+fn main():
+    LIMIT += 1

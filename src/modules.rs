@@ -90,7 +90,7 @@ fn load_all(
         }
         files.push((toks, uses.into_iter().map(|(u, _)| u).filter(|u| u != "autofix").collect()));
     }
-    let mut prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![] };
+    let mut prog = Program { consts: vec![], structs: vec![], enums: vec![], fns: vec![], uses: vec![] };
     for k in 0..files.len() {
         let module_enums: Vec<String> = files[k].1
             .iter()
@@ -104,9 +104,11 @@ fn load_all(
         if k > 0 {
             qualify(&mut p, &names[k]);
         }
+        for c in &mut p.consts { c.file = k; }
         for s in &mut p.structs { s.file = k; }
         for e in &mut p.enums { e.file = k; }
         for f in &mut p.fns { f.file = k; }
+        prog.consts.append(&mut p.consts);
         prog.structs.append(&mut p.structs);
         prog.enums.append(&mut p.enums);
         prog.fns.append(&mut p.fns);
@@ -179,11 +181,15 @@ fn module_names(dir: &Path, path: &str) -> Vec<String> {
     v
 }
 
-/// Rename module `m`'s items to `m.<item>`, and its own references to them (unless a local shadows a fn).
+/// Rename module `m`'s items to `m.<item>`, and its own references to them (unless a local shadows a fn or constant).
 fn qualify(p: &mut Program, m: &str) {
     let types = p.structs.iter().map(|s| s.name.clone()).chain(p.enums.iter().map(|e| e.name.clone())).collect();
-    let fns = p.fns.iter().map(|f| f.name.clone()).collect();
-    let mut q = Q { m, types, fns, scopes: vec![] };
+    let values = p.fns.iter().map(|f| f.name.clone()).chain(p.consts.iter().map(|c| c.name.clone())).collect();
+    let mut q = Q { m, types, values, scopes: vec![] };
+    for c in &mut p.consts {
+        q.qualify(&mut c.name);
+        if let Some(t) = &mut c.ty { q.ty(t); }
+    }
     for s in &mut p.structs {
         q.qualify(&mut s.name);
         for (_, t, _) in &mut s.fields { q.ty(t); }
@@ -203,7 +209,8 @@ fn qualify(p: &mut Program, m: &str) {
 struct Q<'a> {
     m: &'a str,
     types: HashSet<String>,
-    fns: HashSet<String>,
+    /// Its fns and constants.
+    values: HashSet<String>,
     /// Locals in scope, innermost last.
     scopes: Vec<HashSet<String>>,
 }
@@ -213,9 +220,9 @@ impl Q<'_> {
         *n = format!("{}.{}", self.m, n);
     }
 
-    /// Qualify `n` if it names one of the module's fns and no local hides it.
-    fn fn_ref(&self, n: &mut String) {
-        if self.fns.contains(n) && !self.scopes.iter().any(|s| s.contains(n)) {
+    /// Qualify `n` if it names one of the module's fns or constants and no local hides it.
+    fn value_ref(&self, n: &mut String) {
+        if self.values.contains(n) && !self.scopes.iter().any(|s| s.contains(n)) {
             self.qualify(n);
         }
     }
@@ -288,9 +295,9 @@ impl Q<'_> {
 
     fn expr(&mut self, e: &mut Expr) {
         match &mut e.kind {
-            ExprKind::Name(n) => self.fn_ref(n),
+            ExprKind::Name(n) => self.value_ref(n),
             ExprKind::Call { name, args } => {
-                self.fn_ref(name);
+                self.value_ref(name);
                 for a in args { self.expr(a); }
             }
             ExprKind::StructLit { name, fields } | ExprKind::EnumLit { enum_name: name, fields, .. } => {

@@ -3,11 +3,32 @@ use std::cell::RefCell;
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub consts: Vec<ConstDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub fns: Vec<FnDecl>,
     /// Per file (index 0 = the entry): the modules that file `use`s, std ones included.
     pub uses: Vec<Vec<String>>,
+}
+
+impl Program {
+    /// The constant `name` (`m.NAME` for one of module `m`), unless a local of that name hides it.
+    pub fn constant(&self, name: &str) -> Option<&ConstDecl> {
+        self.consts.iter().find(|c| c.name == name)
+    }
+}
+
+/// `let NAME = value` outside functions. Where the name is used, the checker and lowering take the literal instead.
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    /// An `Int`, `Float`, `Str` or `Bool` literal; a negative number is a single literal.
+    pub value: Expr,
+    pub line: u32,
+    pub col: u32,
+    /// Index of the source file (0 = the entry).
+    pub file: usize,
 }
 
 #[derive(Debug, Clone)]

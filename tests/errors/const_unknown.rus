@@ -1,0 +1,4 @@
+# error: 4:11: error: unknown name 'LIMTI' (did you mean 'LIMIT'?)
+let LIMIT = 1
+fn main():
+    print(LIMTI)
