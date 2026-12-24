@@ -11,6 +11,7 @@ const EM_SETSEL: i64 = 0xb1;
 const BM_GETCHECK: i64 = 0xf0;
 const BM_SETCHECK: i64 = 0xf1;
 const CB_GETDROPPEDSTATE: i64 = 0x157;
+const CB_SETMINVISIBLE: i64 = 0x1701;
 const WM_CHAR: i64 = 0x102;
 const WM_SYSKEYDOWN: i64 = 0x104;
 const WM_MOUSEMOVE: i64 = 0x200;
@@ -40,6 +41,7 @@ const BUTTON_PADDING: i64 = 24; // left and right of the text together
 const CHECK_PADDING: i64 = 22; // the box and the gap before the text
 const EDIT_PADDING: i64 = 8; // above and below the text together, borders included
 const DROP_HEIGHT: i64 = 240; // room for the opened list
+const DROP_ITEMS: i64 = 15; // the most it shows with visual styles, which ignore that room; without this 30, too many for a small screen
 /// OPENFILENAMEW, checked against the C declaration in the tests.
 const OFN_SIZE: i64 = 152;
 const OFN_OWNER: i32 = 8;
@@ -642,6 +644,8 @@ fn rt_ui_dropdown() -> Func {
     let height = bin(&mut f, BinOp::Sub, bottom, top);
     let height = dword(&mut f, height);
     f.push(Store(w, NAT_H, height));
+    let items_shown = k(&mut f, DROP_ITEMS);
+    send(&mut f, h, CB_SETMINVISIBLE, items_shown, zero);
     f.push(Call(None, "rt_ui_drop_set_items".into(), vec![w, items, loc]));
     laid_out(f, w)
 }
