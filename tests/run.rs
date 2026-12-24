@@ -283,6 +283,256 @@ mod ir_tests {
         assert_eq!(run_elf(codegen::compile(&m, "_start", codegen::Target::Linux)).0, 5);
     }
 
+    /// Random functions over a fixed set of vregs: any block can jump to any other (a counter ends it), overflow blocks
+    /// read what the failed operation would have replaced, args spill over the argument registers, callees are called
+    /// directly and through addresses, imports of both conventions are called and call back. Every value goes into the
+    /// result, which must not depend on the codegen mode.
+    /// `RUSTER_FUZZ=<first seed>,<count>` runs others.
+    #[test]
+    fn random_ir_is_the_same_in_every_mode() {
+        use ruster::ir::{BlockId, FCond, FOp, Inst, V};
+        struct Rng(u64);
+        impl Rng {
+            fn n(&mut self, n: usize) -> usize {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (self.0 >> 33) as usize % n
+            }
+            fn of<T: std::marker::Copy>(&mut self, xs: &[T]) -> T { let i = self.n(xs.len()); xs[i] }
+        }
+        const INTS: [i64; 16] = [0, 1, -1, 2, 7, 8, 63, 127, 128, -129, 1000, i64::MAX, i64::MIN, 1 << 31, -(1 << 31), 1 << 40];
+        const CONDS: [Cond; 6] = [Cond::E, Cond::Ne, Cond::L, Cond::Le, Cond::G, Cond::Ge];
+        // stand-ins for imports, named after how many integer (and float) args they take
+        const WIN: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
+        const SYSV: [[&str; 4]; 9] = [
+            ["00", "01", "02", "03"], ["10", "11", "12", "13"], ["20", "21", "22", "23"], ["30", "31", "32", "33"], ["40", "41", "42", "43"],
+            ["50", "51", "52", "53"], ["60", "61", "62", "63"], ["70", "71", "72", "73"], ["80", "81", "82", "83"],
+        ];
+        /// The program with its imports: each checks the alignment of rsp (and `al`), makes a number out of its args and
+        /// changes every register its convention lets it change; `back` calls `cbw`/`cbs` and checks what those must keep.
+        fn link(c: codegen::Code) -> Vec<u8> {
+            use ruster::x86::{Asm, Reg::{self, *}};
+            const K: i64 = 0x5a5a_1234_5678_9abc;
+            const WARGS: [Reg; 4] = [Rcx, Rdx, R8, R9];
+            const SARGS: [Reg; 6] = [Rdi, Rsi, Rdx, Rcx, R8, R9];
+            let mut a = Asm { code: c.code };
+            let (mut bad, mut table): (Vec<usize>, Vec<(bool, &str, usize)>) = (vec![], vec![]);
+            let all = WIN.iter().enumerate().map(|(n, s)| (true, *s, n, 0)).chain((0..9).flat_map(|n| (0..4).map(move |m| (false, SYSV[n][m], n, m))));
+            for (win, name, n, m) in all.chain([(true, "back", 0, 0), (false, "back", 0, 0)]) {
+                table.push((win, name, a.code.len()));
+                a.mov_rr(R10, Rsp);
+                a.and_ri32(R10, 15);
+                a.sub_ri32(R10, 8);
+                bad.push(a.jcc_rel32(Cond::Ne));
+                if !win {
+                    a.sub_ri32(Rax, m as i32);
+                    bad.push(a.jcc_rel32(Cond::Ne));
+                }
+                if win { for off in [8, 16, 24, 32] { a.store(Rsp, off, R10); } } // the shadow space is the callee's
+                a.mov_ri(Rax, n as i64);
+                let regs: &[Reg] = if win { &WARGS } else { &SARGS };
+                if name == "back" {
+                    let keep: &[Reg] = if win { &[Rbp, Rbx, R12, R13, R14, R15, Rsi, Rdi] } else { &[Rbp, Rbx, R12, R13, R14, R15] };
+                    let (first, space) = if win { (32, 88) } else { (0, 56) }; // leaves rsp aligned after the pushes
+                    for r in keep { a.push(*r); }
+                    a.sub_ri32(Rsp, space);
+                    for r in keep { a.mov_ri(*r, K); }
+                    if win { for x in 6..8 { a.movq_xr(x, Rbx); } }
+                    for i in 0..10 {
+                        a.mov_ri(R11, i as i64 * 1234567 - 3);
+                        match regs.get(i) { Some(r) => a.mov_rr(*r, R11), None => a.store(Rsp, first + 8 * (i - regs.len()) as i32, R11) }
+                    }
+                    let at = a.call_rel32();
+                    a.patch_rel32(at, c.func_off[if win { "cbw" } else { "cbs" }]);
+                    a.mov_ri(R11, K);
+                    for r in keep { a.cmp_rr(*r, R11); bad.push(a.jcc_rel32(Cond::Ne)); }
+                    if win { for x in 6..8 { a.movq_rx(R10, x); a.cmp_rr(R10, R11); bad.push(a.jcc_rel32(Cond::Ne)); } }
+                    a.add_ri32(Rsp, space);
+                    for r in keep.iter().rev() { a.pop(*r); }
+                }
+                for i in 0..n {
+                    a.imul_rri32(Rax, Rax, 31);
+                    match regs.get(i) {
+                        Some(r) => a.add_rr(Rax, *r),
+                        None => { a.load(R10, Rsp, if win { 40 } else { 8 } + 8 * (i - regs.len()) as i32); a.add_rr(Rax, R10) }
+                    }
+                }
+                for x in 0..m { a.imul_rri32(Rax, Rax, 31); a.movq_rx(R10, x as u8); a.add_rr(Rax, R10); }
+                for r in [Rcx, Rdx, R8, R9, R10, R11] { a.mov_ri(r, K); }
+                if !win { for r in [Rsi, Rdi] { a.mov_ri(r, K); } }
+                for x in 0..if win { 6 } else { 8 } { a.movq_xr(x, R10); }
+                a.ret();
+            }
+            for at in bad { a.patch_rel32(at, a.code.len()); }
+            a.ud2();
+            let rodata: Vec<u8> = table.iter().flat_map(|t| (elf::CODE_VADDR + t.2 as u64).to_le_bytes()).collect();
+            let (ro, data) = (elf::rodata_vaddr(a.code.len()) - elf::CODE_VADDR, elf::data_vaddr(a.code.len(), rodata.len()) - elf::CODE_VADDR);
+            for (win, list) in [(true, &c.imports), (false, &c.sysv_imports)] {
+                for (at, _, sym) in list { a.patch_rel32(*at, ro as usize + 8 * table.iter().position(|t| (t.0, t.1) == (win, *sym)).unwrap()); }
+            }
+            for (at, sym) in &c.data { a.patch_rel32(*at, data as usize + if sym == "mem" { 96 } else { 0 }); } // written out after the results
+            elf::write_static(&a.code, &rodata, 160, c.func_off["_start"])
+        }
+        let func = |r: &mut Rng, name: &str, nparams: u32, callees: &[(String, u32)]| {
+            let mut f = FnBuilder::new(name, nparams);
+            let (mem, target, fuel, stop) = (f.vreg(), f.vreg(), f.vreg(), f.vreg());
+            f.push(AddrData(mem, "mem".into()));
+            let consts: Vec<V> = (0..6).map(|_| { let v = f.vreg(); f.push(Const(v, r.of(&INTS))); v }).collect();
+            let nvars = 3 + r.n(28);
+            let vars: Vec<V> = (0..nparams).chain((0..nvars).map(|_| f.vreg())).collect();
+            for &v in &vars[nparams as usize..] {
+                let k = if r.n(3) == 0 { (r.n(2000) as f64 / 8.0 - 100.0).to_bits() as i64 } else { r.of(&INTS) };
+                f.push(Const(v, k));
+            }
+            let (nblocks, out) = (1 + r.n(9), f.block());
+            let blocks: Vec<BlockId> = (0..nblocks).map(|_| f.block()).collect();
+            f.push(Const(fuel, 12));
+            f.push(Jump(blocks[0]));
+            for &b in &blocks {
+                f.switch_to(b);
+                let body = f.block();
+                let (one, zero) = (f.vreg(), f.vreg());
+                f.push(Const(one, 1));
+                f.push(Const(zero, 0));
+                f.push(Bin(BinOp::Sub, fuel, fuel, one));
+                f.push(Cmp(Cond::Le, stop, fuel, zero));
+                f.push(Branch(stop, out, body));
+                f.switch_to(body);
+                let mut temps: Vec<V> = vec![]; // written once, in this block
+                for _ in 0..r.n(14) {
+                    let any = |r: &mut Rng| match r.n(4) { 0 => r.of(&consts), 1 if !temps.is_empty() => r.of(&temps), _ => r.of(&vars) };
+                    let (x, y, z) = (any(r), any(r), any(r));
+                    let d = if r.n(3) == 0 { f.vreg() } else { r.of(&vars) };
+                    let off = 8 * r.n(8) as i32;
+                    let other = r.of(&blocks);
+                    let fc = r.of(&[FCond::Eq, FCond::Ne, FCond::Lt, FCond::Le, FCond::Gt, FCond::Ge]);
+                    let i: Inst = match r.n(31) {
+                        0 => Copy(d, x),
+                        1 => Const(d, r.of(&INTS)),
+                        2..=6 => Bin(r.of(&[BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::And, BinOp::Or, BinOp::Xor, BinOp::Shl, BinOp::Shr]), d, x, y),
+                        7 => AddO(d, x, y, other),
+                        8 => SubO(d, x, y, other),
+                        9 => MulO(d, x, y, other),
+                        10 => NegO(d, x, other),
+                        11 => { // a divisor from 1 to 255
+                            let (t, m) = (f.vreg(), f.vreg());
+                            f.push(Const(m, 254));
+                            f.push(Bin(BinOp::And, t, y, m));
+                            f.push(Bin(BinOp::Or, t, t, one));
+                            if r.n(2) == 0 { Div(d, x, t) } else { Rem(d, x, t) }
+                        }
+                        12 => { // a constant divisor
+                            let t = f.vreg();
+                            f.push(Const(t, r.of(&[2, 3, -3, 7, 10, 64, 1000, -1024, 1 << 33])));
+                            if r.n(2) == 0 { Div(d, x, t) } else { Rem(d, x, t) }
+                        }
+                        13 | 14 => Cmp(r.of(&CONDS), d, x, y),
+                        15 | 16 => FBin(r.of(&[FOp::Add, FOp::Sub, FOp::Mul, FOp::Div]), d, x, y),
+                        17 => FCmp(fc, d, x, y),
+                        18 => IntToF(d, x),
+                        19 => FToInt(d, x, other),
+                        20 => FNeg(d, x),
+                        21 => if off > 40 { Load32(d, mem, off + 4) } else if off > 24 { Load8(d, mem, off + 3) } else { Load(d, mem, off) },
+                        22 => if off > 40 { Store32(mem, off, x) } else if off > 24 { Store8(mem, off + 1, x) } else { Store(mem, off, x) },
+                        23 => match r.n(4) {
+                            0 => AtomicAdd64(d, mem, x),
+                            1 => AtomicAdd32(d, mem, x),
+                            2 => AtomicXchg32(d, mem, x),
+                            _ => AtomicCas32(d, mem, x, y),
+                        },
+                        24 => { // close(-1) = -EBADF, whatever the other args
+                            let (nr, bad) = (f.vreg(), f.vreg());
+                            f.push(Const(nr, 3));
+                            f.push(Const(bad, -1));
+                            Syscall(d, vec![nr, bad, x, y, z, x, y])
+                        }
+                        25 => {
+                            let n = r.n(8);
+                            if r.n(3) == 0 { CallImport(Some(d), "w", "back", vec![]) } else { CallImport(Some(d), "w", WIN[n], (0..n).map(|_| any(r)).collect()) }
+                        }
+                        26 => {
+                            let (n, m) = (r.n(9), r.n(4));
+                            if r.n(3) == 0 { CallSysV(Some(d), "s", "back", vec![], vec![]) } else {
+                                CallSysV(Some(d), "s", SYSV[n][m], (0..n).map(|_| any(r)).collect(), (0..m).map(|_| any(r)).collect())
+                            }
+                        }
+                        _ if !callees.is_empty() => {
+                            let (name, n) = &callees[r.n(callees.len())];
+                            let args = (0..*n).map(|_| any(r)).collect();
+                            let d = if r.n(5) == 0 { None } else { Some(d) };
+                            if r.n(3) == 0 { f.push(AddrFunc(target, name.clone())); CallInd(d, target, args) } else { Call(d, name.clone(), args) }
+                        }
+                        _ => Copy(d, y),
+                    };
+                    if let Some(d) = i.def().filter(|d| !vars.contains(d)) { temps.push(d) }
+                    f.push(i);
+                }
+                let (x, y) = (r.of(&vars), r.of(&vars));
+                let (t, e) = (r.of(&blocks), r.of(&blocks));
+                match r.n(4) {
+                    0 => f.push(Jump(t)),
+                    1 => f.push(Branch(x, t, e)),
+                    k => {
+                        let c = f.vreg();
+                        f.push(if k == 2 { Cmp(r.of(&CONDS), c, x, y) } else { FCmp(FCond::Lt, c, x, y) });
+                        f.push(Branch(c, t, e));
+                    }
+                }
+            }
+            f.switch_to(out);
+            let (h, k, all) = (f.vreg(), f.vreg(), r.n(2) == 0); // else some vregs die early
+            f.push(Const(h, 1));
+            f.push(Const(k, 1000003));
+            for v in vars.into_iter().filter(|_| all || r.n(3) == 0) { f.push(Bin(BinOp::Mul, h, h, k)); f.push(Bin(BinOp::Xor, h, h, v)); }
+            f.push(Ret(Some(h)));
+            f.finish()
+        };
+        let range = std::env::var("RUSTER_FUZZ").unwrap_or("1,150".into());
+        let (first, count) = range.split_once(',').map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap())).unwrap();
+        for seed in first..first + count {
+            let mut r = Rng(seed);
+            let mut callees: Vec<(String, u32)> = vec![];
+            let mut funcs = vec![];
+            for i in 0..12 {
+                let (name, n) = (format!("f{i}"), r.n(10) as u32);
+                funcs.push(func(&mut r, &name, n, &callees[i / 4 * 4..])); // calls nest at most 4 deep, or loops would take ages
+                callees.push((name, n));
+            }
+            let mut s = FnBuilder::new("_start", 0);
+            let res = s.vreg();
+            s.push(AddrData(res, "res".into()));
+            for (i, (name, n)) in callees.iter().enumerate() {
+                let args = (0..*n).map(|_| { let v = s.vreg(); s.push(Const(v, r.of(&INTS))); v }).collect();
+                let x = s.vreg();
+                s.push(Call(Some(x), name.clone(), args));
+                s.push(Store(res, 8 * i as i32, x));
+            }
+            let v: Vec<V> = [1, 1, 160, 60, 0].iter().map(|&k| { let v = s.vreg(); s.push(Const(v, k)); v }).collect();
+            let t = s.vreg();
+            s.push(Syscall(t, vec![v[0], v[1], res, v[2]]));
+            s.push(Syscall(t, vec![v[3], v[4]]));
+            s.push(Trap);
+            funcs.push(s.finish());
+            for (name, abi) in [("cbw", ruster::ir::Abi::Win64), ("cbs", ruster::ir::Abi::SysV)] {
+                let n = r.n(10) as u32;
+                let mut f = func(&mut r, name, n, &callees[..1]);
+                // called back from imports, so it must not call them
+                for i in f.blocks.iter_mut().flatten() {
+                    if let CallImport(d, ..) | CallSysV(d, ..) = i { *i = Const(d.unwrap(), 5) }
+                }
+                f.abi = abi;
+                funcs.push(f);
+            }
+            for f in &mut funcs[..1] { // the callbacks call it
+                for i in f.blocks.iter_mut().flatten() { if let CallImport(d, ..) | CallSysV(d, ..) = i { *i = Const(d.unwrap(), 6) } }
+            }
+            let m = module(funcs);
+            let [slots, opt, poison] = [codegen::Mode::Slots, codegen::Mode::Opt, codegen::Mode::Poison].map(|mode| run_elf(link(codegen::generate(&m, mode))));
+            assert_eq!((slots.0, slots.1.len()), (0, 160), "seed {seed}");
+            assert_eq!(slots, opt, "seed {seed}");
+            assert_eq!(slots, poison, "seed {seed}, poison");
+        }
+    }
+
     /// Linux stand-in for a DLL import: `CallImport` goes through an IAT slot in rodata to a hand-written
     /// Win64 stub. The stub dies (SIGILL) unless rsp was 16-aligned at the call, scribbles over its shadow
     /// space, then calls the Win64-ABI IR function `sum6` with the callee-saved registers set and dies unless they

@@ -72,6 +72,10 @@ pub fn compile(m: &Module, entry: &str, target: Target) -> Vec<u8> { compile_ima
 /// `gui`: on Windows, a GUI image (subsystem 2 and the manifest); on Linux, a dynamic ELF for programs that use `ui`.
 pub fn compile_image(m: &Module, entry: &str, target: Target, gui: bool) -> Vec<u8> {
     let mode = match std::env::var("RUSTER_CODEGEN").as_deref() { Ok("slots") => Mode::Slots, Ok("poison") => Mode::Poison, _ => Mode::Opt };
+    compile_mode(m, entry, target, gui, mode)
+}
+
+pub fn compile_mode(m: &Module, entry: &str, target: Target, gui: bool, mode: Mode) -> Vec<u8> {
     let Code { code, func_off, data, imports, mut sysv_imports } = generate(m, mode);
     let mut a = Asm { code };
     let main_off = *func_off.get(entry).unwrap_or_else(|| panic!("unknown entry function `{entry}`"));
