@@ -779,6 +779,13 @@ impl<'a> Cx<'a> {
 
     fn lookup(&self, n: &str) -> V { self.local(n).expect("checker resolved name") }
 
+    /// The value in box `slot`, borrowed.
+    fn read_box(&mut self, slot: V) -> V {
+        let v = self.f.vreg();
+        self.push(Load(v, slot, 16));
+        v
+    }
+
     /// The variable in `slot`'s value: owned (inc'd) if it is a ref.
     fn read_var(&mut self, slot: V, is_ref: bool) -> V {
         let boxed = self.boxes.contains(&slot);
@@ -823,13 +830,15 @@ impl<'a> Cx<'a> {
                 match &target.kind {
                     ExprKind::Name(n) => {
                         let dst = self.lookup(n);
-                        let cur = if self.boxes.contains(&dst) { self.f.vreg() } else { dst };
-                        let v = if let (Some(op), true) = (op, cur != dst) {
-                            self.push(Load(cur, dst, 16));
-                            self.compound(*op, cur, value, &t, s.line) // `value` may run a closure that changes the box
+                        // Unlike the 1 of `x += 1`, most values may run a closure that changes a boxed variable: read it first.
+                        let plain = matches!(value.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Name(_));
+                        let early = self.boxes.contains(&dst) && op.is_some() && !plain;
+                        let v = if early {
+                            let cur = self.read_box(dst);
+                            self.compound(op.unwrap(), cur, value, &t, s.line)
                         } else {
                             let v = self.val(value);
-                            if cur != dst { self.push(Load(cur, dst, 16)); } // unused; kept so that programs stay byte-identical
+                            let cur = if self.boxes.contains(&dst) { self.read_box(dst) } else { dst };
                             self.combine(*op, cur, v, &t, s.line) // the variable is borrowed as is
                         };
                         self.store(dst, v, t.is_ref());
