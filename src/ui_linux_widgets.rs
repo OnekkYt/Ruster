@@ -850,6 +850,8 @@ fn ui_key_cb() -> Func {
     let cb = load(&mut f, win, ON_KEY); // set: this signal handler is connected with the first one
     run_handler(&mut f, cb, &[name]);
     let closed = load(&mut f, win, CLOSED);
+    let focus_now = sysv(&mut f, GTK, "gtk_window_get_focus", vec![gw]);
+    let moved = cmp(&mut f, Cond::Ne, focus, focus_now); // by focus(): the widget must not get the key that did it
     f.push(Call(None, "rt_dec".into(), vec![win]));
 
     // An arrow must not move the focus from button to button, or into a text box, in a program that uses arrows.
@@ -859,6 +861,7 @@ fn ui_key_cb() -> Func {
     let idle = bin(&mut f, BinOp::Or, idle, nothing);
     let arrow = bin(&mut f, BinOp::And, arrow, idle);
     let keep = bin(&mut f, BinOp::Or, closed, arrow);
+    let keep = bin(&mut f, BinOp::Or, keep, moved);
     f.push(Branch(keep, taken, pass)); // the last instruction: after it a Ret would run instead of `taken`
     let mut f = f.finish();
     f.abi = Abi::SysV;

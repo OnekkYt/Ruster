@@ -2,7 +2,7 @@
 //! scrolled GtkTextView, GtkButton, GtkDrawingArea (Cairo/Pango), and GtkMessageDialog. The widgets and dialogs of
 //! milestone 9 are in `ui_linux_widgets.rs`.
 //! Window object (`ui_window_drop`): [16] GtkWindow*, [24] closed, [32] children list (owned),
-//! [40] GtkBox*, [48] first text widget (non-owning), [56] close_pending, [64] GtkBox* around the menu bar and [40],
+//! [40] GtkBox*, [48] the widget that gets the first focus (non-owning), [56] close_pending, [64] GtkBox* around the menu bar and [40],
 //! [72] GtkMenuBar* or 0, [80] on_key closure (owned).
 //! Widget object (`ui_widget_drop`; also a box, a menu, a menu item and a timer; all are in the window's children list):
 //! [16] GObject*, [24] closed, [32] handler closure (owned), [40] by kind: cairo_t* of a canvas while draw runs, GtkBox*
@@ -390,7 +390,8 @@ fn ui_widget_drop() -> Func {
     f.finish()
 }
 
-/// rt_ui_run(win, loc): shows the window, focuses the first text box or input, and runs gtk_main until destroyed.
+/// rt_ui_run(win, loc): shows the window, focuses the first text box or input or what focus() chose, and runs gtk_main
+/// until destroyed.
 fn rt_ui_run() -> Func {
     let mut f = FnBuilder::new("rt_ui_run", 2);
     let win = f.param(0);
@@ -404,7 +405,7 @@ fn rt_ui_run() -> Func {
     let ft = load(&mut f, win, FIRST_TEXT);
     f.push(Branch(ft, focus, after_focus));
     f.switch_to(focus);
-    sysv_void(&mut f, GTK, "gtk_widget_grab_focus", vec![ft]);
+    f.push(Call(None, "ui_grab_focus".into(), vec![ft]));
     f.push(Jump(after_focus));
     f.switch_to(after_focus);
     let closed = load(&mut f, win, CLOSED);
@@ -618,6 +619,36 @@ fn ui_first_text() -> Func {
     f.push(Store(win, FIRST_TEXT, gw));
     f.push(Jump(later));
     f.switch_to(later);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_grab_focus(gw). An input keeps its cursor: gtk_widget_grab_focus would select its text for the next key to replace.
+fn ui_grab_focus() -> Func {
+    let mut f = FnBuilder::new("ui_grab_focus", 1);
+    let (gw, entry, other) = (f.param(0), f.block(), f.block());
+    let class = load(&mut f, gw, 0);
+    let (kind, t) = (load(&mut f, class, 0), sysv(&mut f, GTK, "gtk_entry_get_type", vec![]));
+    let is_entry = cmp(&mut f, Cond::E, kind, t);
+    f.push(Branch(is_entry, entry, other));
+    f.switch_to(entry);
+    sysv_void(&mut f, GTK, "gtk_entry_grab_focus_without_selecting", vec![gw]);
+    f.push(Ret(None));
+    f.switch_to(other);
+    sysv_void(&mut f, GTK, "gtk_widget_grab_focus", vec![gw]);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_focus(w, loc): now, and again when run() shows the window.
+fn rt_ui_focus() -> Func {
+    let mut f = FnBuilder::new("rt_ui_focus", 2);
+    let (w, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let (gw, win) = (load(&mut f, w, GTK_WIDGET), data(&mut f, "ui_window"));
+    let win = load(&mut f, win, 0);
+    f.push(Store(win, FIRST_TEXT, gw));
+    f.push(Call(None, "ui_grab_focus".into(), vec![gw]));
     f.push(Ret(None));
     f.finish()
 }
@@ -940,7 +971,7 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
         ui_gtk_init(), ui_utf8_cstr(), ui_str(), ui_check_open(),
         rt_ui_window(threaded), ui_box_new(), ui_on_destroy(), ui_destroy_window(), ui_close_idle_cb(), ui_window_drop(), ui_widget_drop(),
         rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
-        ui_new_widget(), ui_pack(), ui_attach_widget(), ui_first_text(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
+        ui_new_widget(), ui_pack(), ui_attach_widget(), ui_first_text(), ui_grab_focus(), rt_ui_focus(), rt_ui_textbox(), rt_ui_text(), rt_ui_set_text(),
         rt_ui_button(), signal_cb("ui_on_click_cb", 2, HANDLER), set_handler("rt_ui_on_click", HANDLER), rt_ui_click(),
         crate::ui_windows::ui_cstr(), crate::ui_windows::ui_crlf_to_lf(),
         rt_ui_canvas(), ui_canvas_draw_cb(), rt_ui_on_draw(), rt_ui_redraw(),

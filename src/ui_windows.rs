@@ -291,8 +291,8 @@ fn ui_check_open() -> Func {
     f.finish()
 }
 
-/// ui_focus(win) -> 1 after giving the keyboard focus to the control that had it last, at first the first text field; 0
-/// when there is none or it is disabled.
+/// ui_focus(win) -> 1 after giving the keyboard focus to the control that had it last, at first the first text field or what
+/// focus() chose; 0 when there is none or it is disabled.
 fn ui_focus() -> Func {
     let mut f = FnBuilder::new("ui_focus", 1);
     let (win, zero) = (f.param(0), k(&mut f, 0));
@@ -302,6 +302,22 @@ fn ui_focus() -> Func {
     let on = cmp(&mut f, Cond::Ne, on, zero);
     when(&mut f, on, |f| f.push(CallImport(None, USER32, "SetFocus", vec![h])));
     f.push(Ret(Some(on)));
+    f.finish()
+}
+
+/// rt_ui_focus(w, loc): at once if the window is the active one, else when it becomes that (run() shows it, a message box
+/// closes, the user comes back): SetFocus would activate it.
+fn rt_ui_focus() -> Func {
+    let mut f = FnBuilder::new("rt_ui_focus", 2);
+    let (w, loc) = (f.param(0), f.param(1));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let (h, win) = (load(&mut f, w, HWND), data(&mut f, "ui_window"));
+    let win = load(&mut f, win, 0);
+    let (hwnd, active) = (load(&mut f, win, HWND), user(&mut f, "GetActiveWindow", vec![]));
+    f.push(Store(win, FOCUS, h));
+    let now = cmp(&mut f, Cond::E, active, hwnd);
+    when(&mut f, now, |f| f.push(Call(None, "ui_focus".into(), vec![win])));
+    f.push(Ret(None));
     f.finish()
 }
 
@@ -1194,7 +1210,7 @@ fn ui_wndproc() -> Func {
 }
 
 pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
-    m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
+    m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus(), rt_ui_focus(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
         ui_drop_quit(), ui_wstr(), ui_utf8(), ui_panic_box(threaded), ui_final_box(), ui_oom_box(), ui_leak_box(threaded), ui_wndproc(),
         ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text", true), rt_ui_text("rt_ui_input_text", false), rt_ui_text("rt_ui_label_text", false),
         rt_ui_set_text("rt_ui_set_text", true), rt_ui_set_text("rt_ui_input_set_text", false), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
