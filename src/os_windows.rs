@@ -9,6 +9,7 @@
 //! BOOL/DWORD results leave rax's upper 32 bits undefined: every one is masked before use.
 use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::{bin, call, cmp, data, k, load, rt_slot, TLS_IS_MAIN, TLS_OS_GUARANTEE, TLS_OS_SCRATCH, TLS_PAGE, TLS_SELF};
+use crate::sys::fraction;
 use crate::x86::Cond;
 
 const K32: &str = "kernel32.dll";
@@ -697,6 +698,69 @@ fn win_reap_threads() -> Func {
     let mut f = FnBuilder::new("os_reap_threads", 1);
     f.push(Ret(None));
     f.finish()
+}
+
+/// The i64 that kernel32 function `sym` writes through its only parameter (a FILETIME or a LARGE_INTEGER).
+/// Its BOOL result is not looked at: these calls cannot fail.
+fn out64(f: &mut FnBuilder, sym: &'static str) -> V {
+    let size = k(f, 8);
+    let p = call(f, "rt_mem_alloc", vec![size]);
+    f.push(CallImport(None, K32, sym, vec![p]));
+    let v = load(f, p, 0);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    v
+}
+
+/// rt_time_now(loc) -> seconds since 1970 as a float, from a FILETIME: units of 100 ns since 1601.
+fn rt_time_now() -> Func {
+    let mut f = FnBuilder::new("rt_time_now", 1);
+    let (t, epoch, unit) = (out64(&mut f, "GetSystemTimePreciseAsFileTime"), k(&mut f, 116_444_736_000_000_000), k(&mut f, 10_000_000));
+    let t = bin(&mut f, BinOp::Sub, t, epoch);
+    let (sec, rest) = (f.vreg(), f.vreg());
+    f.push(Div(sec, t, unit));
+    f.push(Rem(rest, t, unit));
+    let r = fraction(&mut f, sec, rest, 1e7);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_time_ticks(loc) -> milliseconds since the start of the PC. Whole seconds and the rest are converted apart:
+/// count * 1000 overflows within weeks where the counter runs at the processor's speed.
+fn rt_time_ticks() -> Func {
+    let mut f = FnBuilder::new("rt_time_ticks", 1);
+    let (count, per_sec) = (out64(&mut f, "QueryPerformanceCounter"), out64(&mut f, "QueryPerformanceFrequency"));
+    let (sec, rest, ms, thousand) = (f.vreg(), f.vreg(), f.vreg(), k(&mut f, 1000));
+    f.push(Div(sec, count, per_sec));
+    f.push(Rem(rest, count, per_sec));
+    let (whole, rest) = (bin(&mut f, BinOp::Mul, sec, thousand), bin(&mut f, BinOp::Mul, rest, thousand));
+    f.push(Div(ms, rest, per_sec));
+    let r = bin(&mut f, BinOp::Add, whole, ms);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_time_sleep(ms, loc): Sleep takes a DWORD and 0xffffffff means forever, so a long wait is several calls.
+fn rt_time_sleep() -> Func {
+    let mut f = FnBuilder::new("rt_time_sleep", 2);
+    let (left, zero) = (f.param(0), k(&mut f, 0));
+    let (head, wait, done) = (f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::G, left, zero);
+    f.push(Branch(more, wait, done));
+    f.switch_to(wait);
+    let ms = min(&mut f, left, 1 << 30);
+    f.push(CallImport(None, K32, "Sleep", vec![ms]));
+    f.push(Bin(BinOp::Sub, left, left, ms));
+    f.push(Jump(head));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// The Win32 calls behind `time`, `random` and `os` (see sys.rs).
+pub fn add_std_os(m: &mut Module) {
+    m.funcs.extend([rt_time_now(), rt_time_ticks(), rt_time_sleep()]);
 }
 
 pub fn add_os_windows(m: &mut Module, threaded: bool) {

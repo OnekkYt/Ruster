@@ -161,6 +161,7 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     }
     let threaded = uses_threads(prog);
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
+    crate::sys::add_sys_runtime(&mut m, prog, target);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
     crate::ir::retain_reachable(&mut m, "_start");
     m
@@ -1554,7 +1555,7 @@ impl<'a> Cx<'a> {
                 let loc = self.loc(e.line);
                 self.call("rt_spawn", vec![clo, loc])
             }
-            ExprKind::Call { name, args } if crate::ui::signature(name).is_some() => {
+            ExprKind::Call { name, args } if crate::ui::signature(name).is_some() || crate::sys::is_std(self.prog, name) => {
                 let rt = format!("rt_{}", name.replace('.', "_"));
                 return self.ui_call(&rt, &args.iter().collect::<Vec<_>>(), e);
             }

@@ -3611,3 +3611,51 @@ fn keyword_hints_wait_for_earlier_errors() {
     let src = "use autofix\nfn main():\n    let x: int = \"s\"\n    retry\n    while true: braek\n";
     assert_eq!(build_files("hint_order", &[("main.rus", src)]).1, "main.rus:5:17: fixed 'braek' -> 'break'\nmain.rus:3:18: error: expected int, found str\n");
 }
+
+/// Runs `main.rus` of `files` with --leak-check: stdout, or the compile error.
+fn project_output(tag: &str, entry: &str, files: &[(&str, &str)]) -> Result<String, String> {
+    let dir = temp_project(tag, files);
+    let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", entry, "--leak-check"]).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (out, err) = (String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap());
+    if r.status.code() == Some(0) && err.is_empty() { Ok(out) } else { Err(err) }
+}
+
+/// A file `time.rus` in the folder is what `use time` means, as before there was a std module of that name; the entry
+/// file itself is not, and `fs`, `io` and `ui` are always the std modules.
+#[test]
+fn files_named_like_new_std_modules() {
+    let own = ("time.rus", "fn now() -> str:\n    return \"mine\"\n\nfn main():\n    print(now())\n");
+    let main = "use time\n\nfn main():\n    print(time.now())\n";
+    assert_eq!(project_output("ownmod", "main.rus", &[("main.rus", main), own]).as_deref(), Ok("mine\n"));
+    // the std functions are not mixed in, and the error says why
+    let ticks = "use time\n\nfn main():\n    print(time.ticks())\n";
+    assert_eq!(project_output("ownmod2", "main.rus", &[("main.rus", ticks), own]).unwrap_err(),
+        "main.rus:4:11: error: unknown function 'time.ticks' (this is the file time.rus; rename it to use the std module)\n");
+    let fixed = format!("use autofix\n{ticks}");
+    assert_eq!(project_output("ownmod3", "main.rus", &[("main.rus", &fixed), own]).unwrap_err(),
+        "main.rus:5:11: error: unknown function 'time.ticks' (this is the file time.rus; rename it to use the std module)\n");
+    // a program saved as time.rus may use the std module
+    let this = "use time\n\nfn main():\n    print(time.now() > 1.0)\n";
+    assert_eq!(project_output("ownmod4", "time.rus", &[("time.rus", this)]).as_deref(), Ok("true\n"));
+    // a file with only types counts
+    let types = ("time.rus", "struct Span:\n    ms: int\n");
+    let span = "use time\n\nfn main():\n    let s = time.Span(ms: 3)\n    print(s.ms)\n";
+    assert_eq!(project_output("ownmod5", "main.rus", &[("main.rus", span), types]).as_deref(), Ok("3\n"));
+    // a file next to the program that it does not `use` changes nothing
+    let plain = "fn main():\n    let time = \"t\"\n    print(time.len())\n";
+    assert_eq!(project_output("ownmod6", "main.rus", &[("main.rus", plain), own]).as_deref(), Ok("1\n"));
+}
+
+/// Names of the std modules and their functions are suggested and fixed.
+#[test]
+fn std_module_typos() {
+    let fix = |tag: &str, src: &str| project_output(tag, "main.rus", &[("main.rus", src)]).unwrap_err();
+    assert_eq!(fix("stdtypo1", "use autofix\nuse tmie\nfn main():\n    time.slepe(1)\n"),
+        "main.rus:2:5: fixed 'tmie' -> 'time'\nmain.rus:4:5: fixed 'time.slepe' -> 'time.sleep'\n");
+    assert_eq!(fix("stdtypo2", "use time\nfn main():\n    print(time.tick())\n"),
+        "main.rus:3:11: error: unknown function 'time.tick' (did you mean 'time.ticks'?)\n");
+    // not a use of the std module: the variable is meant
+    assert_eq!(fix("stdtypo3", "fn main():\n    let times = [1]\n    print(time.len())\n"),
+        "main.rus:3:11: error: unknown name 'time' (did you mean 'times'?)\n");
+}

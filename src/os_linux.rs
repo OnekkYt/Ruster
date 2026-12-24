@@ -4,6 +4,7 @@
 //! `cpath` is a NUL-terminated UTF-8 buffer.
 use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::{alloc_or_oom, bin, call, cmp, data, k, load, rt_slot, TLS_IS_MAIN, TLS_PAGE, TLS_SELF, TLS_SIGALT};
+use crate::sys::fraction;
 use crate::x86::Cond;
 
 /// A worker's stack: 8 MiB, like main's default limit, plus the guard page.
@@ -522,6 +523,61 @@ fn pthread_reap_threads() -> Func {
     let mut f = FnBuilder::new("os_reap_threads", 1);
     f.push(Ret(None));
     f.finish()
+}
+
+/// rt_time_now(loc) -> seconds since 1970 as a float; rt_time_ticks(loc) -> milliseconds since an unspecified start.
+fn clock(name: &str, id: i64, result: fn(&mut FnBuilder, V, V) -> V) -> Func {
+    let mut f = FnBuilder::new(name, 1);
+    let (size, id) = (k(&mut f, 16), k(&mut f, id));
+    let ts = call(&mut f, "rt_mem_alloc", vec![size]); // struct timespec { sec, nsec }
+    sys(&mut f, 228, &[id, ts]);
+    let (sec, nsec) = (load(&mut f, ts, 0), load(&mut f, ts, 8));
+    f.push(Call(None, "rt_mem_free".into(), vec![ts]));
+    let r = result(&mut f, sec, nsec);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_time_sleep(ms, loc): nanosleep, which leaves the rest of the time in the same timespec after a signal.
+fn rt_time_sleep() -> Func {
+    let mut f = FnBuilder::new("rt_time_sleep", 2);
+    let (ms, zero) = (f.param(0), k(&mut f, 0));
+    let (wait, head, done) = (f.block(), f.block(), f.block());
+    let some = cmp(&mut f, Cond::G, ms, zero);
+    f.push(Branch(some, wait, done));
+    f.switch_to(wait);
+    let (size, thousand, million) = (k(&mut f, 16), k(&mut f, 1000), k(&mut f, 1_000_000));
+    let (ts, sec, rest) = (call(&mut f, "rt_mem_alloc", vec![size]), f.vreg(), f.vreg());
+    f.push(Div(sec, ms, thousand));
+    f.push(Rem(rest, ms, thousand));
+    let nsec = bin(&mut f, BinOp::Mul, rest, million);
+    f.push(Store(ts, 0, sec));
+    f.push(Store(ts, 8, nsec));
+    f.push(Jump(head));
+    f.switch_to(head);
+    let (r, eintr, free) = (sys(&mut f, 35, &[ts, ts]), k(&mut f, -4), f.block());
+    let again = cmp(&mut f, Cond::E, r, eintr);
+    f.push(Branch(again, head, free));
+    f.switch_to(free);
+    f.push(Call(None, "rt_mem_free".into(), vec![ts]));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// The system calls behind `time`, `random` and `os` (see sys.rs).
+pub fn add_std_os(m: &mut Module) {
+    m.funcs.extend([
+        clock("rt_time_now", 0, |f, sec, nsec| fraction(f, sec, nsec, 1e9)),
+        clock("rt_time_ticks", 1, |f, sec, nsec| {
+            let (thousand, million, ms) = (k(f, 1000), k(f, 1_000_000), f.vreg());
+            let whole = bin(f, BinOp::Mul, sec, thousand);
+            f.push(Div(ms, nsec, million));
+            bin(f, BinOp::Add, whole, ms)
+        }),
+        rt_time_sleep(),
+    ]);
 }
 
 pub fn add_os_linux(m: &mut Module, gui: bool, threaded: bool) {

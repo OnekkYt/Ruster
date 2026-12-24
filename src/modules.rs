@@ -8,8 +8,8 @@ use crate::parser;
 use std::collections::HashSet;
 use std::path::Path;
 
-/// Std modules: no file; the checker provides their functions.
-pub const STD: &[&str] = &["fs", "io", "ui"];
+/// Std modules: no file; the checker provides their functions. A file replaces those of `sys::MODULES`.
+pub const STD: &[&str] = &["fs", "io", "ui", "time", "random", "os"];
 
 /// A failed `load`: the file names and fixes found so far, the index of the file with the error, and the error.
 pub type LoadError = (Vec<String>, Vec<Fix>, usize, CompileError);
@@ -54,8 +54,15 @@ fn load_all(
             fixes.extend(parser::fix_starters(&mut toks).into_iter().map(|f| Fix { file: k, ..f }));
         }
         let mut uses = parser::uses(&mut toks).map_err(fail)?;
+        // `use time` is a file of that name if there is one, but in time.rus itself it is the std module.
+        let this = std::fs::canonicalize(&paths[k]).ok();
+        let is_std = |u: &String| {
+            let p = dir.join(format!("{u}.rus"));
+            let file = crate::sys::MODULES.contains(&u.as_str()) && p.is_file() && std::fs::canonicalize(&p).ok() != this;
+            STD.contains(&u.as_str()) && !file
+        };
         for (u, at) in &mut uses {
-            if STD.contains(&u.as_str()) || names.contains(u) {
+            if is_std(u) || names.contains(u) {
                 continue;
             }
             let mut p = dir.join(format!("{u}.rus"));
@@ -73,7 +80,7 @@ fn load_all(
                         return Err(fail(CompileError { line: toks[*at - 1].line, col: toks[*at - 1].col, msg }));
                     }
                 }
-                if u == "autofix" || STD.contains(&u.as_str()) || names.contains(u) {
+                if u == "autofix" || is_std(u) || names.contains(u) {
                     continue;
                 }
                 p = dir.join(format!("{u}.rus"));
