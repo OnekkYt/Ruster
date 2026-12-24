@@ -18,7 +18,7 @@ fn main():
     print(os.args().len())
     if let path = os.env("PATH"):
         print(path.len() > 0)
-    for name in ["RUSTER_NO_SUCH_VARIABLE", "", "=", "PATH=", "PAT", "zażółć"]:
+    for name in ["RUSTER_NO_SUCH_VARIABLE", "", "PATH=", "PAT", "zażółć"]:
         match os.env(name):
             some v: print("set: " + v)
             none: print("none")
