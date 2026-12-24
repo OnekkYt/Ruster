@@ -1,0 +1,24 @@
+fn rec(n: int) -> int:
+    if n == 0:
+        return 0
+    return rec(n - 1) + 1
+
+fn main():
+    # a worker gets as much stack as main
+    print(rec(40000))
+    spawn(fn():
+        print(rec(40000))
+    ).join()
+    # hundreds of threads alive at the same time
+    let go: channel[int] = channel()
+    let done: channel[int] = channel()
+    for i in 0..400:
+        spawn(fn():
+            go.recv()
+            done.send(rec(100))
+        )
+    go.close()
+    var sum = 0
+    for i in 0..400:
+        sum += done.recv().unwrap()
+    print(sum)

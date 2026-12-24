@@ -47,7 +47,7 @@ pub(crate) fn call(f: &mut FnBuilder, name: &str, args: Vec<V>) -> V {
 }
 
 pub(crate) const ATOMIC_OBJ: i64 = -2;
-pub(crate) const TLS_PAGE: i64 = 4096;
+pub(crate) const TLS_PAGE: i64 = 8192;
 pub(crate) const TLS_SELF: i32 = 0;
 pub(crate) const TLS_IS_MAIN: i32 = 8;
 pub(crate) const TLS_POOL_NEXT: i32 = 16;
@@ -62,6 +62,10 @@ pub(crate) const TLS_SIGALT: i32 = 80;
 pub(crate) const TLS_NUMBUF: i32 = 104;
 pub(crate) const TLS_FLTBUF: i32 = 144;
 pub(crate) const TLS_FREE_LISTS: i32 = 208;
+/// From a thread's free list slot to the same size's spare list and to the byte count of the free list.
+const SPARE: i32 = 8 * (SMALL_MAX as i32 / 16 + 1);
+const FREE_BYTES: i32 = 2 * SPARE;
+const _: () = assert!((TLS_FREE_LISTS + 3 * SPARE) as i64 <= TLS_PAGE);
 
 pub(crate) fn rt_slot(f: &mut FnBuilder, threaded: bool, sym: &str, tls_off: i32) -> V {
     if !threaded {
@@ -78,6 +82,44 @@ fn exit_group(f: &mut FnBuilder, code: i64) {
     f.push(Call(None, "os_exit".into(), vec![c]));
 }
 
+/// rt_write_all(fd, p, n): write n bytes, going on after a short write or an interrupt and waiting while a non-blocking
+/// fd is full (Linux only: a Windows os_write never says -EAGAIN). Any other error drops the rest silently: a program
+/// may have no stdout.
+fn rt_write_all(target: Target) -> Func {
+    let mut f = FnBuilder::new("rt_write_all", 3);
+    let (fd, p, left, zero) = (f.param(0), f.param(1), f.param(2), k(&mut f, 0));
+    let (head, wr, failed, moved, done) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    let more = cmp(&mut f, Cond::G, left, zero);
+    f.push(Branch(more, wr, done));
+    f.switch_to(wr);
+    let n = call(&mut f, "os_write", vec![fd, p, left]);
+    let ok = cmp(&mut f, Cond::G, n, zero);
+    f.push(Branch(ok, moved, failed));
+    f.switch_to(moved);
+    f.push(Bin(BinOp::Add, p, p, n));
+    f.push(Bin(BinOp::Sub, left, left, n));
+    f.push(Jump(head));
+    f.switch_to(failed);
+    if target == Target::Linux {
+        let (full, chk, eagain, eintr) = (f.block(), f.block(), k(&mut f, -11), k(&mut f, -4));
+        let is_full = cmp(&mut f, Cond::E, n, eagain);
+        f.push(Branch(is_full, full, chk));
+        f.switch_to(full);
+        f.push(Call(None, "os_wait_writable".into(), vec![fd]));
+        f.push(Jump(head));
+        f.switch_to(chk);
+        let again = cmp(&mut f, Cond::E, n, eintr);
+        f.push(Branch(again, head, done));
+    } else {
+        f.push(Jump(done));
+    }
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// rt_write(fd, p): write the length-prefixed string at `p` to `fd`.
 fn rt_write() -> Func {
     let mut f = FnBuilder::new("rt_write", 2);
@@ -86,7 +128,7 @@ fn rt_write() -> Func {
     let data = bin(&mut f, BinOp::Add, p, eight);
     let n = f.vreg();
     f.push(Load(n, p, 0));
-    f.push(Call(None, "os_write".into(), vec![fd, data, n]));
+    f.push(Call(None, "rt_write_all".into(), vec![fd, data, n]));
     f.push(Ret(None));
     f.finish()
 }
@@ -147,7 +189,7 @@ fn rt_write_int(threaded: bool) -> Func {
     f.push(Store8(end0, 0, nlch));
     let end = bin(&mut f, BinOp::Add, end0, nl);
     let len = bin(&mut f, BinOp::Sub, end, pos);
-    f.push(Call(None, "os_write".into(), vec![fd, pos, len]));
+    f.push(Call(None, "rt_write_all".into(), vec![fd, pos, len]));
     f.push(Ret(None));
     f.finish()
 }
@@ -200,6 +242,26 @@ fn rt_print_bool(threaded: bool) -> Func {
     f.finish()
 }
 
+/// rt_panic_enter(): the first failing thread takes `panic_lock` (its thread id, one atomic word) and keeps it until
+/// the process ends, so exactly one thread reports; the others sleep. The owner may enter again: its panic can run
+/// out of memory (the Windows message box allocates) or of stack.
+fn rt_panic_enter() -> Func {
+    let mut f = FnBuilder::new("rt_panic_enter", 0);
+    let (lk, zero, me, old) = (data(&mut f, "panic_lock"), k(&mut f, 0), call(&mut f, "os_thread_id", vec![]), f.vreg());
+    f.push(AtomicCas32(old, lk, zero, me));
+    let (taken, other, mine) = (f.block(), f.block(), f.block());
+    f.push(Branch(old, taken, mine));
+    f.switch_to(taken);
+    let again = cmp(&mut f, Cond::E, old, me);
+    f.push(Branch(again, mine, other));
+    f.switch_to(other);
+    f.push(Call(None, "os_sleep_forever".into(), vec![]));
+    f.push(Jump(other));
+    f.switch_to(mine);
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// rt_panic(msg, loc): `panic at <file>:<line>: <msg>\n` on stderr, exit 101. `loc` is
 /// `(file index << 32) | line`; rodata `file_names` holds the length-prefixed names back to back.
 /// `gui`: also show it in a message box, as GUI programs have no console.
@@ -207,8 +269,7 @@ fn rt_panic(gui: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_panic", 2);
     let (msg, loc) = (f.param(0), f.param(1));
     if threaded {
-        let lk = data(&mut f, "panic_lock");
-        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+        f.push(Call(None, "rt_panic_enter".into(), vec![]));
     }
     let (fd, zero) = (k(&mut f, 2), k(&mut f, 0));
     let write = |f: &mut FnBuilder, p: V| f.push(Call(None, "rt_write".into(), vec![fd, p]));
@@ -258,8 +319,14 @@ fn rt_panic(gui: bool, threaded: bool) -> Func {
 // Blocks: [b] = block size (a multiple of 16), user memory p = b + 8. Sizes <= SMALL_MAX come from
 // per-size free lists (`free_lists` + size/2, linked through [b]) refilled from 64 KiB chunks;
 // bigger blocks are their own mmap, rounded to pages.
+// With threads, the free lists are per thread, and a block may be freed on another thread than the one that
+// allocated it. So a free list that reaches CACHE bytes becomes the thread's spare list, and the spare it replaces goes
+// as a whole to `shared_lists` (+ size/2; lists linked through the last word of their first block, which keeps the
+// freed mark at [b + 8]), where any thread that runs dry takes it. Two lists per size mean at least CACHE bytes of
+// frees or allocations between two uses of `heap_lock`. A finished thread's lists stay in its pooled ThreadState.
 const SMALL_MAX: i64 = 4096;
 const CHUNK: i64 = 65536;
+const CACHE: i64 = 16384;
 /// Written into the rc of a freed object: no live count (> 0) or immortal mark (-1) can equal it.
 const FREED: i64 = i64::MIN;
 /// The rc of an object whose strong count reached 0 while weak references remain: dropped, memory kept
@@ -297,8 +364,7 @@ pub(crate) fn alloc_or_oom(f: &mut FnBuilder, len: V) -> V {
 fn rt_oom(gui: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_oom", 0);
     if threaded {
-        let lk = data(&mut f, "panic_lock");
-        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+        f.push(Call(None, "rt_panic_enter".into(), vec![]));
     }
     let (fd, p) = (k(&mut f, 2), data(&mut f, "msg_oom"));
     f.push(Call(None, "rt_write".into(), vec![fd, p]));
@@ -352,12 +418,32 @@ fn rt_mem_alloc(leak_check: bool, threaded: bool) -> Func {
     let off = bin(&mut f, BinOp::Shr, size, one);
     let slot = bin(&mut f, BinOp::Add, lists, off);
     let head = load(&mut f, slot, 0);
-    f.push(Branch(head, reuse, fresh));
+    if threaded {
+        let (dry, take) = (f.block(), f.block());
+        f.push(Branch(head, reuse, dry));
+        // Unlocked look at the shared list (one aligned word): rt_mem_take looks again under the lock.
+        f.switch_to(dry);
+        let sh = data(&mut f, "shared_lists");
+        let shared = bin(&mut f, BinOp::Add, sh, off);
+        let (spare, any) = (load(&mut f, slot, SPARE), load(&mut f, shared, 0));
+        let any = bin(&mut f, BinOp::Or, spare, any);
+        f.push(Branch(any, take, fresh));
+        f.switch_to(take);
+        f.push(Call(Some(head), "rt_mem_take".into(), vec![slot, shared, size]));
+        f.push(Branch(head, reuse, fresh));
+    } else {
+        f.push(Branch(head, reuse, fresh));
+    }
 
     // Reused memory is dirty: zero it (size - 8 >= 8 bytes, a multiple of 8).
     f.switch_to(reuse);
     let next = load(&mut f, head, 0);
     f.push(Store(slot, 0, next));
+    if threaded {
+        let held = load(&mut f, slot, FREE_BYTES);
+        let held = bin(&mut f, BinOp::Sub, held, size);
+        f.push(Store(slot, FREE_BYTES, held));
+    }
     f.push(Store(head, 0, size));
     let (p, q, z) = (bin(&mut f, BinOp::Add, head, eight), f.vreg(), k(&mut f, 0));
     let end = bin(&mut f, BinOp::Add, head, size);
@@ -418,7 +504,76 @@ fn rt_mem_free(leak_check: bool, threaded: bool) -> Func {
     let head = load(&mut f, slot, 0);
     f.push(Store(b, 0, head));
     f.push(Store(slot, 0, b));
+    if threaded {
+        let (held, cache) = (load(&mut f, slot, FREE_BYTES), k(&mut f, CACHE));
+        let held = bin(&mut f, BinOp::Add, held, size);
+        f.push(Store(slot, FREE_BYTES, held));
+        let (give, done) = (f.block(), f.block());
+        let full = cmp(&mut f, Cond::Ge, held, cache);
+        f.push(Branch(full, give, done));
+        f.switch_to(give);
+        let sh = data(&mut f, "shared_lists");
+        let shared = bin(&mut f, BinOp::Add, sh, off);
+        f.push(Call(None, "rt_mem_give".into(), vec![slot, shared, size]));
+        f.push(Jump(done));
+        f.switch_to(done);
+    }
     f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_mem_give(slot, shared, size): the full free list becomes the spare list; the old spare goes to the shared lists.
+fn rt_mem_give() -> Func {
+    let mut f = FnBuilder::new("rt_mem_give", 3);
+    let (slot, shared, size) = (f.param(0), f.param(1), f.param(2));
+    let (full, old, zero, eight) = (load(&mut f, slot, 0), load(&mut f, slot, SPARE), k(&mut f, 0), k(&mut f, 8));
+    f.push(Store(slot, SPARE, full));
+    f.push(Store(slot, 0, zero));
+    f.push(Store(slot, FREE_BYTES, zero));
+    let (share, done) = (f.block(), f.block());
+    f.push(Branch(old, share, done));
+    f.switch_to(share);
+    let (lk, end) = (data(&mut f, "heap_lock"), bin(&mut f, BinOp::Add, old, size));
+    let link = bin(&mut f, BinOp::Sub, end, eight);
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let next = load(&mut f, shared, 0);
+    f.push(Store(link, 0, next));
+    f.push(Store(shared, 0, old));
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_mem_take(slot, shared, size) -> head of the free list, refilled from the spare or else a shared list; 0 if none.
+fn rt_mem_take() -> Func {
+    let mut f = FnBuilder::new("rt_mem_take", 3);
+    let (slot, shared, size) = (f.param(0), f.param(1), f.param(2));
+    let (list, zero, eight, cache) = (load(&mut f, slot, SPARE), k(&mut f, 0), k(&mut f, 8), k(&mut f, CACHE));
+    let (look, pop, unlock, got, none) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Store(slot, SPARE, zero));
+    f.push(Branch(list, got, look));
+    f.switch_to(look);
+    let lk = data(&mut f, "heap_lock");
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    f.push(Load(list, shared, 0));
+    f.push(Branch(list, pop, unlock));
+    f.switch_to(pop);
+    let end = bin(&mut f, BinOp::Add, list, size);
+    let link = bin(&mut f, BinOp::Sub, end, eight);
+    let next = load(&mut f, link, 0);
+    f.push(Store(shared, 0, next));
+    f.push(Jump(unlock));
+    f.switch_to(unlock);
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Branch(list, got, none));
+    f.switch_to(got);
+    f.push(Store(slot, 0, list));
+    f.push(Store(slot, FREE_BYTES, cache)); // every spare and shared list was full
+    f.push(Ret(Some(list)));
+    f.switch_to(none);
+    f.push(Ret(Some(zero)));
     f.finish()
 }
 
@@ -786,8 +941,9 @@ fn rt_copy_push() -> Func {
 
 /// rt_copy_finish(ctx): drain the copy worklist iteratively, resolve recorded weak fields, and free `ctx`.
 /// For targets inside `vis`, weak fields re-point to the target's copy; for targets outside `vis`, local
-/// `copy` (`cross_thread == 0`) keeps the original target while cross-thread copy leaves the field `0` (`none`).
-fn rt_copy_finish() -> Func {
+/// `copy` (`cross_thread == 0`) keeps the original target while cross-thread copy leaves the field `0` (`none`),
+/// except for immortal targets, which every thread may share.
+fn rt_copy_finish(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_copy_finish", 1);
     let ctx = f.param(0);
     let (vis, work, weaks, cross) = (load(&mut f, ctx, 0), load(&mut f, ctx, 8), load(&mut f, ctx, 16), load(&mut f, ctx, 24));
@@ -822,7 +978,16 @@ fn rt_copy_finish() -> Func {
         f.push(Call(None, "rt_weak_set".into(), vec![o, off, c]));
         f.push(Jump(next));
         f.switch_to(miss);
-        f.push(Branch(cross, next, local));
+        if threaded {
+            let sent = f.block();
+            f.push(Branch(cross, sent, local));
+            f.switch_to(sent);
+            let (rc, neg1) = (load(f, t, 0), k(f, -1));
+            let imm = cmp(f, Cond::E, rc, neg1);
+            f.push(Branch(imm, local, next));
+        } else {
+            f.push(Branch(cross, next, local));
+        }
         f.switch_to(local);
         f.push(Call(None, "rt_weak_set".into(), vec![o, off, t]));
         f.push(Jump(next));
@@ -886,23 +1051,27 @@ fn rt_send_copy() -> Func { copy_entry("rt_send_copy", 1) }
 
 // ---- strings: header, [16] len, [24..] bytes ----
 
-/// rt_memcpy(dst, src, n): copy n bytes.
+/// rt_memcpy(dst, src, n): copy n bytes, 8 at a time and the last few one by one; the ranges must not overlap.
 fn rt_memcpy() -> Func {
     let mut f = FnBuilder::new("rt_memcpy", 3);
     let (dst, src, n) = (f.param(0), f.param(1), f.param(2));
-    let (head, body, done) = (f.block(), f.block(), f.block());
-    let (i, one) = (k(&mut f, 0), k(&mut f, 1));
-    f.push(Jump(head));
-    f.switch_to(head);
-    let more = cmp(&mut f, Cond::L, i, n);
-    f.push(Branch(more, body, done));
-    f.switch_to(body);
-    let (s, d, c) = (bin(&mut f, BinOp::Add, src, i), bin(&mut f, BinOp::Add, dst, i), f.vreg());
-    f.push(Load8(c, s, 0));
-    f.push(Store8(d, 0, c));
-    f.push(Bin(BinOp::Add, i, i, one));
-    f.push(Jump(head));
-    f.switch_to(done);
+    let end = bin(&mut f, BinOp::Add, src, n);
+    for step in [8, 1] {
+        let (head, body, done) = (f.block(), f.block(), f.block());
+        let (room, st, c) = (k(&mut f, step - 1), k(&mut f, step), f.vreg());
+        let lim = bin(&mut f, BinOp::Sub, end, room);
+        f.push(Jump(head));
+        f.switch_to(head);
+        let more = cmp(&mut f, Cond::L, src, lim);
+        f.push(Branch(more, body, done));
+        f.switch_to(body);
+        f.push(if step == 8 { Load(c, src, 0) } else { Load8(c, src, 0) });
+        f.push(if step == 8 { Store(dst, 0, c) } else { Store8(dst, 0, c) });
+        f.push(Bin(BinOp::Add, src, src, st));
+        f.push(Bin(BinOp::Add, dst, dst, st));
+        f.push(Jump(head));
+        f.switch_to(done);
+    }
     f.push(Ret(None));
     f.finish()
 }
@@ -935,29 +1104,40 @@ fn rt_str_concat() -> Func {
     f.finish()
 }
 
+/// rt_str_eq(a, b): same length, then 8 bytes at a time and the last few one by one.
 fn rt_str_eq() -> Func {
     let mut f = FnBuilder::new("rt_str_eq", 2);
     let (a, b) = (f.param(0), f.param(1));
-    let (cmp_len, head, body, step, yes, no) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let (cmp_len, start, yes, no) = (f.block(), f.block(), f.block(), f.block());
     let same = cmp(&mut f, Cond::E, a, b);
     f.push(Branch(same, yes, cmp_len));
     f.switch_to(cmp_len);
     let (la, lb) = (load(&mut f, a, 16), load(&mut f, b, 16));
     let eq_len = cmp(&mut f, Cond::E, la, lb);
-    let (i, one) = (k(&mut f, 0), k(&mut f, 1));
-    f.push(Branch(eq_len, head, no));
-    f.switch_to(head);
-    let more = cmp(&mut f, Cond::L, i, la);
-    f.push(Branch(more, body, yes));
-    f.switch_to(body);
-    let (pa, pb, x, y) = (bin(&mut f, BinOp::Add, a, i), bin(&mut f, BinOp::Add, b, i), f.vreg(), f.vreg());
-    f.push(Load8(x, pa, 24));
-    f.push(Load8(y, pb, 24));
-    let eq = cmp(&mut f, Cond::E, x, y);
-    f.push(Branch(eq, step, no));
-    f.switch_to(step);
-    f.push(Bin(BinOp::Add, i, i, one));
-    f.push(Jump(head));
+    f.push(Branch(eq_len, start, no));
+    f.switch_to(start);
+    let end = bin(&mut f, BinOp::Add, a, la); // a and b move along their bytes, which start at +24
+    for step in [8, 1] {
+        let (head, body, next, done) = (f.block(), f.block(), f.block(), f.block());
+        let (room, st, x, y) = (k(&mut f, step - 1), k(&mut f, step), f.vreg(), f.vreg());
+        let lim = bin(&mut f, BinOp::Sub, end, room);
+        f.push(Jump(head));
+        f.switch_to(head);
+        let more = cmp(&mut f, Cond::L, a, lim);
+        f.push(Branch(more, body, done));
+        f.switch_to(body);
+        for (v, p) in [(x, a), (y, b)] {
+            f.push(if step == 8 { Load(v, p, 24) } else { Load8(v, p, 24) });
+        }
+        let eq = cmp(&mut f, Cond::E, x, y);
+        f.push(Branch(eq, next, no));
+        f.switch_to(next);
+        f.push(Bin(BinOp::Add, a, a, st));
+        f.push(Bin(BinOp::Add, b, b, st));
+        f.push(Jump(head));
+        f.switch_to(done);
+    }
+    f.push(Jump(yes));
     for (blk, r) in [(yes, 1), (no, 0)] {
         f.switch_to(blk);
         let v = k(&mut f, r);
@@ -1949,11 +2129,11 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
         start.abi = Abi::SysV;
     }
     m.funcs.extend([
-        start, rt_oom(win_gui, threaded), rt_write(), rt_fmt_int(threaded), rt_write_int(threaded),
+        start, rt_oom(win_gui, threaded), rt_write_all(target), rt_write(), rt_fmt_int(threaded), rt_write_int(threaded),
         rt_print_int(threaded), rt_print_bool(threaded), rt_panic(win_gui, threaded),
         rt_mem_alloc(leak_check, threaded), rt_mem_free(leak_check, threaded), rt_alloc(), rt_inc(threaded), rt_dec(threaded),
         rt_weak_set(), rt_weak_dec(), rt_weak_get(),
-        rt_copy_begin(), rt_copy_push(), rt_copy_finish(), rt_copy_str(), rt_copy(), rt_send_copy(),
+        rt_copy_begin(), rt_copy_push(), rt_copy_finish(threaded), rt_copy_str(), rt_copy(), rt_send_copy(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(threaded), rt_print_str(threaded),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(), rt_drop_payload(), drop_slot16("rt_error_drop"), drop_slot16("rt_box_drop_ref"),
@@ -1961,7 +2141,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
         rt_put_digits(), rt_put_zeros(), rt_float_to_str(threaded), rt_print_float(),
     ]);
     if threaded {
-        m.funcs.extend([rt_tls_acquire(), rt_thread_inc_active(), rt_thread_finish(), rt_threads_wait_all()]);
+        m.funcs.extend([rt_mem_give(), rt_mem_take(), rt_panic_enter(), rt_tls_acquire(), rt_thread_inc_active(), rt_thread_finish(), rt_threads_wait_all()]);
         crate::thread::add_thread_runtime(m);
     }
     crate::map::add_map_runtime(m);
@@ -2006,8 +2186,9 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
             m.data.push(("sigaction_buf".into(), 32));
         }
         m.data.push(("live_objects".into(), 8));
+        m.data.push(("shared_lists".into(), SPARE as u64));
         for n in [
-            "io_stdout_lock", "io_stdin_lock", "panic_lock",
+            "io_stdout_lock", "io_stdin_lock", "panic_lock", "heap_lock",
             "thread_lock", "active_threads", "active_cond", "thread_state_pool",
         ] {
             m.data.push((n.into(), 8));

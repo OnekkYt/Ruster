@@ -3204,3 +3204,177 @@ fn main():
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(r, (0, "hi\ntrue\n".into(), String::new()));
 }
+
+/// One thread allocates, another frees: the freed blocks must find their way back, so 60-120 MB of messages fit in a
+/// 40 MB address space (of which 8 MB is the worker's stack).
+#[test]
+fn thread_memory_goes_back_to_the_allocating_thread() {
+    let head = "fn big() -> str:\n    var s = \"\"\n    for i in 0..390:\n        s = s + \"0123456789\"\n    return s\n\n";
+    for (tag, body, want) in [
+        (
+            "main_allocates",
+            r#"fn main():
+    let ch: channel[str] = channel()
+    let ack: channel[int] = channel()
+    let t = spawn(fn():
+        while true:
+            match ch.recv():
+                some s: ack.send(s.len())
+                none: break
+    )
+    let s = big()
+    var total = 0
+    for i in 0..30000:
+        ch.send(s)
+        total += ack.recv().unwrap()
+    ch.close()
+    t.join()
+    print(total)
+"#,
+            "117000000\n",
+        ),
+        (
+            "worker_allocates",
+            r#"fn main():
+    let jobs: channel[int] = channel()
+    let res: channel[str] = channel()
+    let t = spawn(fn():
+        let s = big()
+        while true:
+            match jobs.recv():
+                some j: res.send(s)
+                none: break
+    )
+    var total = 0
+    for i in 0..30000:
+        jobs.send(i)
+        total += res.recv().unwrap().len()
+    jobs.close()
+    t.join()
+    print(total)
+"#,
+            "117000000\n",
+        ),
+        (
+            "spawn_captures",
+            r#"fn main():
+    let s = big()
+    let ch: channel[int] = channel()
+    var total = 0
+    for i in 0..15000:
+        let t = spawn(fn():
+            ch.send(s.len())
+        )
+        t.join()
+        total += ch.recv().unwrap()
+    print(total)
+"#,
+            "58500000\n",
+        ),
+    ] {
+        let dir = temp_project(tag, &[("main.rus", &format!("{head}{body}"))]);
+        let bin = dir.join("main.bin");
+        let b = ruster(&["build", dir.join("main.rus").to_str().unwrap(), "-o", bin.to_str().unwrap(), "--leak-check"]);
+        assert_eq!(b.status.code(), Some(0), "{tag}: {}", String::from_utf8_lossy(&b.stderr));
+        let r = Command::new("sh").args(["-c", "ulimit -v 40960; exec timeout 60 \"$0\""]).arg(&bin).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(0), ""), "{tag}");
+        assert_eq!(String::from_utf8_lossy(&r.stdout), want, "{tag}");
+    }
+}
+
+/// Threads that fail together: one whole message, whichever thread wins, and exit code 101.
+#[test]
+fn threads_failing_together_print_one_message() {
+    let src = r#"fn rec(n: int) -> int:
+    return rec(n + 1) + 1
+
+fn main():
+    let go: channel[int] = channel()
+    for i in 0..8:
+        spawn(fn():
+            go.recv()
+            print(rec(0))
+        )
+        spawn(fn():
+            go.recv()
+            rec_then_panic(20000)
+        )
+    go.close()
+
+fn rec_then_panic(n: int) -> int:
+    if n == 0:
+        let l = [1]
+        return l[7]
+    return rec_then_panic(n - 1) + 1
+"#;
+    let dir = temp_project("fail_together", &[("main.rus", src)]);
+    let bin = dir.join("main.bin");
+    let b = ruster(&["build", dir.join("main.rus").to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(b.status.code(), Some(0), "{}", String::from_utf8_lossy(&b.stderr));
+    for _ in 0..60 {
+        let r = Command::new("timeout").arg("20").arg(&bin).output().unwrap();
+        let err = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert_eq!(r.status.code(), Some(101), "{err}");
+        let one = err == "panic: stack overflow\n"
+            || (err.starts_with("panic at ") && err.ends_with("main.rus:20: index out of bounds\n") && err.matches("panic").count() == 1);
+        assert!(one, "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The stack runs out inside a panic, on the thread that already owns the panic lock: still reported, no hang.
+#[test]
+fn stack_overflow_inside_a_panic_does_not_hang() {
+    use ruster::{codegen, ir::{FnBuilder, Inst::*, Module}, runtime};
+    let mut rec = FnBuilder::new("rec", 0);
+    rec.push(Call(None, "rec".into(), vec![]));
+    rec.push(Ret(None));
+    let mut main = FnBuilder::new("u_main", 0);
+    main.push(Call(None, "rt_panic_enter".into(), vec![])); // as rt_panic and rt_oom start
+    main.push(Call(None, "rt_panic_enter".into(), vec![])); // out of memory inside the panic
+    main.push(Call(None, "rec".into(), vec![]));
+    main.push(Ret(None));
+    let mut m = Module { funcs: vec![rec.finish(), main.finish()], rodata: vec![("file_names".into(), runtime::lp(b"t.rus"))], rodata_funcs: vec![], data: vec![] };
+    runtime::add_runtime(&mut m, false, codegen::Target::Linux, false, true);
+    let dir = temp_project("overflow_in_panic", &[]);
+    let bin = dir.join("main.bin");
+    std::fs::write(&bin, codegen::compile(&m, "_start", codegen::Target::Linux)).unwrap();
+    // `sh` reads the file, so a copy made by `cat` has no writer left over from this process
+    let r = Command::new("sh").args(["-c", "cat \"$0\" > \"$0.x\" && chmod +x \"$0.x\" && exec timeout 20 \"$0.x\""]).arg(&bin).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(101), "panic: stack overflow\n"));
+}
+
+/// Printing into a non-blocking pipe with a slow reader: short writes and a full pipe lose nothing.
+#[test]
+fn print_into_a_full_non_blocking_pipe_loses_nothing() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    }
+    let src = "fn main():\n    for i in 0..100000:\n        print(i)\n    var s = \"0123456789\"\n    for i in 0..15:\n        s = s + s\n    print(s)\n";
+    let want: String = (0..100000).map(|i| format!("{i}\n")).collect::<String>() + &"0123456789".repeat(1 << 15) + "\n";
+    let threaded = format!("fn idle():\n    print(\"idle\")\n\n{}    spawn(idle).join()\n", src);
+    for (tag, src, want) in [("slow_pipe", src, want.clone()), ("slow_pipe_threads", &threaded, want + "idle\n")] {
+        let dir = temp_project(tag, &[("main.rus", src)]);
+        let bin = dir.join("main.bin");
+        let b = ruster(&["build", dir.join("main.rus").to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+        assert_eq!(b.status.code(), Some(0), "{}", String::from_utf8_lossy(&b.stderr));
+        let (mut rx, tx) = std::io::pipe().unwrap();
+        assert_eq!(unsafe { fcntl(tx.as_raw_fd(), 4, 0o4000) }, 0); // F_SETFL, O_NONBLOCK
+        let mut child = Command::new(&bin).stdout(tx).spawn().unwrap();
+        let (mut got, mut buf) = (Vec::<u8>::new(), [0u8; 8192]);
+        loop {
+            let n = rx.read(&mut buf).unwrap();
+            if n == 0 { break }
+            got.extend(&buf[..n]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let code = child.wait().unwrap().code();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, Some(0), "{tag}");
+        assert!(got == want.as_bytes(), "{tag}: {} of {} bytes", got.len(), want.len());
+    }
+}
