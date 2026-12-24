@@ -4011,7 +4011,7 @@ fn keyword_hints_wait_for_earlier_errors() {
 fn printed_values_of_many_threads_stay_on_their_line() {
     let src = "fn work(id: int):\n    for i in 0..200:\n        print(\"thread\", id, \"line\", i, i.to_float() / 2.0, true)\n\nfn main():\n    let ts: list[thread] = []\n    for id in 0..8:\n        ts.push(spawn(fn(): work(id)))\n    for t in ts:\n        t.join()\n";
     let dir = temp_project("print_threads", &[("main.rus", src)]);
-    let (code, out, err) = run_program(&dir.join("main.rus"));
+    let (code, out, err) = run_program(&dir.join("main.rus"), "");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!((code, err.as_str()), (0, ""));
     let mut got: Vec<&str> = out.lines().collect();
