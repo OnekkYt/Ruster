@@ -703,6 +703,11 @@ mod ir_tests {
         ruster::types::check(&prog).unwrap();
         let mut m = ruster::lower::lower(&prog, &files, true, codegen::Target::Linux);
         m.funcs.retain(|f| f.name != "u_main");
+        // The hand-written main below calls runtime functions the source's own main never reaches.
+        let mut all = module(vec![]);
+        ruster::runtime::add_runtime(&mut all, true, codegen::Target::Linux, false, false);
+        let have: Vec<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
+        m.funcs.extend(all.funcs.into_iter().filter(|f| !have.contains(&f.name)));
 
         let mut f = FnBuilder::new("u_main", 0);
         let (zero, c32, stub, ext, orig, copy) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());

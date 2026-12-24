@@ -161,11 +161,8 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     }
     let threaded = uses_threads(prog);
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
-    // Windows and Linux UI import only what the program can reach. shortcut: Linux console keeps every runtime function so its
-    // output stays byte-identical to M2; prune it too when Linux output may change.
-    if target == Target::Windows || uses_ui(prog) || threaded {
-        crate::ir::retain_reachable(&mut m, "_start");
-    }
+    // Keep only what the program can reach: smaller files, and only the imports it needs.
+    crate::ir::retain_reachable(&mut m, "_start");
     m
 }
 
