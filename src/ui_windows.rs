@@ -85,7 +85,9 @@ const SEL: i32 = 152; // list box and drop-down: the selection the program knows
 const QUIET: i32 = 152; // edits: 1 while set_text runs
 const OWN_W: i32 = 240; // set_width in pixels, 0: none; its width in a row then
 const HANDLER4: i32 = 248;
-const WIDGET_SIZE: i64 = 256;
+const LIMIT: i32 = 256; // boxes: what is in it shows only up to this x
+const VISIBLE: i32 = 256; // canvas: the pixels of its width that show + 1, 0 for all of it
+const WIDGET_SIZE: i64 = 264;
 /// --leak-check: this many paints in a row that leave GDI objects behind are a leak (see `ui_canvas_proc`).
 const GDI_GROWN: i64 = 40;
 const NO_SELECTION: i64 = 0xffff_ffff;

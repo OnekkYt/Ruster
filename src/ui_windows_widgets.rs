@@ -289,6 +289,7 @@ fn width_in_row(f: &mut FnBuilder, w: V) -> (V, V) {
 /// Column: full width, one below the other; row: side by side. MARGIN between widgets and around the whole. What is
 /// left after the fixed sizes is shared equally by the widgets with FLEX_H (FLEX_W in a row). In a row everything
 /// starts at the top, but the ONE_LINE widgets are centred on the highest of them, so that their texts line up. An empty box takes no space, not even a gap.
+/// A width from set_width is kept in a row that is too small; what sticks out at the right of a box is clipped (a window region).
 /// Setting a position runs no Ruster code; only controls whose place changed are touched.
 /// A minimized window has no client area: everything keeps its place, WM_SIZE comes back here when it is restored.
 pub(super) fn ui_layout() -> Func {
@@ -370,6 +371,8 @@ pub(super) fn ui_layout() -> Func {
         f.push(Store(win, off, margin));
         f.push(Store(win, len_off, inner));
     }
+    let right = bin(&mut f, BinOp::Sub, cw, margin);
+    f.push(Store(win, LIMIT, right));
     begin_box(&mut f, win, margin);
     count_loop(&mut f, n, 1, |f, i| {
         let a = elem_at(f, list, i);
@@ -395,7 +398,9 @@ pub(super) fn ui_layout() -> Func {
             let end = pick(f, row, right, bottom);
             let room = bin(f, BinOp::Sub, end, at);
             let room = clamp0(f, room);
-            let too_long = cmp(f, Cond::G, len, room);
+            let (own_w, too_long) = (load(f, w, OWN_W), cmp(f, Cond::G, len, room));
+            let own_w = pick(f, row, own_w, zero);
+            let too_long = pick(f, own_w, zero, too_long);
             let len = pick(f, too_long, room, len); // a small window cuts things off inside their box
             let next = bin(f, BinOp::Add, at, len);
             let next = bin(f, BinOp::Add, next, margin);
@@ -419,8 +424,25 @@ pub(super) fn ui_layout() -> Func {
                 f.push(Div(units, below, dpi)); // the last one with units * dpi / 96 < v + 1
                 f.push(Call(Some(v), "ui_scale".into(), vec![units, dpi, c96]));
             });
-            let changed = f.vreg();
+            // At the box's edge a canvas is clipped with a window region, so its width() stays; the system's controls ignore
+            // regions while they draw (their classes have CS_PARENTDC) and end there.
+            let (end, limit, changed, clip) = (bin(f, BinOp::Add, x, width), load(f, p, LIMIT), f.vreg(), f.vreg());
+            let sticks_out = cmp(f, Cond::G, end, limit);
+            let visible = bin(f, BinOp::Sub, limit, x);
+            let visible = clamp0(f, visible);
             f.push(Copy(changed, zero));
+            f.push(Copy(clip, zero));
+            when(f, canvas, |f| {
+                let (old, mark) = (load(f, w, VISIBLE), bin(f, BinOp::Add, visible, one));
+                let mark = pick(f, sticks_out, mark, zero);
+                f.push(Store(w, VISIBLE, mark));
+                f.push(Cmp(Cond::Ne, changed, old, mark));
+                f.push(Bin(BinOp::Or, clip, old, mark));
+            });
+            let is_control = is(f, Cond::G, kind, ROW);
+            let cut = cmp(f, Cond::G, is_control, canvas);
+            let cut = bin(f, BinOp::And, cut, sticks_out);
+            let width = pick(f, cut, visible, width);
             for (off, v) in [(X, x), (Y, y), (W, width), (H, height)] {
                 let old = load(f, w, off);
                 let c = cmp(f, Cond::Ne, old, v);
@@ -429,7 +451,11 @@ pub(super) fn ui_layout() -> Func {
             }
             let h = load(f, w, HWND);
             let is_box = cmp(f, Cond::E, h, zero);
-            when(f, is_box, |f| begin_box(f, w, margin));
+            when(f, is_box, |f| {
+                let limit = pick(f, sticks_out, limit, end);
+                f.push(Store(w, LIMIT, limit));
+                begin_box(f, w, margin);
+            });
             let control = cmp(f, Cond::Ne, h, zero);
             let place = bin(f, BinOp::And, changed, control);
             when(f, place, |f| {
@@ -438,6 +464,12 @@ pub(super) fn ui_layout() -> Func {
                 // Drawn again, not copied: a widget placed before it may already have drawn over its old place.
                 let (full, flags) = (bin(f, BinOp::Add, height, extra), k(f, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS));
                 f.push(CallImport(None, USER32, "SetWindowPos", vec![h, zero, x, y, width, full, flags]));
+                when(f, clip, |f| {
+                    let region = f.vreg();
+                    f.push(Copy(region, zero)); // all of it shows again
+                    when(f, sticks_out, |f| f.push(CallImport(Some(region), GDI32, "CreateRectRgn", vec![zero, zero, visible, full])));
+                    f.push(CallImport(None, USER32, "SetWindowRgn", vec![h, region, one])); // Windows owns the region now
+                });
             });
         });
     });
