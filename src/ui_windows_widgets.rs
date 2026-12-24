@@ -30,6 +30,7 @@ const CBS_DROPDOWNLIST: i64 = 0x3;
 const SWP_NOSIZE_NOMOVE: i64 = 0x3;
 const SWP_NOZORDER: i64 = 0x4;
 const SWP_NOACTIVATE: i64 = 0x10;
+const SWP_NOCOPYBITS: i64 = 0x100;
 /// What a posted WM_APP says about the control in its lparam.
 const CHANGED: i64 = 1;
 const OPENED: i64 = 2;
@@ -420,7 +421,8 @@ pub(super) fn ui_layout(leak_check: bool) -> Func {
             when(f, place, |f| {
                 let list_too = is(f, Cond::E, kind, DROPDOWN); // its height includes the opened list
                 let extra = pick(f, list_too, drop, zero);
-                let (full, flags) = (bin(f, BinOp::Add, height, extra), k(f, SWP_NOZORDER | SWP_NOACTIVATE));
+                // Drawn again, not copied: a widget placed before it may already have drawn over its old place.
+                let (full, flags) = (bin(f, BinOp::Add, height, extra), k(f, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS));
                 f.push(CallImport(None, USER32, "SetWindowPos", vec![h, zero, x, y, width, full, flags]));
             });
         });
