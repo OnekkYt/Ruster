@@ -153,11 +153,14 @@ value, and `x.to_str()` gives the same text as a `str`:
 
 | Function | What it does |
 |---|---|
-| `fs.read(path) -> str!`, `fs.write(path, text) -> !` | the whole file; `write` makes it or starts it again |
+| `fs.read(path) -> str!`, `fs.write(path, text) -> !` | the whole file; `read` leaves out a byte order mark (BOM) at the start, `write` makes the file or starts it again |
 | `fs.append(path, text) -> !` | adds to the end, makes the file if needed |
-| `fs.delete(path) -> !`, `fs.exists(path) -> bool` | `delete` is for files: a folder is an error |
+| `fs.delete(path) -> !`, `fs.exists(path) -> bool` | `delete` removes a file or an **empty** folder |
+| `fs.make_dir(path) -> !`, `fs.is_dir(path) -> bool` | makes a folder, and the folders before it if they are missing; one that is there already is fine |
+| `fs.rename(from, to) -> !` | renames or moves a file or folder. A file at `to` is replaced, a folder there is an error. On Linux both must be on the same disk |
 | `fs.list(path) -> list[str]!` | the names of the files and folders in a folder (`"."` is the current one), sorted like `sort()` does, without `.` and `..` |
 | `io.read_line() -> str?` | the next line of input, `none` at its end |
+| `io.write(text: str)` | prints without a line end, at once: `io.write("Name: ")` |
 | `time.now() -> float` | seconds since 1 January 1970 (UTC) |
 | `time.ticks() -> int` | milliseconds for measuring: subtract two values. The clock never goes back; a single value means nothing |
 | `time.sleep(ms: int)` | waits; 0 or less does not. Other threads go on. On Windows it may wake a few milliseconds early |

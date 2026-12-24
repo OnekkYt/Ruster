@@ -395,7 +395,8 @@ fn main():
 | `{1, 2}` (set) | `map[int, bool]` |
 | `global x` | pass a struct that holds the state |
 | `math.sqrt(x)`, `x ** y`, `math.log(x)`, `round(x)`, `math.floor(x)` | with `use math`: the same, `math.pow(x, y)` (floats), `math.ln(x)`, `math.round(x).to_int()`, `math.floor(x).to_int()` |
-| `print(x, end="")` | collect parts in a `list[str]`, print the `join` |
+| `print(x, end="")` | `io.write(x.to_str())` with `use io` |
+| `os.makedirs(p, exist_ok=True)`, `os.rename(a, b)` | `fs.make_dir(p)`, `fs.rename(a, b)` |
 
 | Rust | Ruster |
 |---|---|
@@ -970,11 +971,15 @@ Each needs its `use` line at the top of the file.
 | Function | Behaviour |
 |---|---|
 | `io.read_line() -> str?` | next line of the input without its line end, `none` at the end |
-| `fs.read(path: str) -> str!` | the whole file; a file from Windows keeps its `\r`: `text.replace("\r\n", "\n")` before you split it |
+| `io.write(text: str)` | prints a `str` without a line end, at once; for prompts and progress |
+| `fs.read(path: str) -> str!` | the whole file without a byte order mark; a file from Windows keeps its `\r`: `text.replace("\r\n", "\n")` before you split it |
 | `fs.write(path: str, text: str) -> !` | makes the file or replaces its content; in a folder that does not exist: `file not found` |
 | `fs.append(path: str, text: str) -> !` | adds at the end; makes the file if needed |
 | `fs.exists(path: str) -> bool` | file or folder |
-| `fs.delete(path: str) -> !` | a file; a folder is an error |
+| `fs.delete(path: str) -> !` | a file or an empty folder |
+| `fs.make_dir(path: str) -> !` | a folder and the missing folders before it; no error if it exists |
+| `fs.is_dir(path: str) -> bool` | whether it is a folder |
+| `fs.rename(from: str, to: str) -> !` | renames or moves; replaces a file at `to`, a folder there is an error |
 | `fs.list(path: str) -> list[str]!` | sorted names in a folder, `"."` is the current one |
 | `time.now() -> float` | seconds since 1 January 1970, UTC; there are no dates or time zones |
 | `time.ticks() -> int` | milliseconds; only the difference of two values means something |
@@ -994,8 +999,8 @@ Each needs its `use` line at the top of the file.
 | `math.floor(x: float) -> float`, `math.ceil(x: float) -> float`, `math.round(x: float) -> float` | the whole number below, above, nearest (halves away from 0); still a `float`: `math.round(x).to_int()` |
 | `os.exit(code: int)` | ends the program at once with a code from 0 to 255; the compiler still wants a `return` after it |
 
-Folders cannot be made or removed; there is no network, no other programs, no dates. Paths are relative to the current folder; use `/`, which works on
-Windows too. File error messages: `<path>: file not found`, `: permission denied`, `: is a directory`, `: not a directory`.
+A folder with something in it cannot be removed at once: `fs.list` it, delete what is in it, then the folder. There is no network, no other programs, no dates. Paths are relative to the current folder; use `/`, which works on
+Windows too. File error messages: `<path>: file not found`, `: permission denied`, `: is a directory`, `: not a directory`, `: folder is not empty`.
 
 ```ruster
 use fs

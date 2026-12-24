@@ -84,6 +84,41 @@ fn os_alloc() -> Func {
     f.finish()
 }
 
+/// os_delete(cpath): unlink, or rmdir for a folder; -21 (EISDIR) for `.`, which rmdir calls invalid.
+fn os_delete() -> Func {
+    let mut f = FnBuilder::new("os_delete", 1);
+    let (p, eisdir, einval) = (f.param(0), k(&mut f, -21), k(&mut f, -22));
+    let r = sys(&mut f, 87, &[p]);
+    let (folder, dot, done) = (f.block(), f.block(), f.block());
+    let c = cmp(&mut f, Cond::E, r, eisdir);
+    f.push(Branch(c, folder, done));
+    f.switch_to(folder);
+    let e = sys(&mut f, 84, &[p]);
+    f.push(Copy(r, e));
+    let c = cmp(&mut f, Cond::E, r, einval);
+    f.push(Branch(c, dot, done));
+    f.switch_to(dot);
+    f.push(Copy(r, eisdir));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+fn os_is_dir() -> Func {
+    let mut f = FnBuilder::new("os_is_dir", 1);
+    let (p, flags, zero) = (f.param(0), k(&mut f, 0x210000), k(&mut f, 0)); // O_PATH | O_DIRECTORY
+    let fd = sys(&mut f, 2, &[p, flags, zero]);
+    let (yes, no, ok) = (f.block(), f.block(), cmp(&mut f, Cond::Ge, fd, zero));
+    f.push(Branch(ok, yes, no));
+    f.switch_to(yes);
+    f.push(Call(None, "os_close".into(), vec![fd]));
+    f.push(Jump(no));
+    f.switch_to(no);
+    f.push(Ret(Some(ok)));
+    f.finish()
+}
+
 fn os_exists() -> Func {
     let mut f = FnBuilder::new("os_exists", 1);
     let (p, zero) = (f.param(0), k(&mut f, 0));
@@ -652,7 +687,10 @@ pub fn add_os_linux(m: &mut Module, gui: bool, threaded: bool) {
         wrap("os_open_read", 1, 2, &[0, 0]),
         wrap("os_open_write", 1, 2, &[0x241, 0o644]),  // O_WRONLY | O_CREAT | O_TRUNC
         wrap("os_open_append", 1, 2, &[0x441, 0o644]), // O_WRONLY | O_CREAT | O_APPEND
-        wrap("os_delete", 1, 87, &[]),                 // unlink
+        os_delete(),
+        wrap("os_make_dir", 1, 83, &[0o777]),          // mkdir
+        wrap("os_rename", 2, 82, &[]),
+        os_is_dir(),
         wrap("os_close", 1, 3, &[]),
         os_exists(),
         os_init(gui, threaded),

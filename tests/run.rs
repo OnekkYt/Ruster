@@ -2038,7 +2038,12 @@ mod pe_tests {
             ("os", "print(os.env(\"A\").unwrap().len())", &["kernel32.dll!GetEnvironmentVariableW", "kernel32.dll!WideCharToMultiByte"]),
             ("os", "os.exit(1)", &[]),
             ("fs", "fs.append(\"a\", \"b\").unwrap()", &["kernel32.dll!CloseHandle", "kernel32.dll!CreateFileW", "kernel32.dll!GetFileAttributesW"]),
-            ("fs", "fs.delete(\"a\").unwrap()", &["kernel32.dll!DeleteFileW", "kernel32.dll!GetFileAttributesW"]),
+            ("fs", "fs.delete(\"a\").unwrap()", &["kernel32.dll!DeleteFileW", "kernel32.dll!GetFileAttributesW", "kernel32.dll!RemoveDirectoryW"]),
+            ("fs", "fs.make_dir(\"a\").unwrap()", &["kernel32.dll!CreateDirectoryW", "kernel32.dll!GetFileAttributesW"]),
+            ("fs", "print(fs.is_dir(\"a\"))", &["kernel32.dll!GetFileAttributesW"]),
+            ("fs", "fs.rename(\"a\", \"b\").unwrap()", &["kernel32.dll!GetFileAttributesW", "kernel32.dll!MoveFileExW"]),
+            ("io", "io.write(\"a\")", &[]),
+            ("math", "print(math.sin(1.0), math.pow(2.0, 3.0), math.asin(1.0), math.floor(1.0))", &[]),
             ("fs", "fs.list(\"a\").unwrap()", &["kernel32.dll!FindClose", "kernel32.dll!FindFirstFileW", "kernel32.dll!FindNextFileW", "kernel32.dll!GetFileAttributesW", "kernel32.dll!WideCharToMultiByte"]),
         ] {
             let imports = |src: String| -> std::collections::BTreeSet<String> {

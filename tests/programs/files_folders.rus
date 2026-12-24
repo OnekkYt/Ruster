@@ -1,0 +1,60 @@
+use fs
+use io
+
+fn main():
+    let top = "ruster_folder żółw"
+    let deep = top + "/a/b  c/ż"
+    print("make", fs.make_dir(deep))
+    print("again", fs.make_dir(deep))
+    print("slashes", fs.make_dir(top + "//a/x///"))
+    fs.make_dir(top + "/new").unwrap()
+    print("through ..", fs.make_dir(top + "/new/../other"))
+    print("dot", fs.make_dir("."))
+    print("root", fs.make_dir("/"))
+    print("empty", fs.make_dir(""))
+    print(fs.is_dir(deep), fs.is_dir(top + "/"), fs.is_dir("."), fs.is_dir(top + "/none"), fs.is_dir(""))
+    print(fs.list(top).unwrap(), fs.list(top + "/a").unwrap())
+    let file = top + "/file.txt"
+    fs.write(file, "one").unwrap()
+    print(fs.is_dir(file), fs.exists(file))
+    print("over a file", fs.make_dir(file))
+    print("below a file", fs.make_dir(file + "/x/y"))
+
+    fs.write(top + "/two.txt", "two").unwrap()
+    print("replace", fs.rename(file, top + "/two.txt"))
+    print(fs.exists(file), fs.read(top + "/two.txt").unwrap())
+    print("missing", fs.rename(file, top + "/x.txt"))
+    print("nowhere", fs.rename(top + "/two.txt", top + "/none/x.txt"))
+    print("onto a folder", fs.rename(top + "/two.txt", top + "/new"))
+    print("folder onto a folder", fs.rename(top + "/other", top + "/new"))
+    print("folder onto a file", fs.rename(top + "/other", top + "/two.txt"))
+    print("to itself", fs.rename(top + "/two.txt", top + "/two.txt"))
+    print("folder to itself", fs.rename(top + "/new", top + "/new"))
+    print("move", fs.rename(top + "/two.txt", deep + "/moved ż.txt"))
+    print("folder", fs.rename(top + "/a", top + "/renamed"))
+    print(fs.list(top + "/renamed/b  c/ż").unwrap())
+    print("empty name", fs.rename("", "x"))
+
+    print("delete full", fs.delete(top + "/renamed"))
+    print("delete", fs.delete(top + "/renamed/b  c/ż/moved ż.txt"))
+    for p in ["/renamed/b  c/ż", "/renamed/b  c/", "/renamed/x", "/renamed", "/new", "/other", ""]:
+        print("delete " + p, fs.delete(top + p))
+    print("delete again", fs.delete(top))
+    print(fs.is_dir(top), fs.exists(top))
+
+    # one byte order mark at the start is no part of the text
+    let bom = "﻿" # there is one between the quotes
+    fs.write("ruster_bom.txt", bom + "żółw" + bom).unwrap()
+    print(fs.read("ruster_bom.txt").unwrap() == "żółw" + bom)
+    fs.write("ruster_bom.txt", bom).unwrap()
+    print(fs.read("ruster_bom.txt").unwrap().len())
+    fs.write("ruster_bom.txt", bom.slice(0, 2)).unwrap()
+    print(fs.read("ruster_bom.txt").unwrap().len())
+    fs.delete("ruster_bom.txt").unwrap()
+
+    io.write("no line end")
+    io.write("")
+    for i in 1..4: io.write("." + i.to_str())
+    print(" end")
+    io.write("ż\n")
+    io.write("last")

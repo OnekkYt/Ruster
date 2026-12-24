@@ -166,6 +166,7 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     crate::equal::add_eq_runtime(&mut m);
     crate::sys::add_sys_runtime(&mut m, prog, target, threaded);
     crate::fs::add_fs_list(&mut m, target);
+    crate::fs::add_fs_more(&mut m, target, threaded);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
     crate::ir::retain_reachable(&mut m, "_start");
     crate::everyday::add_rodata(&mut m);
@@ -1681,9 +1682,10 @@ impl<'a> Cx<'a> {
             ExprKind::Call { name, args } if crate::fs::signature(name).is_some() => {
                 let vs = self.vals(&args.iter().collect::<Vec<_>>());
                 let rt = format!("rt_{}", name.replace('.', "_"));
-                let r = self.call(&rt, vs.clone());
+                let r = (ty(e) != Type::Void).then(|| self.f.vreg());
+                self.push(Call(r, rt, vs.clone()));
                 for v in vs { self.dec(v); } // string args are borrowed by the runtime
-                return Some(r);
+                return r;
             }
             ExprKind::Closure { params, ret, body } => self.closure(params, ret, body),
             ExprKind::Call { name, args } if crate::types::NUMBER_FNS.iter().any(|(n, _)| n == name) && !self.prog.fns.iter().any(|f| f.name == *name) => {

@@ -7,18 +7,19 @@ use crate::types::Type;
 use crate::x86::Cond;
 
 /// Every name `signature` knows, for typo suggestions.
-pub const FNS: &[&str] = &["fs.read", "fs.write", "fs.exists", "fs.append", "fs.delete", "fs.list", "io.read_line"];
+pub const FNS: &[&str] = &["fs.read", "fs.write", "fs.exists", "fs.append", "fs.delete", "fs.list", "fs.make_dir", "fs.is_dir", "fs.rename", "io.read_line", "io.write"];
 
 /// Parameter and result types of std function `name` (`fs.read`, ...), if it is one.
 pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
     let opt = |t| Type::Option(Box::new(t));
     Some(match name {
         "fs.read" => (vec![Type::Str], Type::Result(Box::new(Type::Str))),
-        "fs.write" | "fs.append" => (vec![Type::Str, Type::Str], Type::Result(Box::new(Type::Void))),
-        "fs.delete" => (vec![Type::Str], Type::Result(Box::new(Type::Void))),
+        "fs.write" | "fs.append" | "fs.rename" => (vec![Type::Str, Type::Str], Type::Result(Box::new(Type::Void))),
+        "fs.delete" | "fs.make_dir" => (vec![Type::Str], Type::Result(Box::new(Type::Void))),
         "fs.list" => (vec![Type::Str], Type::Result(Box::new(Type::List(Box::new(Type::Str))))),
-        "fs.exists" => (vec![Type::Str], Type::Bool),
+        "fs.exists" | "fs.is_dir" => (vec![Type::Str], Type::Bool),
         "io.read_line" => (vec![], opt(Type::Str)),
+        "io.write" => (vec![Type::Str], Type::Void),
         _ => return None,
     })
 }
@@ -117,7 +118,7 @@ fn rt_fs_fail() -> Func {
     f.finish()
 }
 
-/// rt_fs_read(path) -> `str!`: reads to EOF in doubling chunks.
+/// rt_fs_read(path) -> `str!`: reads to EOF in doubling chunks; a UTF-8 byte order mark is dropped.
 fn rt_fs_read() -> Func {
     let mut f = FnBuilder::new("rt_fs_read", 1);
     let path = f.param(0);
@@ -189,9 +190,16 @@ fn rt_fs_read() -> Func {
     f.push(Jump(eof));
     f.switch_to(eof);
     close(&mut f, fd);
+    // without a byte order mark (EF BB BF); the buffer has 4096 bytes or more, zeroed
+    let (first, mask, bom) = (f.vreg(), k(&mut f, 0xFF_FFFF), k(&mut f, 0xBF_BBEF));
+    f.push(Load32(first, buf, 0));
+    let first = bin(&mut f, BinOp::And, first, mask);
+    let (skip, three) = (cmp(&mut f, Cond::E, first, bom), k(&mut f, 3));
+    let skip = bin(&mut f, BinOp::Mul, skip, three);
+    let (len, from) = (bin(&mut f, BinOp::Sub, len, skip), bin(&mut f, BinOp::Add, buf, skip));
     let s = str_new(&mut f, len);
     let d = bytes(&mut f, s);
-    f.push(Call(None, "rt_memcpy".into(), vec![d, buf, len]));
+    f.push(Call(None, "rt_memcpy".into(), vec![d, from, len]));
     f.push(Call(None, "rt_mem_free".into(), vec![buf]));
     let r = result(&mut f, 0, s);
     f.push(Ret(Some(r)));
@@ -255,8 +263,9 @@ fn rt_fs_write(name: &str, open: &str) -> Func {
 }
 
 /// rt_fs_exists(path) -> bool, by os_exists (Linux: access(path, F_OK); Windows: GetFileAttributesW); false for a bad path.
-fn rt_fs_exists() -> Func {
-    let mut f = FnBuilder::new("rt_fs_exists", 1);
+/// rt_fs_is_dir is the same with os_is_dir.
+fn rt_fs_exists(name: &str, os: &str) -> Func {
+    let mut f = FnBuilder::new(name, 1);
     let a = f.param(0);
     let p = call(&mut f, "rt_fs_cpath", vec![a]);
     let (zero, has, no) = (k(&mut f, 0), f.block(), f.block());
@@ -265,13 +274,13 @@ fn rt_fs_exists() -> Func {
     f.switch_to(no);
     f.push(Ret(Some(zero)));
     f.switch_to(has);
-    let r = call(&mut f, "os_exists", vec![p]);
+    let r = call(&mut f, os, vec![p]);
     f.push(Call(None, "rt_mem_free".into(), vec![p]));
     f.push(Ret(Some(r)));
     f.finish()
 }
 
-/// rt_fs_delete(path) -> `!`: removes a file; a folder is an error.
+/// rt_fs_delete(path) -> `!`: removes a file or an empty folder.
 fn rt_fs_delete() -> Func {
     let mut f = FnBuilder::new("rt_fs_delete", 1);
     let (path, zero) = (f.param(0), k(&mut f, 0));
@@ -287,9 +296,196 @@ fn rt_fs_delete() -> Func {
     f.push(Branch(bad, fail, done));
     f.switch_to(fail);
     let e = bin(&mut f, BinOp::Sub, zero, r);
-    let failed = call(&mut f, "rt_fs_fail", vec![path, e]);
+    let failed = call(&mut f, "rt_fs_fail_dir", vec![path, e]);
     f.push(Ret(Some(failed)));
     f.switch_to(done);
+    let ok = data(&mut f, "res_ok_void");
+    f.push(Ret(Some(ok)));
+    f.finish()
+}
+
+/// rt_fs_fail_dir(path, errno): rt_fs_fail with the messages that only folders need.
+fn rt_fs_fail_dir() -> Func {
+    let mut f = FnBuilder::new("rt_fs_fail_dir", 2);
+    let (path, e) = (f.param(0), f.param(1));
+    for (no, sym) in [(20, "fs_msg_no_folder"), (39, "fs_msg_not_empty"), (18, "fs_msg_other_disk")] {
+        let (hit, next, c) = (f.block(), f.block(), k(&mut f, no));
+        let is = cmp(&mut f, Cond::E, e, c);
+        f.push(Branch(is, hit, next));
+        f.switch_to(hit);
+        let suffix = data(&mut f, sym);
+        let msg = call(&mut f, "rt_str_concat", vec![path, suffix]);
+        let (size, drop) = (k(&mut f, 24), f.vreg());
+        f.push(AddrFunc(drop, "rt_error_drop".into()));
+        let err = call(&mut f, "rt_alloc", vec![size, drop]);
+        f.push(Store(err, 16, msg));
+        let r = result(&mut f, 1, err);
+        f.push(Ret(Some(r)));
+        f.switch_to(next);
+    }
+    let r = call(&mut f, "rt_fs_fail", vec![path, e]);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// rt_fs_make_dir(path) -> `!`: makes the folder and those missing before it. It looks for the longest part of the path
+/// that is a folder and goes on from there, so drives (`C:`) and `\\server\share` need no rules of their own.
+fn rt_fs_make_dir(windows: bool) -> Func {
+    let mut f = FnBuilder::new("rt_fs_make_dir", 1);
+    let (path, zero, one, r) = (f.param(0), k(&mut f, 0), k(&mut f, 1), f.vreg());
+    let (fail, start, done) = (f.block(), f.block(), f.block());
+    let p = call(&mut f, "rt_fs_cpath", vec![path]);
+    f.push(Copy(r, p));
+    let bad = cmp(&mut f, Cond::L, p, zero);
+    f.push(Branch(bad, fail, start));
+    f.switch_to(fail);
+    let e = bin(&mut f, BinOp::Sub, zero, r);
+    let failed = call(&mut f, "rt_fs_fail_dir", vec![path, e]);
+    f.push(Ret(Some(failed)));
+
+    // Two walks over the places where a part ends (at a separator or the end, not after a separator). `back` goes from
+    // the end to the first folder; `forth` from there to the end, making each part.
+    f.switch_to(start);
+    let (len, i) = (load(&mut f, path, 16), f.vreg());
+    let is_sep = |f: &mut FnBuilder, c: V| {
+        let (slash, other) = (k(f, b'/' as i64), k(f, if windows { b'\\' } else { b'/' } as i64));
+        let (a, b) = (cmp(f, Cond::E, c, slash), cmp(f, Cond::E, c, other));
+        bin(f, BinOp::Or, a, b)
+    };
+    // To block `yes` with the byte at i in `c` if a part ends at i > 0, else to `no`.
+    let ends = |f: &mut FnBuilder, c: V, yes, no| {
+        let (at, prev) = (bin(f, BinOp::Add, p, i), f.vreg());
+        f.push(Load8(c, at, 0));
+        f.push(Load8(prev, at, -1));
+        let (here, last, before) = (is_sep(f, c), cmp(f, Cond::E, i, len), is_sep(f, prev));
+        let end = bin(f, BinOp::Or, here, last);
+        let ok = cmp(f, Cond::G, end, before);
+        f.push(Branch(ok, yes, no));
+    };
+    let put = |f: &mut FnBuilder, c: V| {
+        let at = bin(f, BinOp::Add, p, i);
+        f.push(Store8(at, 0, c));
+    };
+    let (back, look, test, found, up, forth, next, at_end, make, missing, taken) =
+        (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let c = f.vreg();
+    f.push(Copy(i, len));
+    let whole = call(&mut f, "os_is_dir", vec![p]);
+    f.push(Branch(whole, done, back));
+    f.switch_to(back);
+    f.push(Branch(i, look, forth));
+    f.switch_to(look);
+    ends(&mut f, c, test, up);
+    f.switch_to(test);
+    put(&mut f, zero);
+    let dir = call(&mut f, "os_is_dir", vec![p]);
+    put(&mut f, c);
+    f.push(Branch(dir, found, up));
+    f.switch_to(up);
+    f.push(Bin(BinOp::Sub, i, i, one));
+    f.push(Jump(back));
+    f.switch_to(found);
+    f.push(Jump(forth));
+    f.switch_to(forth);
+    let more = cmp(&mut f, Cond::L, i, len);
+    f.push(Branch(more, next, at_end));
+    f.switch_to(next);
+    f.push(Bin(BinOp::Add, i, i, one));
+    ends(&mut f, c, make, forth);
+    f.switch_to(make);
+    put(&mut f, zero);
+    f.push(Call(Some(r), "os_make_dir".into(), vec![p]));
+    let bad = cmp(&mut f, Cond::L, r, zero);
+    let (failed, ok) = (f.block(), f.block());
+    f.push(Branch(bad, failed, ok));
+    f.switch_to(failed); // `x/..`, or another program was faster
+    let dir = call(&mut f, "os_is_dir", vec![p]);
+    f.push(Branch(dir, ok, taken));
+    f.switch_to(ok);
+    put(&mut f, c);
+    f.push(Jump(forth));
+    f.switch_to(taken); // by a file: both systems report that in their own way
+    let there = call(&mut f, "os_exists", vec![p]);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    let enotdir = f.block();
+    f.push(Branch(there, enotdir, fail));
+    f.switch_to(enotdir);
+    f.push(Const(r, -20));
+    f.push(Jump(fail));
+    f.switch_to(at_end);
+    f.push(Branch(len, done, missing));
+    f.switch_to(missing); // the empty path
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Const(r, -2));
+    f.push(Jump(fail));
+    f.switch_to(done);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    let ok = data(&mut f, "res_ok_void");
+    f.push(Ret(Some(ok)));
+    f.finish()
+}
+
+/// rt_fs_rename(from, to) -> `!`: a file at `to` is replaced; a folder there is an error, as is a file if `from` is a folder.
+/// The message names the path that is wrong.
+fn rt_fs_rename() -> Func {
+    let mut f = FnBuilder::new("rt_fs_rename", 2);
+    let (from, to, zero, r) = (f.param(0), f.param(1), k(&mut f, 0), f.vreg());
+    let (blame, fail, second, go, both) = (f.vreg(), f.block(), f.block(), f.block(), f.block());
+    f.push(Copy(blame, from));
+    let p = call(&mut f, "rt_fs_cpath", vec![from]);
+    f.push(Copy(r, p));
+    let bad = cmp(&mut f, Cond::L, p, zero);
+    f.push(Branch(bad, fail, second));
+    f.switch_to(second);
+    let q = call(&mut f, "rt_fs_cpath", vec![to]);
+    f.push(Copy(r, q));
+    let (bad, bad_to) = (cmp(&mut f, Cond::L, q, zero), f.block());
+    f.push(Branch(bad, bad_to, go));
+    f.switch_to(bad_to);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Copy(blame, to));
+    f.push(Jump(fail));
+    f.switch_to(go);
+    // The systems differ here: Linux would replace an empty folder, Windows perhaps a file by a folder.
+    let (to_dir, same) = (call(&mut f, "os_is_dir", vec![q]), call(&mut f, "rt_str_eq", vec![from, to]));
+    let from_there = call(&mut f, "os_exists", vec![p]);
+    let (refuse, over_file, mv, end) = (f.block(), f.block(), f.block(), f.block());
+    let taken = cmp(&mut f, Cond::G, to_dir, same);
+    let taken = bin(&mut f, BinOp::And, taken, from_there);
+    f.push(Const(r, -21));
+    f.push(Branch(taken, refuse, over_file));
+    f.switch_to(over_file);
+    let (from_dir, to_there) = (call(&mut f, "os_is_dir", vec![p]), call(&mut f, "os_exists", vec![q]));
+    let clash = cmp(&mut f, Cond::G, to_there, to_dir);
+    let clash = bin(&mut f, BinOp::And, clash, from_dir);
+    f.push(Const(r, -20));
+    f.push(Branch(clash, refuse, mv));
+    f.switch_to(refuse);
+    f.push(Copy(blame, to));
+    f.push(Jump(both));
+    f.switch_to(mv);
+    f.push(Call(Some(r), "os_rename".into(), vec![p, q]));
+    let bad = cmp(&mut f, Cond::L, r, zero);
+    let why = f.block();
+    f.push(Branch(bad, why, both));
+    f.switch_to(why); // no folder to move it to has the errno of a missing `from`
+    let (nowhere, enoent) = (f.block(), k(&mut f, -2));
+    let c = cmp(&mut f, Cond::E, r, enoent);
+    let c = bin(&mut f, BinOp::And, c, from_there);
+    f.push(Branch(c, nowhere, both));
+    f.switch_to(nowhere);
+    f.push(Copy(blame, to));
+    f.push(Jump(both));
+    f.switch_to(both);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Call(None, "rt_mem_free".into(), vec![q]));
+    let bad = cmp(&mut f, Cond::L, r, zero);
+    f.push(Branch(bad, fail, end));
+    f.switch_to(fail);
+    let e = bin(&mut f, BinOp::Sub, zero, r);
+    let failed = call(&mut f, "rt_fs_fail_dir", vec![blame, e]);
+    f.push(Ret(Some(failed)));
+    f.switch_to(end);
     let ok = data(&mut f, "res_ok_void");
     f.push(Ret(Some(ok)));
     f.finish()
@@ -520,6 +716,30 @@ fn rt_fs_list() -> Func {
     f.finish()
 }
 
+/// rt_io_write(s): the bytes to stdout, without a line end.
+fn rt_io_write(threaded: bool) -> Func {
+    let mut f = FnBuilder::new("rt_io_write", 1);
+    let lock = |f: &mut FnBuilder, op: &str| if threaded {
+        let lk = data(f, "io_stdout_lock");
+        f.push(Call(None, op.into(), vec![lk]));
+    };
+    let (s, fd, c16) = (f.param(0), k(&mut f, 1), k(&mut f, 16));
+    let text = bin(&mut f, BinOp::Add, s, c16);
+    lock(&mut f, "os_mutex_lock");
+    f.push(Call(None, "rt_write".into(), vec![fd, text]));
+    lock(&mut f, "os_mutex_unlock");
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// The rest of `fs` and `io`, added by `lower`: their texts come from `everyday::add_rodata`.
+pub fn add_fs_more(m: &mut Module, target: Target, threaded: bool) {
+    m.funcs.extend([
+        rt_fs_delete(), rt_fs_fail_dir(), rt_fs_make_dir(target == Target::Windows), rt_fs_rename(), rt_fs_exists("rt_fs_is_dir", "os_is_dir"),
+        rt_io_write(threaded),
+    ]);
+}
+
 /// Added by `lower` like everyday.rs, whose sort it uses; its text comes from `everyday::add_rodata`.
 pub fn add_fs_list(m: &mut Module, target: Target) {
     m.funcs.extend([rt_fs_list(), rt_fs_add_name()]);
@@ -535,8 +755,8 @@ pub(crate) fn str_object(t: &str) -> Vec<u8> {
 }
 
 pub fn add_fs_runtime(m: &mut Module, threaded: bool) {
-    m.funcs.extend([rt_fs_cpath(), rt_fs_fail(), rt_fs_read(), rt_fs_write("rt_fs_write", "os_open_write"), rt_fs_exists(), rt_io_append(), rt_io_read_line(threaded)]);
-    m.funcs.extend([rt_fs_write("rt_fs_append", "os_open_append"), rt_fs_delete()]);
+    m.funcs.extend([rt_fs_cpath(), rt_fs_fail(), rt_fs_read(), rt_fs_write("rt_fs_write", "os_open_write"), rt_fs_exists("rt_fs_exists", "os_exists"), rt_io_append(), rt_io_read_line(threaded)]);
+    m.funcs.extend([rt_fs_write("rt_fs_append", "os_open_append")]);
     for (n, t) in [
         ("fs_msg_noent", ": file not found"),
         ("fs_msg_acces", ": permission denied"),

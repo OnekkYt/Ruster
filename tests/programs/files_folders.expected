@@ -1,0 +1,42 @@
+make ok
+again ok
+slashes ok
+through .. ok
+dot ok
+root ok
+empty error(": file not found")
+true true true false false
+["a", "new", "other"] ["b  c", "x"]
+false true
+over a file error("ruster_folder żółw/file.txt: not a directory")
+below a file error("ruster_folder żółw/file.txt/x/y: not a directory")
+replace ok
+false one
+missing error("ruster_folder żółw/file.txt: file not found")
+nowhere error("ruster_folder żółw/none/x.txt: file not found")
+onto a folder error("ruster_folder żółw/new: is a directory")
+folder onto a folder error("ruster_folder żółw/new: is a directory")
+folder onto a file error("ruster_folder żółw/two.txt: not a directory")
+to itself ok
+folder to itself ok
+move ok
+folder ok
+["moved ż.txt"]
+empty name error(": file not found")
+delete full error("ruster_folder żółw/renamed: folder is not empty")
+delete ok
+delete /renamed/b  c/ż ok
+delete /renamed/b  c/ ok
+delete /renamed/x ok
+delete /renamed ok
+delete /new ok
+delete /other ok
+delete  ok
+delete again error("ruster_folder żółw: file not found")
+false false
+true
+0
+2
+no line end.1.2.3 end
+ż
+last

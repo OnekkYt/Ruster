@@ -305,8 +305,8 @@ fn os_free() -> Func {
     f.finish()
 }
 
-/// (`cpath` as UTF-16, 0): the start of `os_open` and `os_delete`, which return -errno for invalid UTF-8 and for a
-/// directory: CreateFileW and DeleteFileW on one fail with ERROR_ACCESS_DENIED, Linux says EISDIR.
+/// (`cpath` as UTF-16, 0): the start of `os_open`, which returns -errno for invalid UTF-8 and for a
+/// directory: CreateFileW on one fails with ERROR_ACCESS_DENIED, Linux says EISDIR.
 fn file_path(f: &mut FnBuilder) -> (V, V) {
     let path = f.param(0);
     let p = call(f, "rt_utf8_to_utf16", vec![path]);
@@ -329,21 +329,86 @@ fn file_path(f: &mut FnBuilder) -> (V, V) {
     (p, zero)
 }
 
-/// os_delete(cpath) -> 0 or -errno.
-fn os_delete() -> Func {
-    let mut f = FnBuilder::new("os_delete", 1);
-    let (p, zero) = file_path(&mut f);
-    let r = imp(&mut f, "DeleteFileW", vec![p]);
-    let r = dword(&mut f, r);
+/// Return 0 if the BOOL `r` is true, else GetLastError as a negative errno; frees `bufs` first.
+fn ret_bool(f: &mut FnBuilder, r: V, bufs: &[V], codes: &[(i64, i64)]) {
+    let (r, zero) = (dword(f, r), k(f, 0));
     let (bad, ok) = (f.block(), f.block());
     f.push(Branch(r, ok, bad));
     f.switch_to(bad);
-    let e = call(&mut f, "os_win_error", vec![]); // before rt_mem_free, which may call VirtualFree
-    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    let e = call(f, "os_win_error", vec![]); // before rt_mem_free, which may call VirtualFree
+    for &b in bufs { f.push(Call(None, "rt_mem_free".into(), vec![b])); }
+    for &(code, errno) in codes {
+        let (c, r) = (k(f, code), k(f, errno));
+        ret_if(f, Cond::E, e, c, r);
+    }
     f.push(Ret(Some(e)));
     f.switch_to(ok);
-    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    for &b in bufs { f.push(Call(None, "rt_mem_free".into(), vec![b])); }
     f.push(Ret(Some(zero)));
+}
+
+/// param `i`, a cpath, as UTF-16; returns -22 for invalid UTF-8 (and frees `bufs`).
+fn wide(f: &mut FnBuilder, i: u32, bufs: &[V]) -> V {
+    let path = f.param(i);
+    let (p, bad, ok) = (call(f, "rt_utf8_to_utf16", vec![path]), f.block(), f.block());
+    f.push(Branch(p, ok, bad));
+    f.switch_to(bad);
+    for &b in bufs { f.push(Call(None, "rt_mem_free".into(), vec![b])); }
+    let einval = k(f, -22);
+    f.push(Ret(Some(einval)));
+    f.switch_to(ok);
+    p
+}
+
+/// os_delete(cpath) -> 0 or -errno; for a folder -39 (ENOTEMPTY) if something is in it, -21 (EISDIR) if it is in use, like `.`.
+fn os_delete() -> Func {
+    let mut f = FnBuilder::new("os_delete", 1);
+    let (path, folder, file) = (f.param(0), f.block(), f.block());
+    let is_dir = call(&mut f, "os_is_dir", vec![path]);
+    let p = wide(&mut f, 0, &[]);
+    f.push(Branch(is_dir, folder, file));
+    f.switch_to(folder);
+    let r = imp(&mut f, "RemoveDirectoryW", vec![p]);
+    ret_bool(&mut f, r, &[p], &[(-1145, -39), (-1032, -21)]); // ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION
+    f.switch_to(file);
+    let r = imp(&mut f, "DeleteFileW", vec![p]);
+    ret_bool(&mut f, r, &[p], &[]);
+    f.finish()
+}
+
+/// os_make_dir(cpath) -> 0 or -errno.
+fn os_make_dir() -> Func {
+    let mut f = FnBuilder::new("os_make_dir", 1);
+    let (p, zero) = (wide(&mut f, 0, &[]), k(&mut f, 0));
+    let r = imp(&mut f, "CreateDirectoryW", vec![p, zero]);
+    ret_bool(&mut f, r, &[p], &[]);
+    f.finish()
+}
+
+/// os_rename(from, to) -> 0 or -errno.
+fn os_rename() -> Func {
+    let mut f = FnBuilder::new("os_rename", 2);
+    let from = wide(&mut f, 0, &[]);
+    let (to, how) = (wide(&mut f, 1, &[from]), k(&mut f, 3)); // MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED
+    let r = imp(&mut f, "MoveFileExW", vec![from, to, how]);
+    ret_bool(&mut f, r, &[from, to], &[]);
+    f.finish()
+}
+
+fn os_is_dir() -> Func {
+    let mut f = FnBuilder::new("os_is_dir", 1);
+    let path = f.param(0);
+    let p = call(&mut f, "rt_utf8_to_utf16", vec![path]);
+    let zero = k(&mut f, 0);
+    ret_if(&mut f, Cond::E, p, zero, zero);
+    let a = imp(&mut f, "GetFileAttributesW", vec![p]);
+    let a = dword(&mut f, a);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    let (none, dir_bit) = (k(&mut f, 0xffff_ffff), k(&mut f, 0x10));
+    ret_if(&mut f, Cond::E, a, none, zero);
+    let d = bin(&mut f, BinOp::And, a, dir_bit);
+    let r = cmp(&mut f, Cond::Ne, d, zero);
+    f.push(Ret(Some(r)));
     f.finish()
 }
 
@@ -991,6 +1056,9 @@ pub fn add_os_windows(m: &mut Module, gui: bool, threaded: bool) {
         os_open("os_open_write", 0x4000_0000, 2),  // GENERIC_WRITE, CREATE_ALWAYS
         os_open("os_open_append", 4, 4),           // FILE_APPEND_DATA alone: every write goes to the end; OPEN_ALWAYS
         os_delete(),
+        os_make_dir(),
+        os_rename(),
+        os_is_dir(),
         os_close(),
         os_exists(),
         os_init(threaded),
