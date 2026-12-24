@@ -415,7 +415,7 @@ impl<'a> P<'a> {
             Tok::Newline => { self.i += 1; Ok(()) }
             Tok::Eof | Tok::Dedent => Ok(()),
             // The statement ended with a closure's indented block, which took the line end.
-            _ if self.i > 0 && self.t[self.i - 1].tok == Tok::Dedent => Ok(()),
+            _ if self.block_ended() => Ok(()),
             _ => self.unexpected("end of line"),
         }
     }
@@ -806,9 +806,15 @@ impl<'a> P<'a> {
         Ok(self.bin(op, l, r))
     }
 
+    /// The expression ends with a closure's block: a `[`, `(` or `-` after it starts the next line's statement.
+    fn block_ended(&self) -> bool {
+        self.i > 0 && self.t[self.i - 1].tok == Tok::Dedent
+    }
+
     fn add(&mut self) -> R<Expr> {
         let mut l = self.mul()?;
         loop {
+            if self.block_ended() { return Ok(l); }
             let op = match self.peek() { Tok::Op("+") => BinOp::Add, Tok::Op("-") => BinOp::Sub, _ => return Ok(l) };
             self.i += 1;
             let r = self.mul()?;
@@ -864,6 +870,7 @@ impl<'a> P<'a> {
     fn postfix(&mut self) -> R<Expr> {
         let mut e = self.primary()?;
         loop {
+            if self.block_ended() { return Ok(e); }
             let (line, col) = (e.line, e.col);
             if self.eat_op(".") {
                 let name = self.ident()?;

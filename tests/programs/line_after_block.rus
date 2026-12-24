@@ -1,0 +1,42 @@
+# a line after a closure's block is a statement of its own, whatever it starts with
+fn call(f: fn(), n: int):
+    f()
+    print(n)
+
+fn main():
+    let xs = [3]
+    let a = fn():
+        print("a")
+    [xs][0].push(4)
+    a()
+    var b = fn():
+        print("b")
+    (xs).push(5)
+    b = fn():
+        print("b2")
+    -xs.len()
+    b()
+    let c = fn(): call(a, 1)
+    [xs][0].push(6)
+    if true:
+        let d = fn() -> fn():
+            return fn():
+                print("d")
+        (xs).push(7)
+        let e = d()
+        e()
+    print(xs.len())
+    # a bracket still closes the call that holds the block
+    call(fn():
+        c()
+    , [fn():
+        print("e")
+    ].len())
+    (xs).push(8)
+    let fs = [fn(n: int) -> int:
+        return n
+    , fn(n: int) -> int:
+        return n * 2
+    ]
+    let g = fs[1]
+    print(g(xs.len()))
