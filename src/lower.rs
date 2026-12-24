@@ -823,15 +823,15 @@ impl<'a> Cx<'a> {
                 match &target.kind {
                     ExprKind::Name(n) => {
                         let dst = self.lookup(n);
-                        let v = self.val(value);
-                        let cur = if self.boxes.contains(&dst) {
-                            let cur = self.f.vreg();
+                        let cur = if self.boxes.contains(&dst) { self.f.vreg() } else { dst };
+                        let v = if let (Some(op), true) = (op, cur != dst) {
                             self.push(Load(cur, dst, 16));
-                            cur
+                            self.compound(*op, cur, value, &t, s.line) // `value` may run a closure that changes the box
                         } else {
-                            dst
+                            let v = self.val(value);
+                            if cur != dst { self.push(Load(cur, dst, 16)); } // unused; kept so that programs stay byte-identical
+                            self.combine(*op, cur, v, &t, s.line) // the variable is borrowed as is
                         };
-                        let v = self.combine(*op, cur, v, &t, s.line); // the variable is borrowed as is
                         self.store(dst, v, t.is_ref());
                     }
                     ExprKind::Field(x, f) if is_weak(self.prog, x, f) => {
