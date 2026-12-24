@@ -2694,6 +2694,26 @@ mod linux_ui_tests {
         assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
     }
 
+    /// The self-tests of the milestone 9 widgets, layout and timers.
+    #[test]
+    fn linux_ui_widget_self_tests() {
+        for name in ["ui_layout", "ui_widgets", "ui_timer"] {
+            let (out, txt) = run_winpack_self_test(name);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!((out.status.code(), &*err, &*txt), (Some(0), "", "ok"), "{name}");
+        }
+        for (name, want) in [
+            ("ui_closed_row", "the window is closed"),
+            ("ui_panic_select", "index out of bounds"),
+            ("ui_panic_timer", "timer needs at least 1 ms"),
+        ] {
+            let (out, _) = run_winpack_self_test(name);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(101), "{name}: {err}");
+            assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
     #[test]
     fn linux_ui_second_window_panics() {
         let dir = temp_dir("second_win");

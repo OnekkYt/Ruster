@@ -1,0 +1,9 @@
+use ui
+
+# GUI self-test, built with --leak-check: making a widget in a row of a closed window panics (exit code 101).
+# panic: the window is closed
+fn main():
+    let win = ui.window("ui_closed_row", 400, 300)
+    let row = win.row()
+    win.close()
+    let label = row.label("too late")

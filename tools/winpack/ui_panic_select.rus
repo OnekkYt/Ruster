@@ -1,0 +1,11 @@
+use ui
+
+# GUI self-test, built with --leak-check: selecting a row that a list does not have panics (exit code 101).
+# panic: index out of bounds
+fn main():
+    let win = ui.window("ui_panic_select", 400, 300)
+    let list = win.listbox()
+    list.set_items(["a", "b"])
+    list.select(1)
+    list.select(2)
+    win.close()
