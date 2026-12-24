@@ -1,0 +1,38 @@
+# `_` takes a value that is not used, any number of times
+enum E:
+    A(x: str, y: int, z: list[int])
+    B
+
+fn last(_: int, _: str, n: int) -> int:
+    return n
+
+fn boom() -> int!:
+    return error("b")
+
+fn each(f: fn(int, str)):
+    f(1, "a" + "b")
+
+fn main():
+    match E.A(x: "a" + "b", y: 5, z: [1, 2]):
+        A(_, y, _): print(y)
+        B: print(0)
+    match E.A(x: "a" + "b", y: 5, z: [1, 2]):
+        A(_, _, z):
+            let f = fn() -> int: return z.len()
+            print(f())
+        B: print(0)
+    print(last(1, "a" + "b", 3))
+    each(fn(_: int, _: str): print("called"))
+    let _ = [1]
+    let _ = "a" + "b"
+    var n = 0
+    for _ in 0..3:
+        for _ in ["a" + "b", "c"]:
+            n += 1
+    print(n)
+    let o: str? = "a" + "b"
+    if let _ = o:
+        print("some")
+    match boom():
+        ok _: print("ok")
+        err _: print("err")

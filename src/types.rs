@@ -382,6 +382,9 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program, done: &mut usize) -> R<()> {
         if matches!(short, "print" | "error" | "copy" | "channel" | "spawn") {
             return err(f.line, f.col, format!("'{}' is a built-in function", short));
         }
+        if short == "_" {
+            return err(f.line, f.col, "'_' cannot be a function name");
+        }
         if c.fns.contains_key(f.name.as_str()) {
             return err(f.line, f.col, format!("duplicate function '{}'", f.name));
         }
@@ -487,7 +490,7 @@ pub fn pattern_parts(p: &Pattern) -> (&str, &[String]) {
 }
 
 fn dup_param(ps: &[(String, TypeExpr)]) -> Option<&str> {
-    (1..ps.len()).find(|&k| ps[..k].iter().any(|(n, _)| *n == ps[k].0)).map(|k| ps[k].0.as_str())
+    (1..ps.len()).find(|&k| ps[..k].iter().any(|(n, _)| n != "_" && *n == ps[k].0)).map(|k| ps[k].0.as_str())
 }
 
 /// The type of a `-> !` function's result.
@@ -765,7 +768,7 @@ impl<'a> C<'a> {
     }
 
     fn lookup(&self, n: &str) -> Option<&(Type, bool, bool)> {
-        self.scopes.iter().rev().find_map(|s| s.get(n))
+        self.scopes.iter().rev().find_map(|s| s.get(n)).filter(|_| n != "_") // `_` throws the value away
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {

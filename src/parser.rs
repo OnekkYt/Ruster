@@ -737,7 +737,7 @@ impl<'a> P<'a> {
             while !self.is_op(")") {
                 let (bl, bc) = self.pos();
                 let b = self.ident()?;
-                if binds.contains(&b) {
+                if b != "_" && binds.contains(&b) {
                     return err(bl, bc, format!("duplicate bind '{}'", b));
                 }
                 binds.push(b);

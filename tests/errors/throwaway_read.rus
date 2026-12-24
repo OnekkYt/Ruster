@@ -1,0 +1,6 @@
+# error: unknown name '_'
+enum E:
+    A(x: int, y: int)
+fn main():
+    match E.A(x: 1, y: 2):
+        A(_, _): print(_)
