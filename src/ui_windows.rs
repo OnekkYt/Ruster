@@ -741,13 +741,14 @@ fn rt_ui_on_draw() -> Func {
     f.finish()
 }
 
-/// rt_ui_redraw(cv, loc): asks for a paint (all of the canvas, background erased); on_draw runs from the message loop.
+/// rt_ui_redraw(cv, loc): asks for a paint of all of the canvas, which stays as it is until then; on_draw runs from the
+/// message loop.
 fn rt_ui_redraw() -> Func {
     let mut f = FnBuilder::new("rt_ui_redraw", 2);
     let (cv, loc) = (f.param(0), f.param(1));
     f.push(Call(None, "ui_check_open".into(), vec![cv, loc]));
-    let (h, zero, one) = (load(&mut f, cv, HWND), k(&mut f, 0), k(&mut f, 1));
-    f.push(CallImport(None, USER32, "InvalidateRect", vec![h, zero, one]));
+    let (h, zero) = (load(&mut f, cv, HWND), k(&mut f, 0));
+    f.push(CallImport(None, USER32, "InvalidateRect", vec![h, zero, zero]));
     f.push(Ret(None));
     f.finish()
 }
@@ -949,6 +950,7 @@ fn rt_ui_draw_text() -> Func {
 /// The canvas's window procedure (Microsoft x64, like ui_wndproc). The mouse goes to ui_mouse. WM_PAINT runs on_draw between BeginPaint and
 /// EndPaint, with the device context, a black pen and brush, the window's font and a transparent text background
 /// set up on the canvas object, and afterwards puts the dc's own pen and font back and deletes what the paint made.
+/// It draws on a white bitmap, which then goes to the window at once: an animation would flicker otherwise.
 /// A paint can nest (on_draw -> redraw() -> a modal loop such as alert's): the outer paint's fields are saved in
 /// vregs and put back at the end.
 /// With `leak_check` the process's GDI object count is taken before BeginPaint and after EndPaint; growth in
@@ -1000,6 +1002,17 @@ fn ui_canvas_proc(leak_check: bool) -> Func {
     for off in [PEN, BRUSH] {
         f.push(Store(cv, off, zero));
     }
+    let (r, white) = (k(&mut f, RECT_SIZE), k(&mut f, 6)); // COLOR_WINDOW + 1
+    let r = call(&mut f, "rt_mem_alloc", vec![r]);
+    f.push(CallImport(None, USER32, "GetClientRect", vec![hwnd, r]));
+    let size = load(&mut f, r, RECT_RIGHT); // left and top are 0
+    let c32 = k(&mut f, 32);
+    let (width, height) = (dword(&mut f, size), bin(&mut f, BinOp::Shr, size, c32));
+    let (screen, dc) = (dc, gdi(&mut f, "CreateCompatibleDC", vec![dc]));
+    let bitmap = gdi(&mut f, "CreateCompatibleBitmap", vec![screen, width, height]);
+    let own_bitmap = gdi(&mut f, "SelectObject", vec![dc, bitmap]);
+    f.push(CallImport(None, USER32, "FillRect", vec![dc, r, white]));
+    f.push(Call(None, "rt_mem_free".into(), vec![r]));
     f.push(Store(cv, DC, dc));
     let own_pen = call(&mut f, "ui_set_color", vec![cv, dc, zero]); // black
     let cur = data(&mut f, "ui_window");
@@ -1024,6 +1037,11 @@ fn ui_canvas_proc(leak_check: bool) -> Func {
         let obj = load(&mut f, cv, off);
         f.push(CallImport(None, GDI32, "DeleteObject", vec![obj]));
     }
+    let copy = k(&mut f, 0x00cc_0020); // SRCCOPY
+    f.push(CallImport(None, GDI32, "BitBlt", vec![screen, zero, zero, width, height, dc, zero, zero, copy]));
+    f.push(CallImport(None, GDI32, "SelectObject", vec![dc, own_bitmap]));
+    f.push(CallImport(None, GDI32, "DeleteObject", vec![bitmap]));
+    f.push(CallImport(None, GDI32, "DeleteDC", vec![dc]));
     for (off, v) in saved {
         f.push(Store(cv, off, v));
     }
@@ -1365,6 +1383,9 @@ mod tests {
         let delete = after(&import("DeleteObject"));
         let end = after(&import("EndPaint"));
         assert!(begin < dc && dc < at && restore < delete && delete < end, "{begin} {dc} {at} {restore} {delete} {end}");
+        // drawn on a bitmap, shown in one step, and the bitmap given back
+        let shown = after(&import("BitBlt"));
+        assert!(pos(&import("CreateCompatibleBitmap")) < dc && delete < shown && shown < after(&import("DeleteDC")) && after(&import("DeleteDC")) < end);
     }
 
     /// With --leak-check, each canvas paint counts the process's GDI objects before BeginPaint and after EndPaint, and
