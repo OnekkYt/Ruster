@@ -848,7 +848,7 @@ impl<'a> P<'a> {
             if let Tok::Int(n) = *self.peek() {
                 if n == 1u64 << 63 {
                     self.i += 1;
-                    return Ok(mk(ExprKind::Int(i64::MIN), line, col));
+                    return self.postfix(mk(ExprKind::Int(i64::MIN), line, col));
                 }
             }
             let e = self.unary()?;
@@ -858,7 +858,8 @@ impl<'a> P<'a> {
             let e = self.unary()?;
             return Ok(mk(ExprKind::Try(Box::new(e)), line, col));
         }
-        self.postfix()
+        let e = self.primary()?;
+        self.postfix(e)
     }
 
     fn args(&mut self) -> R<Vec<Expr>> {
@@ -871,8 +872,8 @@ impl<'a> P<'a> {
         Ok(v)
     }
 
-    fn postfix(&mut self) -> R<Expr> {
-        let mut e = self.primary()?;
+    /// `e` with the `.x`, `.m()` and `[i]` that follow it.
+    fn postfix(&mut self, mut e: Expr) -> R<Expr> {
         loop {
             if self.block_ended() { return Ok(e); }
             let (line, col) = (e.line, e.col);

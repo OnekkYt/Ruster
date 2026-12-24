@@ -1,0 +1,9 @@
+# the smallest int is one literal: `.method()` after it belongs to it
+fn main():
+    print(-9223372036854775808.to_str())
+    print(-9223372036854775808.to_float())
+    print(-9223372036854775808 + 1)
+    print([-9223372036854775808][0])
+    # other numbers: `-` applies to the result of the methods
+    print(-5.to_float())
+    print(-"abc".len())
