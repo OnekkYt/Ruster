@@ -5,6 +5,9 @@ use crate::runtime::{bin, bytes, call, cmp, data, k, load, lp, str_new};
 use crate::types::Type;
 use crate::x86::Cond;
 
+/// Every name `signature` knows, for typo suggestions.
+pub const FNS: &[&str] = &["fs.read", "fs.write", "fs.exists", "io.read_line"];
+
 /// Parameter and result types of std function `name` (`fs.read`, ...), if it is one.
 pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
     let opt = |t| Type::Option(Box::new(t));
