@@ -993,6 +993,14 @@ mod tests {
         assert!(TEXT_ITER_SIZE as usize >= size_of::<GtkTextIter>());
     }
 
+    /// Without its two floats GTK reads what is left in xmm0 and xmm1: it complains and does not scroll.
+    #[test]
+    fn scrolling_to_a_row_passes_floats() {
+        let m = linux_ui_module();
+        let f = m.funcs.iter().find(|f| f.name == "rt_ui_list_select").unwrap();
+        assert!(f.blocks.iter().flatten().any(|i| matches!(i, CallSysV(_, _, "gtk_tree_view_scroll_to_cell", _, floats) if floats.len() == 2)));
+    }
+
     #[test]
     fn callbacks_use_sysv_abi() {
         let m = linux_ui_module();

@@ -76,6 +76,8 @@ const POINT: i32 = 184; // the last mouse position it was told
 const SEL: i32 = 152; // list box and drop-down: the selection the program knows
 const QUIET: i32 = 152; // edits: 1 while set_text runs
 const WIDGET_SIZE: i64 = 240;
+/// --leak-check: this many paints in a row that leave GDI objects behind are a leak (see `ui_canvas_proc`).
+const GDI_GROWN: i64 = 40;
 const NO_SELECTION: i64 = 0xffff_ffff;
 // kinds; up to ROW: boxes
 const COLUMN: i64 = 1; // the window too
@@ -665,8 +667,9 @@ fn rt_ui_click() -> Func {
     f.finish()
 }
 
-/// rt_ui_text / rt_ui_input_text / rt_ui_label_text(tb, loc) -> the control's text as UTF-8 with `\n` line endings.
-fn rt_ui_text(name: &str) -> Func {
+/// rt_ui_text / rt_ui_input_text / rt_ui_label_text(tb, loc) -> the control's text as UTF-8, of a text box (`crlf`) with
+/// `\n` line endings.
+fn rt_ui_text(name: &str, crlf: bool) -> Func {
     let mut f = FnBuilder::new(name, 2);
     let (tb, loc) = (f.param(0), f.param(1));
     f.push(Call(None, "ui_check_open".into(), vec![tb, loc]));
@@ -680,7 +683,9 @@ fn rt_ui_text(name: &str) -> Func {
     let got = dword(&mut f, got);
     let s = call(&mut f, "ui_utf8", vec![w, got]);
     f.push(Call(None, "rt_mem_free".into(), vec![w]));
-    f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
+    if crlf {
+        f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
+    }
     f.push(Ret(Some(s)));
     f.finish()
 }
@@ -946,9 +951,9 @@ fn rt_ui_draw_text() -> Func {
 /// set up on the canvas object, and afterwards puts the dc's own pen and font back and deletes what the paint made.
 /// A paint can nest (on_draw -> redraw() -> a modal loop such as alert's): the outer paint's fields are saved in
 /// vregs and put back at the end.
-/// With `leak_check` the process's GDI object count is taken before BeginPaint and after EndPaint; growth sets
-/// `ui_gdi_leak`, which `_start` reports. The program's first paint is not judged: gdi32 and user32 keep caches
-/// (solid brushes, DCs) that fill on first use and look like growth.
+/// With `leak_check` the process's GDI object count is taken before BeginPaint and after EndPaint; growth in
+/// GDI_GROWN paints in a row sets `ui_gdi_leak`, which `_start` reports. Less proves nothing: gdi32, user32 and the text
+/// functions keep caches that fill on first use, whenever that is (fonts for emoji, a new widget, an alert).
 fn ui_canvas_proc(leak_check: bool) -> Func {
     let mut f = FnBuilder::new("ui_canvas_proc", 4);
     let (hwnd, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
@@ -1030,12 +1035,13 @@ fn ui_canvas_proc(leak_check: bool) -> Func {
     if let Some(before) = before {
         let after = gdi_count(&mut f);
         let grew = cmp(&mut f, Cond::G, after, before);
-        let (paints, flag) = (data(&mut f, "ui_gdi_paints"), data(&mut f, "ui_gdi_leak"));
-        let n = load(&mut f, paints, 0);
-        let not_first = cmp(&mut f, Cond::Ne, n, zero);
+        let (grown, flag) = (data(&mut f, "ui_gdi_grown"), data(&mut f, "ui_gdi_leak"));
+        let n = load(&mut f, grown, 0);
         let n = bin(&mut f, BinOp::Add, n, one);
-        f.push(Store(paints, 0, n));
-        let leaked = bin(&mut f, BinOp::And, grew, not_first);
+        let n = bin(&mut f, BinOp::Mul, n, grew);
+        f.push(Store(grown, 0, n));
+        let most = k(&mut f, GDI_GROWN);
+        let leaked = cmp(&mut f, Cond::Ge, n, most);
         let old = load(&mut f, flag, 0);
         let leaked = bin(&mut f, BinOp::Or, old, leaked);
         f.push(Store(flag, 0, leaked));
@@ -1182,11 +1188,11 @@ fn ui_wndproc() -> Func {
 pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
     m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
         ui_drop_quit(), ui_wstr(), ui_utf8(), ui_panic_box(threaded), ui_final_box(), ui_oom_box(), ui_leak_box(threaded), ui_wndproc(),
-        ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text"), rt_ui_text("rt_ui_input_text"), rt_ui_text("rt_ui_label_text"),
+        ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text", true), rt_ui_text("rt_ui_input_text", false), rt_ui_text("rt_ui_label_text", false),
         rt_ui_set_text("rt_ui_set_text", 1), rt_ui_set_text("rt_ui_input_set_text", 0), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
         rt_ui_extent("rt_ui_width", 0), rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(),
         rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);
-    widgets::add_widgets(m, leak_check, threaded);
+    widgets::add_widgets(m, threaded);
     add_portable_helpers(m);
     for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"), ("msg_ui_create", "cannot create the window")] {
@@ -1206,7 +1212,7 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
     }
     if leak_check {
         m.rodata.push(("leak_gdi".into(), lp(b"leak: gdi objects\n")));
-        m.data.extend([("ui_gdi_leak".into(), 8), ("ui_gdi_paints".into(), 8)]);
+        m.data.extend([("ui_gdi_leak".into(), 8), ("ui_gdi_grown".into(), 8)]);
     }
 }
 
@@ -1372,15 +1378,14 @@ mod tests {
             let ins: Vec<&crate::ir::Inst> = cp.blocks.iter().flatten().collect();
             let at = |sym: &str| ins.iter().enumerate().filter(|(_, i)| matches!(i, CallImport(_, _, s, _) if *s == sym)).map(|(n, _)| n).collect::<Vec<_>>();
             let (count, begin, end) = (at("GetGuiResources"), at("BeginPaint"), at("EndPaint"));
-            // a paint in which widgets are made is not judged
-            let layout = m.funcs.iter().find(|f| f.name == "ui_layout").unwrap();
-            assert_eq!(layout.blocks.iter().flatten().any(|i| matches!(i, AddrData(_, n) if n == "ui_gdi_paints")), leak);
             if !leak {
                 assert!(count.is_empty());
                 assert!(!m.rodata.iter().any(|(n, _)| n == "leak_gdi"));
                 continue;
             }
             assert!(count.len() == 2 && count[0] < begin[0] && count[1] > end[0], "{count:?} {begin:?} {end:?}");
+            // caches of Windows fill in single paints: only growth in many paints in a row is one
+            assert!(ins.iter().any(|i| matches!(i, Const(_, GDI_GROWN))) && ins.iter().any(|i| matches!(i, AddrData(_, n) if n == "ui_gdi_grown")));
             let start = m.funcs.iter().find(|f| f.name == "_start").unwrap();
             assert!(start.blocks.iter().flatten().any(|i| matches!(i, AddrData(_, n) if n == "ui_gdi_leak")));
             assert!(m.rodata.iter().any(|(n, b)| n == "leak_gdi" && b.ends_with(b"leak: gdi objects\n")));
@@ -1494,6 +1499,17 @@ mod tests {
             assert_eq!(calls(&m, "rt_panic", "ui_panic_box"), gui);
             assert_eq!(m.funcs.iter().any(|f| f.name.starts_with("rt_ui_")), gui);
             assert_eq!(m.rodata.iter().any(|(n, _)| n.starts_with("msg_ui_")), gui, "console rodata unchanged");
+        }
+    }
+
+    /// The exception handler of a GUI program lets access violations outside our image (below 4 GiB) pass: Windows handles
+    /// some of its own, e.g. in file dialogs. Console programs load no such code.
+    #[test]
+    fn access_violations_of_windows_pass() {
+        for gui in [false, true] {
+            let m = windows_module(gui);
+            let h = m.funcs.iter().find(|f| f.name == "os_overflow_handler").unwrap();
+            assert_eq!(h.blocks.iter().flatten().any(|i| matches!(i, Load(_, _, 16))), gui); // ExceptionAddress
         }
     }
 

@@ -393,9 +393,10 @@ fn os_exists() -> Func {
 
 /// Vectored exception handler (called by Windows, Microsoft x64) with EXCEPTION_POINTERS*: stack overflow
 /// (0xC00000FD) or access violation (0xC0000005) -> `panic: stack overflow`, exit code 101; anything else is
-/// passed on (EXCEPTION_CONTINUE_SEARCH = 0).
+/// passed on (EXCEPTION_CONTINUE_SEARCH = 0). In a `gui` program an access violation counts only in our own code (the
+/// image is below 4 GiB): this handler comes first, and Windows, or what file dialogs load, handles some of its own.
 /// shortcut: every access violation is reported as stack overflow, as on Linux; tell them apart if compiler bugs start hiding behind it.
-fn overflow_handler(threaded: bool) -> Func {
+fn overflow_handler(gui: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("os_overflow_handler", 1);
     let ptrs = f.param(0);
     let rec = load(&mut f, ptrs, 0); // ExceptionPointers->ExceptionRecord
@@ -410,6 +411,16 @@ fn overflow_handler(threaded: bool) -> Func {
     }
     f.push(Jump(pass));
     f.switch_to(fatal);
+    if gui {
+        let (at, c32, c, ours) = (load(&mut f, rec, 16), k(&mut f, 32), k(&mut f, 0xC000_0005), f.block()); // ExceptionAddress
+        let high = bin(&mut f, BinOp::Shr, at, c32);
+        let zero = k(&mut f, 0);
+        let high = cmp(&mut f, Cond::Ne, high, zero);
+        let access = cmp(&mut f, Cond::E, code, c);
+        let handled = bin(&mut f, BinOp::And, high, access);
+        f.push(Branch(handled, pass, ours));
+        f.switch_to(ours);
+    }
     if threaded {
         f.push(Call(None, "rt_panic_enter".into(), vec![]));
     }
@@ -969,7 +980,7 @@ pub fn add_os_list(m: &mut Module) {
     if !m.funcs.iter().any(|f| f.name == "os_win_str") { m.funcs.push(os_win_str()); }
 }
 
-pub fn add_os_windows(m: &mut Module, threaded: bool) {
+pub fn add_os_windows(m: &mut Module, gui: bool, threaded: bool) {
     m.funcs.extend([
         os_write(threaded),
         os_read(threaded),
@@ -983,7 +994,7 @@ pub fn add_os_windows(m: &mut Module, threaded: bool) {
         os_close(),
         os_exists(),
         os_init(threaded),
-        overflow_handler(threaded),
+        overflow_handler(gui, threaded),
         os_win_error(),
         os_win_handle(),
         rt_utf8_to_utf16(),

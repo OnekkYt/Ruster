@@ -2152,7 +2152,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
             if gui { crate::ui_linux::add_ui_linux(m, threaded); }
         }
         Target::Windows => {
-            crate::os_windows::add_os_windows(m, threaded);
+            crate::os_windows::add_os_windows(m, gui, threaded);
             if gui { crate::ui_windows::add_ui_windows(m, leak_check, threaded) }
         }
     }

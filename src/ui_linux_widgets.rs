@@ -33,11 +33,13 @@ const GDK_BUTTON1_MASK: i64 = 1 << 8;
 /// GDK_BUTTON1_MOTION_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
 const CANVAS_EVENTS: i64 = 1 << 5 | 1 << 8 | 1 << 9;
 
+/// Return, KP_Enter, ISO_Enter
+const ENTER: [i64; 3] = [0xff0d, 0xff8d, 0xfe34];
 /// `on_key` names of the keys that type no character: (name, key symbols). F1 to F12 follow each other from 0xffbe.
 const KEYS: &[(&str, &[i64])] = &[
     ("Left", &[0xff51, 0xff96]), ("Up", &[0xff52, 0xff97]), ("Right", &[0xff53, 0xff98]), ("Down", &[0xff54, 0xff99]),
     ("PageUp", &[0xff55, 0xff9a]), ("PageDown", &[0xff56, 0xff9b]), ("End", &[0xff57, 0xff9c]), ("Home", &[0xff50, 0xff95]),
-    ("Enter", &[0xff0d, 0xff8d, 0xfe34]), ("Backspace", &[0xff08]), ("Delete", &[0xffff, 0xff9f]), ("Escape", &[0xff1b]),
+    ("Enter", &ENTER), ("Backspace", &[0xff08]), ("Delete", &[0xffff, 0xff9f]), ("Escape", &[0xff1b]),
 ];
 const F1: i64 = 0xffbe;
 
@@ -165,6 +167,13 @@ fn rt_ui_input() -> Func {
 fn rt_ui_checkbox() -> Func {
     let (mut f, p) = method("rt_ui_checkbox", 3);
     let gw = with_cstr(&mut f, p[1], |f, c| sysv(f, GTK, "gtk_check_button_new_with_label", vec![c]));
+    // Enter does nothing to a checkbox on Windows; GTK would take it for Space. It has the focus already.
+    let (class, zero, nothing) = (load(&mut f, gw, 0), k(&mut f, 0), data(&mut f, "ui_sig_grab_focus"));
+    let keys = sysv(&mut f, GTK, "gtk_binding_set_by_class", vec![class]);
+    for sym in ENTER {
+        let sym = k(&mut f, sym);
+        sysv_void(&mut f, GTK, "gtk_binding_entry_add_signal", vec![keys, sym, zero, nothing, zero]);
+    }
     let w = new_widget(&mut f, p[0], gw, gw, 0);
     connect(&mut f, gw, "ui_sig_toggled", "ui_on_click_cb", w);
     end(f, Some(w))
@@ -348,7 +357,8 @@ fn rt_ui_list_select() -> Func {
     let path = sysv(&mut f, GTK, "gtk_tree_path_new_from_indices", vec![i, stop]);
     quietly(&mut f, |f| {
         sysv_void(f, GTK, "gtk_tree_view_set_cursor", vec![tv, path, zero, zero]);
-        sysv_void(f, GTK, "gtk_tree_view_scroll_to_cell", vec![tv, path, zero, zero]);
+        // its last two arguments are floats (0 has the bits of 0.0f)
+        f.push(CallSysV(None, GTK, "gtk_tree_view_scroll_to_cell", vec![tv, path, zero, zero], vec![zero, zero]));
     });
     sysv_void(&mut f, GTK, "gtk_tree_path_free", vec![path]);
     f.push(Store(w, LAST_INDEX, i));
@@ -886,7 +896,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         ("ui_fmt_s", b"%s\0"), ("ui_empty", b"\0"), ("ui_css_list", b"* { -GtkComboBox-appears-as-list: 1; }\0"), ("ui_prop_text", b"text\0"), ("ui_prop_ellipsize", b"ellipsize\0"),
         ("ui_prop_one_line", b"truncate-multiline\0"), ("ui_sig_changed", b"changed\0"), ("ui_sig_activate", b"activate\0"),
         ("ui_sig_toggled", b"toggled\0"), ("ui_sig_row_activated", b"row-activated\0"), ("ui_sig_press", b"button-press-event\0"),
-        ("ui_sig_motion", b"motion-notify-event\0"), ("ui_sig_key", b"key-press-event\0"),
+        ("ui_sig_motion", b"motion-notify-event\0"), ("ui_sig_key", b"key-press-event\0"), ("ui_sig_grab_focus", b"grab-focus\0"),
     ] {
         m.rodata.push((n.into(), s.to_vec()));
     }
