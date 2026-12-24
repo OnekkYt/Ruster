@@ -1,0 +1,11 @@
+struct Point:
+    x: int
+    weak near: Point
+    weak all: list[Point]
+
+enum Shape:
+    Dot(at: Point)
+    None_
+    Named(name: str)
+
+fn text(s: Shape) -> str: return s.to_str()

@@ -1,4 +1,4 @@
-# error: error: cannot search list[list[int]]
+# error: 4:11: error: cannot search list[fn()]
 fn main():
-    let x = [[1]]
-    print(x.contains([1]))
+    let x = [main]
+    print(x.contains(main))

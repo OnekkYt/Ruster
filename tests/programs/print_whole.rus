@@ -1,0 +1,128 @@
+struct Point:
+    x: int
+    y: int
+
+struct Nothing:
+    unused: int?
+
+struct Mixed:
+    name: str
+    at: Point
+    tags: list[str]
+    more: map[int, float]
+    on: bool
+    left: Point?
+    half: float
+
+enum Shape:
+    Empty
+    Circle(r: float)
+    Rect(a: Point, b: Point, label: str)
+
+struct Node:
+    v: int
+    next: Node?
+
+struct Tree:
+    name: str
+    weak parent: Tree
+    weak root: list[int]
+    kids: list[Tree]
+
+enum Json:
+    Null
+    Num(n: int)
+    Arr(items: list[Json])
+    Obj(fields: map[str, Json])
+
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd \"" + n.to_str() + "\"")
+    return n / 2
+
+fn check(n: int) -> !:
+    if n > 1: return error("too big")
+
+fn add(xs: list[int]) -> int:
+    xs.push(9)
+    return xs.len()
+
+fn main():
+    print([1, -2, 3])
+    print(["a", "b\n\t\r\"\\", "żółw", ""])
+    print("on its own: \"\\")
+    print({"a": 1, "b": 2}, {3: "x"}, {1: [true, false]})
+    print([1.5, -0.0, 1e300, 0.0 / 0.0])
+    let p = Point(y: 2, x: 1)
+    print(p)
+    print(Nothing(unused: none), Nothing(unused: 4))
+    print(Shape.Empty)
+    print(Shape.Circle(r: 2.0), Shape.Rect(a: p, b: p, label: "q\"q"))
+    print([Shape.Empty, Shape.Circle(r: 0.5)])
+    print(Mixed(name: "m", at: p, tags: ["t"], more: {1: 0.5}, on: true, left: none, half: 0.5))
+    print([Mixed(name: "", at: p, tags: [], more: {}, on: false, left: p, half: 0.25)])
+    let none_yet: list[int] = []
+    let no_keys: map[str, Shape] = {}
+    print(none_yet, no_keys, [none_yet, [1], none_yet])
+
+    # optionals and results: the value itself
+    let words = {"a": "text", "b": "none"}
+    print(words.get("a"))
+    print(words.get("b"), words.get("c"))
+    let some_int: int? = 5
+    let gaps: list[str?] = ["x", none, "none"]
+    print(some_int, gaps, {"p": p}.get("p"))
+    print(half(8), half(7), check(1), check(2))
+    print(error("bad\nthing"))
+    let rs: list[int!] = [half(2), half(3)]
+    print(rs)
+
+    # to_str works on everything
+    print("p = " + p.to_str() + ", " + "str".to_str() + ", " + [p, p].to_str())
+    print([1, 2].to_str().len(), none_yet.to_str() == "[]", some_int.to_str(), half(3).to_str())
+    var line = "xs: "
+    line += ["a"].to_str()
+    print(line)
+
+    # functions
+    let f = fn(a: int) -> int: return a + 1
+    print(f, [f], half, main)
+
+    # values that contain themselves, and one that is there twice
+    let a = Node(v: 1, next: none)
+    let b = Node(v: 2, next: a)
+    print(b)
+    a.next = b
+    print(a)
+    print([a, a])
+    a.next = none
+    let t = Tree(name: "root", parent: none, root: none, kids: [])
+    let nums = [1, 2]
+    for n in ["l", "r"]: t.kids.push(Tree(name: n, parent: t, root: nums, kids: []))
+    print(t)
+    if true: t.kids[0].parent = Tree(name: "gone", parent: none, root: none, kids: [])
+    print(t.kids)
+    print(t.kids[1].parent)
+
+    # maps with removed entries
+    let m = {1: "a", 2: "b", 3: "c", 4: "d"}
+    m.remove(1)
+    print(m)
+    m.remove(4)
+    m.remove(2)
+    print(m)
+    m[1] = "back"
+    print(m)
+    m.remove(3)
+    m.remove(1)
+    print(m)
+    let ms: map[int, list[int]] = {1: [1], 2: [2], 3: []}
+    ms.remove(1)
+    print(ms)
+
+    let j = Json.Obj(fields: {"a": Json.Null, "b": Json.Arr(items: [Json.Num(n: 1), Json.Null, Json.Arr(items: [])])})
+    print(j)
+
+    # each value becomes text before the next one is worked out
+    let xs = [1]
+    print(xs, add(xs), xs)

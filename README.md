@@ -9,10 +9,13 @@ A compiler written in Rust (std only) that emits Linux x86-64 ELF (static with n
     ./target/release/ruster run app.rus        # build and run
     ./target/release/ruster run app.rus -- a b # the same with arguments for the program
     ./target/release/ruster build --target windows app.rus   # writes ./app.exe
+    ./target/release/ruster check app.rus      # only looks for errors, writes nothing
     # options: -o <out>, --leak-check (exit 102 and report if objects leak), --target linux|windows
 
 For AI assistants: paste [docs/ai/writing-ruster.md](docs/ai/writing-ruster.md) into a chat (Claude, Gemini, ChatGPT, ...) and it can write Ruster programs.
 An AI that changes the compiler reads [instructions-ai.md](instructions-ai.md) and [docs/ai/working-on-ruster.md](docs/ai/working-on-ruster.md).
+
+Colours, a Run button and red underlines for errors in VS Code: `bash tools/vscode/build.sh` makes the extension, see [its README](tools/vscode/README.md).
 
 ## Supported now
 
@@ -67,15 +70,58 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
         print(clean.len(), "names:", clean.join(" "))    # 3 names: ADA ZOE ŁUKASZ
         print(max(3, 7), abs(-2.5), 1e3)                 # 7 2.5 1000.0
 
-`print(a, b, ...)` writes its values (`int`, `float`, `bool`, `str`) on one line with a space between them; `print()` writes
-an empty line. Lists, maps, structs and optionals cannot be printed: use `xs.join(" ")` or print their parts.
+`print(a, b, ...)` writes its values on one line with a space between them; `print()` writes an empty line. It takes every
+value, and `x.to_str()` gives the same text as a `str`:
+
+    struct Point:
+        x: int
+        y: int
+
+    fn main():
+        let p = Point(x: 1, y: 2)
+        print([1, 2], ["a", "b"], {"k": 1.5})            # [1, 2] ["a", "b"] {"k": 1.5}
+        print(p, "4".to_int(), "four".to_int())          # Point(x: 1, y: 2) 4 none
+        print("points: " + [p, p].to_str())              # points: [Point(x: 1, y: 2), Point(x: 1, y: 2)]
+
+| Value | Text |
+|---|---|
+| list, map | `[1, 2, 3]`, `{"a": 1, "b": 2}`, `[]`, `{}` |
+| struct, enum | `Point(x: 1, y: 2)`, `Shape.Circle(r: 2.0)`, `Shape.Empty`; types of a module without the module's name |
+| `T?` | the value itself, or `none` |
+| `T!` | the value itself, or `error("message")`; a `-> !` function that went well gives `ok` |
+| `error` | `error("message")` |
+| `weak` field | `weak Node` or `none`, never what is in it |
+| function, thread, channel, window parts | `fn`, `thread`, `channel`, `ui.Button`, ... |
+
+- A `str` on its own prints as it is. Inside a list, map, struct, enum or error it is in quotes, with `\n`, `\t`, `\r`, `\"` and `\\`
+  for those characters.
+- Where a value turns up again inside itself, the text has `...`. The same value twice side by side is printed twice.
+- Values print up to 1000 deep inside each other, then `...` stands for the rest (a chain of 200,000 nodes shows its first
+  1000). A list may be as long as you like.
+
+`==` and `!=` compare lists, maps, structs, enums and optionals by what is in them, and `in` looks for a value:
+
+    if Point(x: 1, y: 2) == p and p in points: print("found")
+    if "ab" in "cable" and "k" not in {"key": 1}: print("a part of a str, a key of a map")
+    if "x".to_int() == none: print("not a number")
+
+- Two maps are equal if they have the same keys with equal values, in any order. Fields that are `weak` are equal if they
+  point at the same object (or both at none).
+- `x == none` and `x != none` work on every optional. To compare an optional with a plain value, compare it with another
+  optional, or use `if let`: `"5".to_int() == 5` is an error.
+- Values that contain functions, threads, channels, window parts, errors or `T!` cannot be compared.
+- Values that contain themselves are equal if no difference can be reached from them. A list, map, struct or enum value is
+  always equal to itself, even with a NaN in it.
+- `in` and `not in` stand on the level of the comparisons: `a + b in xs and c not in ys`. `x in xs` and `xs.contains(x)` are
+  the same, but `x in xs` works out `x` first.
 
 | On | Methods |
 |---|---|
+| every value | `to_str()`, the text that `print` writes |
 | `str` | `len()`, `slice(a, b)`, `split(sep)`, `find(s) -> int?`, `contains(s)`, `starts_with(s)`, `ends_with(s)`, `replace(old, new)`, `trim()`, `upper()`, `lower()`, `to_int() -> int?`, `to_float() -> float?` |
 | `list[T]` | `len()`, `push(v)`, `pop()`, `insert(i, v)`, `remove(i) -> T`, `reverse()`, `sort()`, `sort_by(f)`, `slice(a, b)`, `contains(v)`, `join(sep)` (`list[str]`) |
 | `map[K, V]` | `len()`, `keys()`, `contains(k)`, `get(k) -> V?`, `remove(k) -> bool` |
-| `int`, `float`, `bool` | `to_str()`; `int.to_float()`, `float.to_int()` |
+| `int`, `float` | `int.to_float()`, `float.to_int()` |
 | `int`, `float` | functions `min(a, b)`, `max(a, b)`, `abs(x)`; a function or variable of yours with such a name is used instead |
 
 - `upper` and `lower` change ASCII letters and the letters from `À` to `ž` (U+00C0 to U+017F: Polish, Czech, German, French,
@@ -277,6 +323,8 @@ a mix-up matters. A file with thousands of typos in one function compiles slowly
 
 ## Limits
 
+- `print` and `to_str` write a part as often as it is reached: a few values that all list each other, or 60 levels that each
+  hold the one below twice, make a text too long for the memory. Print the parts, or make such fields `weak`.
 - Calls work only on names: `fs[1]()` and `b.on_click(3)` are not supported; put the function in a local first (`let f = fs[1]` then `f()`).
 - A closure argument that spans several lines needs the call's closing `)` on its own line.
 - A thread waiting in `recv()` on a channel that nobody closes keeps the program alive after `main` returns, so close your channels.

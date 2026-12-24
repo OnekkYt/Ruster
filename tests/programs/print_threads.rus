@@ -1,0 +1,19 @@
+struct Job:
+    id: int
+    words: list[str]
+
+# every print is one whole line, also with several threads
+fn work(n: int, done: channel[int]):
+    for i in 0..200:
+        print(Job(id: 7, words: ["a", "b", "c"]), {"x": [1.5, 2.5]})
+    done.send(n)
+
+fn main():
+    let done: channel[int] = channel()
+    let ts: list[thread] = []
+    for i in 0..4: ts.push(spawn(fn(): work(i, done)))
+    var sum = 0
+    for i in 0..4:
+        if let n = done.recv(): sum += n
+    for t in ts: t.join()
+    print(sum, done, ts)

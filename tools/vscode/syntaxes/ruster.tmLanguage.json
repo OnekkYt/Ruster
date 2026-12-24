@@ -1,0 +1,124 @@
+{
+  "name": "Ruster",
+  "scopeName": "source.ruster",
+  "patterns": [
+    { "include": "#enum" },
+    { "include": "#code" }
+  ],
+  "repository": {
+    "enum": {
+      "comment": "Its variants stand on lines of their own; the next line that is not indented ends it.",
+      "begin": "^(enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "beginCaptures": {
+        "1": { "name": "storage.type.enum.ruster" },
+        "2": { "name": "entity.name.type.enum.ruster" }
+      },
+      "end": "^(?=[^\\s#])",
+      "patterns": [
+        { "match": "^\\s+([A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:\\(|#|$))", "captures": { "1": { "name": "variable.other.enummember.ruster" } } },
+        { "include": "#code" }
+      ]
+    },
+    "code": {
+      "comment": "The last word pattern takes every other name, so no pattern can start in the middle of a word.",
+      "patterns": [
+        { "name": "comment.line.number-sign.ruster", "match": "#.*$" },
+        {
+          "name": "string.quoted.double.ruster",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.ruster", "match": "\\\\[nrt\\\\\"]" },
+            { "name": "invalid.illegal.escape.ruster", "match": "\\\\." }
+          ]
+        },
+        { "name": "constant.numeric.float.ruster", "match": "[0-9]+(?:\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)" },
+        { "name": "constant.numeric.integer.ruster", "match": "[0-9]+" },
+        {
+          "match": "(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.ruster" },
+            "2": { "name": "entity.name.function.ruster" }
+          }
+        },
+        {
+          "match": "(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.ruster" },
+            "2": { "name": "entity.name.type.ruster" }
+          }
+        },
+        {
+          "match": "(use)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.control.import.ruster" },
+            "2": { "name": "entity.name.namespace.ruster" }
+          }
+        },
+        { "include": "#keywords" },
+        { "include": "#names" },
+        { "include": "#operators" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.ruster", "match": "(?:if|elif|else|while|for|in|return|break|continue|match|try|some|ok|err|use)(?![A-Za-z0-9_])" },
+        { "name": "keyword.operator.wordlike.ruster", "match": "(?:and|or|not)(?![A-Za-z0-9_])" },
+        { "name": "storage.type.ruster", "match": "(?:fn|struct|enum|let|var)(?![A-Za-z0-9_])" },
+        { "name": "storage.modifier.ruster", "match": "weak(?![A-Za-z0-9_])" },
+        { "name": "constant.language.ruster", "match": "(?:true|false|none)(?![A-Za-z0-9_])" }
+      ]
+    },
+    "names": {
+      "patterns": [
+        {
+          "comment": "a match arm: Circle(r): or Empty:",
+          "match": "^\\s*([A-Z][A-Za-z0-9_]*)(?=\\s*(?:\\([A-Za-z0-9_,\\s]*\\)\\s*)?:)",
+          "captures": { "1": { "name": "variable.other.enummember.ruster" } }
+        },
+        { "name": "variable.language.wildcard.ruster", "match": "_(?![A-Za-z0-9_])" },
+        {
+          "comment": "fs.read( and ui.Window",
+          "match": "(?<![.])(fs|io|ui|time|random|os)(\\.)(?:([A-Z][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\())",
+          "captures": {
+            "1": { "name": "support.module.ruster entity.name.namespace.ruster" },
+            "2": { "name": "punctuation.accessor.ruster" },
+            "3": { "name": "support.type.ruster" },
+            "4": { "name": "support.function.ruster" }
+          }
+        },
+        {
+          "comment": "Shape.Circle",
+          "match": "([A-Z][A-Za-z0-9_]*)(\\.)([A-Z][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "entity.name.type.ruster" },
+            "2": { "name": "punctuation.accessor.ruster" },
+            "3": { "name": "variable.other.enummember.ruster" }
+          }
+        },
+        { "comment": "User(name: ...)", "name": "entity.name.type.ruster", "match": "[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*\\s*:)" },
+        { "name": "entity.name.function.member.ruster", "match": "(?<=[^.]\\.|^\\.)[a-z_][A-Za-z0-9_]*(?=\\s*\\()" },
+        { "name": "variable.other.property.ruster", "match": "(?<=[^.]\\.|^\\.)[a-z_][A-Za-z0-9_]*" },
+        { "name": "support.function.builtin.ruster", "match": "(?:print|error|copy|channel|spawn|min|max|abs)(?=\\s*\\()" },
+        { "name": "support.type.builtin.ruster", "match": "(?:(?:int|float|bool|str|error|thread)(?!\\s*\\()|(?:list|map|channel)(?=\\s*\\[))(?![A-Za-z0-9_])" },
+        { "name": "entity.name.type.ruster", "match": "[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*|[A-Z](?![A-Za-z0-9_])" },
+        { "name": "entity.name.function.call.ruster", "match": "[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()" },
+        { "name": "variable.other.ruster", "match": "[A-Za-z_][A-Za-z0-9_]*" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.range.ruster", "match": "\\.\\." },
+        { "name": "keyword.operator.arrow.ruster", "match": "->" },
+        { "name": "keyword.operator.assignment.compound.ruster", "match": "[-+*/%]=" },
+        { "name": "keyword.operator.comparison.ruster", "match": "==|!=|<=|>=|<|>" },
+        { "name": "keyword.operator.arithmetic.ruster", "match": "[-+*/%]" },
+        { "name": "keyword.operator.assignment.ruster", "match": "=" },
+        { "comment": "T? and T!", "name": "keyword.operator.type.ruster", "match": "[?!]" },
+        { "name": "punctuation.accessor.ruster", "match": "\\." },
+        { "name": "punctuation.separator.ruster", "match": "[,:]" },
+        { "name": "punctuation.brackets.ruster", "match": "[()\\[\\]{}]" }
+      ]
+    }
+  }
+}

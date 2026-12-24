@@ -1,3 +1,0 @@
-# error: 3:19: error: cannot print list[int]
-fn main():
-    print("xs =", [1, 2])

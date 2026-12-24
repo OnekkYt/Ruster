@@ -1,0 +1,3 @@
+# error: 3:11: error: expected int, found str
+fn main():
+    print("a" in [1, 2])

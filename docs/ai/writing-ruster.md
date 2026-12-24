@@ -6,8 +6,7 @@ not here does not exist. The compiler `ruster` turns `app.rus` into a native Lin
 (console) or, with `use ui`, a window program. Memory is managed automatically (reference counting).
 
 How to read the examples: a block with `fn main` is a whole program. In a block without it, the lines are statements
-that belong inside `fn main():`. `# -> x` shows what `print` of that expression writes (for a `T?`: `none` or `some x`; for
-a `T!`: `ok x` or `err message`), `# error: x` the exact compile error, `# panic: x` the exact message when the program fails
+that belong inside `fn main():`. `# -> x` shows what `print` of that expression writes, `# error: x` the exact compile error, `# panic: x` the exact message when the program fails
 while running. All examples were compiled and run.
 
 ## 1. The rules that prevent most mistakes
@@ -23,8 +22,8 @@ while running. All examples were compiled and run.
 7. Text joins only with text: `"n = " + n.to_str()`. No f-strings, no `%` formatting, no `str(n)`: use `n.to_str()`, or
    `print("n =", n)`, which puts one space between its values.
 8. Strings use double quotes only. No `'x'`, no `"""`, no raw strings.
-9. `print` takes `int`, `float`, `bool` and `str` values only, and always ends the line. Lists, maps, structs, enums and
-   optionals cannot be printed: print `xs.join(", ")` or their parts. <!-- MERGE-PRINT -->
+9. `print` takes any values and always ends the line. Text inside a list or struct is shown in quotes: `print(["a"])` writes `["a"]`; for bare text
+   use `xs.join(", ")`. `x.to_str()` gives the same text as a `str`.
 10. Conditions must be `bool`: `if xs.len() > 0:`, `if s != "":`, not `if xs:`. Use `and`, `or`, `not`, never `&&`, `||`, `!`.
 11. `elif`, never `else if`. `if let` can have only `else`, no `elif`. No `a if c else b`.
 12. Loops: `for i in 0..n:` (n not included, step 1, upward only), `for x in xs:`, `while c:`. No `range`, `enumerate`, `zip`.
@@ -38,7 +37,7 @@ while running. All examples were compiled and run.
     position: `Circle(r):`. A variant without fields has no brackets: `Shape.Empty`, arm `Empty:`.
 18. `match` must cover everything. On `int` and `str` the last arm must be `_:`. It is a statement, not a value.
 19. There is no `null`. A value that may be missing has type `T?`; get it out with `if let`, `match` or `.unwrap()`. You cannot
-    compare it (`x == none` is an error) or use it like a `T`.
+    use it like a `T`. `x == none` and `x != none` work, but after the test `x` still is a `T?`; there is no `is`.
 20. No exceptions. A function that can fail returns `T!` (or `!` for no value) and does `return error("why")`. The caller must use `try`,
     `match` with `ok`/`err`, or `.unwrap()`. A `T!` that is ignored is an error.
 21. `try` works only inside a function that itself returns `T!` or `!`. So not in `main` and not in `fn()` handlers: use `match` there.
@@ -116,7 +115,7 @@ expr      = closure | literal | NAME | "(" expr ")" | "[" [ expr , ... ] "]" | "
 closure   = "fn" "(" [ NAME ":" type , ... ] ")" [ "->" ( "!" | type ) ] block
 ```
 
-Operators, strongest first. All two-sided ones group to the left, except that comparisons cannot be chained (`a < b < c` is an error).
+Operators, strongest first. All two-sided ones group to the left, except that level 5 cannot be chained (`a < b < c` and `a in xs == true` are errors).
 
 | Level | Operators | Types |
 |---|---|---|
@@ -124,13 +123,17 @@ Operators, strongest first. All two-sided ones group to the left, except that co
 | 2 | `-x`, `try x` | `int`, `float`; `T!` |
 | 3 | `*` `/` `%` | two `int`, or two `float` (not `%`) |
 | 4 | `+` `-` | two `int`, two `float`; `+` also two `str` |
-| 5 | `==` `!=` `<` `<=` `>` `>=` | two `int`, `float` or `str`; `==` `!=` also `bool` <!-- MERGE-EQ --> |
+| 5 | `==` `!=` `<` `<=` `>` `>=` `in` `not in` | `<` and the like: two `int`, `float` or `str`; `==` `!=`: two values of the same type; `x in xs`: see below |
 | 6 | `not x` | `bool` |
 | 7 | `and` | `bool`; the right side runs only if needed |
 | 8 | `or` | `bool`; the right side runs only if needed |
 
 Traps that follow from it: `-5.to_str()` means `-(5.to_str())`, write `(-5).to_str()`. `try f().trim()` means `try (f().trim())`, write
 `(try f()).trim()`. `not a == b` means `not (a == b)`.
+
+- `==` compares lists, maps, structs, enums and optionals by content: `P(x: 1) == P(x: 1)` is `true`. Fields that are `weak` are equal if they point to the same object. Values that
+  contain functions, threads, channels, `ui` objects or errors cannot be compared. There is no operator for "the same object".
+- `x in c` asks whether the list `c` has the value, the map `c` has the key, or the text `c` contains the text `x`; `x not in c` the opposite.
 
 - Names: ASCII letters, digits and `_`, not starting with a digit. `_` is a throwaway: it may be declared again and cannot be read.
 - Keywords, never usable as names: `fn` `struct` `enum` `use` `weak` `let` `var` `if` `elif` `else` `while` `for` `in` `return` `break` `continue` `match`
@@ -159,7 +162,7 @@ Traps that follow from it: `-5.to_str()` means `-(5.to_str())`, write `(-5).to_s
 There are no type parameters of your own, no tuples, no sets, no `any`, no unions (use an `enum`), no type names for other types.
 
 Conversions are always written: `n.to_float()`, `x.to_int()` (cuts toward zero, panics `float out of range` for `inf` and `nan`),
-`x.to_str()` (on `int`, `float`, `bool`), `s.to_int()` (gives `int?`), `s.to_float()` (gives `float?`).
+`x.to_str()` (on every value), `s.to_int()` (gives `int?`), `s.to_float()` (gives `float?`).
 
 <!-- check: values -->
 ```ruster
@@ -170,12 +173,13 @@ Conversions are always written: `n.to_float()`, `x.to_int()` (cuts toward zero, 
 1 + 2 * 3                              # -> 7
 0.1 + 0.2                              # -> 0.3
 3.to_float()                           # -> 3.0
+[1, 2] == [1, 2] and 3 not in [1, 2]   # -> true
 (-3.7).to_int()                        # -> -3
 (-5).to_str() + "!"                    # -> -5!
 true.to_str()                          # -> true
-"42".to_int()                          # -> some 42
+"42".to_int()                          # -> 42
 "4.5".to_int()                         # -> none
-"3".to_float()                         # -> some 3.0
+"3".to_float()                         # -> 3.0
 "abc" < "b" and "Z" < "a"              # -> true
 9223372036854775807 + 1                # -> panic: integer overflow
 ```
@@ -353,22 +357,24 @@ fn main():
 
 - There is no `?` operator, no `??`, no `or`-default, no `is_some()`. A default takes a function or two lines:
   `var n = 0` then `if let v = s.to_int(): n = v`.
-- Test for none with `match x:` / `none: ...` / `some v: ...`. There is no `if not let`; use `if let v = x:` with `else:`.
+- Test for a value with `if x == none:`; to use the value, `if let v = x:` or `match`. An optional and a plain value cannot be compared: `s.to_int() == 5` is an error.
 - `.unwrap()` ends the program when there is no value; use it only where that cannot happen.
 - An error holds only a message. To tell kinds of errors apart, return an enum of your own instead of `T!`.
 - To add text to an error: `match f():` with `err e: return error("while loading: " + e.message)`.
-- Structs and enums cannot be compared with `==`: compare a field, or write a function. For an enum use `match`. <!-- MERGE-EQ -->
 
 ## 8. Built-in functions and methods
 
 | Function | Behaviour |
 |---|---|
-| `print(a, b, ...)` | writes `int`, `float`, `bool`, `str` values with one space between them and ends the line; `print()` writes an empty line |
+| `print(a, b, ...)` | writes the values with one space between them and ends the line; `print()` writes an empty line |
 | `min(a, b)`, `max(a, b)` | two `int` or two `float`; exactly two |
 | `abs(x)` | `int` or `float` |
 | `error(message)` | an `error` with that `str`; return it from a `T!` function |
 | `copy(x)` | independent deep copy of a struct, list, map, enum or optional; shared and circular parts keep their shape |
 | `channel()`, `spawn(f)` | see Threads |
+
+Every value has `to_str()`, the text that `print` writes: `[1, 2]`, `{"a": 1.5}`, `P(x: 1, name: "Ada")`, `Shape.Circle(r: 2.0)`, `Shape.Empty`; a `T?` as its value or `none`; an error and a failed `T!` as
+`error("why")`; a `weak` field as `weak Node`; functions, threads, channels and `ui` objects as `fn`, `thread`, `channel`, `ui.Button`. Something inside itself is shown as `...`.
 
 Methods of `str` (positions are **byte** positions, from 0):
 
@@ -390,7 +396,7 @@ Methods of `str` (positions are **byte** positions, from 0):
 let s = "one,two,,three"
 s.split(",").len()                     # -> 4
 "".split(",").len()                    # -> 1
-s.find("two")                          # -> some 4
+s.find("two")                          # -> 4
 s.find("x")                            # -> none
 s.slice(4, 7)                          # -> two
 s.slice(4, s.len())                    # -> two,,three
@@ -398,7 +404,7 @@ s.slice(4, s.len())                    # -> two,,three
 "  hi \n".trim() + "|"                 # -> hi|
 "Żółw".upper()                         # -> ŻÓŁW
 "Żółw".len()                           # -> 7
-" 12".trim().to_int()                  # -> some 12
+" 12".trim().to_int()                  # -> 12
 "12a".to_int()                         # -> none
 "abc".slice(2, 9)                      # -> panic: index out of bounds
 "abc".split("")                        # -> panic: empty separator
@@ -416,7 +422,7 @@ Methods of `list[T]`:
 | `insert(i, v)` | | before item `i`; `i == len` adds at the end |
 | `remove(i)` | `T` | removes and gives the item at **index** `i` |
 | `slice(from, to)` | `list[T]` | a new list; panics like the one of `str` |
-| `contains(v)` | `bool` | only for `list[int]`, `list[float]`, `list[bool]`, `list[str]` |
+| `contains(v)` | `bool` | the same as `v in xs` |
 | `join(sep)` | `str` | only for `list[str]` |
 | `reverse()` | | in place |
 | `sort()` | | in place, smallest first; only `int`, `float`, `str`; text by character code: `"Z" < "a" < "ą"` |
@@ -465,7 +471,7 @@ There is no `values()` or `items()`: `for k in m:` and `m[k]`. `m[k] += 1` needs
 let stock = {"pen": 3, "cup": 1}
 stock["pen"] += 2
 stock["pen"]                           # -> 5
-stock.get("cup")                       # -> some 1
+stock.get("cup")                       # -> 1
 stock.get("bag")                       # -> none
 stock.keys().join(",")                 # -> pen,cup
 stock.remove("cup")                    # -> true
@@ -475,7 +481,7 @@ stock["bag"]                           # -> panic: key not found
 stock["bag"] += 1                      # -> panic: key not found
 ```
 
-Numbers and `bool`: `to_str()` on all three, `to_float()` on `int`, `to_int()` on `float`. Optionals and results: `unwrap()`. No other methods.
+`int` also has `to_float()`, `float` has `to_int()`, optionals and results have `unwrap()`. No other methods.
 There is no `round`: `(x + 0.5).to_int()` for positive `x`; two decimals: `(x * 100.0 + 0.5).to_int().to_float() / 100.0`. No `sqrt`, `pow`, `sin`: write them
 (section 14).
 
@@ -696,8 +702,8 @@ choose a file (`none` = cancelled). They wait for the answer.
 | `for i, x in enumerate(xs)` | `for i in 0..xs.len():` and `let x = xs[i]` |
 | `for k, v in d.items()` | `for k in d:` and `let v = d[k]` |
 | `d.get(k, 0)` | `if let v = d.get(k): n = v` after `var n = 0` |
-| `d[k] = d.get(k, 0) + 1` | `if d.contains(k): d[k] += 1` and `else: d[k] = 1` |
-| `k in d`, `x in xs`, `"a" in s` | `d.contains(k)`, `xs.contains(x)`, `s.contains("a")` <!-- MERGE-IN --> |
+| `d[k] = d.get(k, 0) + 1` | `if k in d: d[k] += 1` and `else: d[k] = 1` |
+| `k in d`, `x not in xs`, `"a" in s`, `p == q`, `print(p)` | the same |
 | `xs.append(x)`, `xs.pop()`, `del xs[i]`, `xs.remove(v)` | `xs.push(x)`, `xs.pop()`, `xs.remove(i)`, find the index first |
 | `xs[-1]`, `xs[a:b]`, `s[i]`, `s[a:b]` | `xs[xs.len() - 1]`, `xs.slice(a, b)`, `s.slice(i, i + 1)`, `s.slice(a, b)` |
 | `sorted(xs)`, `xs.sort(reverse=True)` | `let ys = copy(xs)` and `ys.sort()`; then `ys.reverse()` |
@@ -707,7 +713,7 @@ choose a file (`none` = cancelled). They wait for the answer.
 | `"-" * 20`, `s[::-1]`, `chr`, `ord` | a loop; no `chr` or `ord`, see below |
 | `a if c else b` | `var x = b` then `if c: x = a` |
 | `a // b`, `a % b`, `a ** b` | `a / b`, `a % b` (both toward zero), a loop |
-| `None`, `x is None` | `none`, `match x:` or `if let` |
+| `None`, `x is None` | `none`, `x == none` |
 | `try/except`, `raise ValueError("m")` | `match f():` with `ok`/`err`, `return error("m")` |
 | `class P:` with methods | `struct P:` and functions `fn show(p: P):` |
 | `(a, b)` as a result, `a, b = b, a` | a `struct`; `let t = a`, `a = b`, `b = t` |
@@ -740,7 +746,7 @@ fn pad_left(s: str, width: int) -> str: return repeat(" ", width - s.len()) + s
 
 fn letter_number(c: str) -> int?: return "abcdefghijklmnopqrstuvwxyz".find(c)    # a: 0, b: 1, ...
 
-fn is_digit(c: str) -> bool: return c.len() == 1 and "0123456789".contains(c)
+fn is_digit(c: str) -> bool: return c.len() == 1 and c in "0123456789"
 
 fn mod(a: int, b: int) -> int: return (a % b + b) % b                            # like Python's % for b > 0
 
@@ -768,8 +774,6 @@ Text that grows in a loop is faster as a `list[str]` with one `join` at the end 
 | global variables, constants | a function `fn max_size() -> int: return 100`, or a struct passed around |
 | methods, classes, inheritance, interfaces | structs and functions; an `enum` for "one of several kinds"; a `fn` field for behaviour |
 | generics, tuples, sets | a function per type, a struct, `map[T, bool]` |
-| printing or comparing whole lists, maps, structs, enums <!-- MERGE-PRINT MERGE-EQ --> | a function `fn show(p: P) -> str:` or `fn same(a: P, b: P) -> bool:` |
-| `in` as an operator <!-- MERGE-IN --> | `.contains(...)` |
 | bit operators, hex, `**` | arithmetic: `x * 8`, `x / 8`, `x % 8` |
 | regular expressions, JSON, dates, HTTP, subprocesses, databases | `split`, `find`, `slice`; simple line formats such as `name;value` in files |
 | characters as numbers | a table string and `find`, as in `letter_number` |
@@ -804,9 +808,10 @@ xs = [3]  # error: cannot assign to let variable 'xs'
 print("n: " + 5)  # error: expected str, found int (use '.to_str()' to make it text)  # fix: print("n: " + 5.to_str())
 print(p.x / 2.0)  # error: cannot divide int and float  # fix: print(p.x.to_float() / 2.0)
 let a: float = 1  # error: expected float, found int  # fix: let a: float = 1.0
-print(xs)  # error: cannot print list[int]
 print(o + 1)  # error: cannot add int? and int  # fix: if let n = o: print(n + 1)
-print(o == none)  # error: cannot compare int?
+if o == 5: hi()  # error: cannot compare int? and int
+if o is none: hi()  # error: expected `:`, found `is`  # fix: if o == none: hi()
+print("xs: " + xs)  # error: expected str, found list[int] (use '.to_str()' to make it text)  # fix: print("xs:", xs)
 let b: int = o  # error: expected int, found int?  # fix: let b = o.unwrap()
 let d = none  # error: cannot infer the type of none  # fix: let d: int? = none
 let e = []  # error: cannot infer type of empty list  # fix: let e: list[int] = []
@@ -831,7 +836,7 @@ print(p.y)  # error: struct 'P' has no field 'y'
 p.act()  # error: no method 'act' on P  # fix: let act = p.act
 [hi][0]()  # error: can only call a function by name
 hi(1)  # error: expected 0 arguments, found 1
-print(s == Shape.Empty)  # error: cannot compare Shape
+print(p == p)  # error: cannot compare P (there is fn() in it)
 let c = Shape.Circle(1)  # error: expected a name, found `1`  # fix: let c = Shape.Circle(r: 1)
 let t = 'a'  # error: unexpected character '''  # fix: let t = "a"
 let t = (1, 2)  # error: expected `)`, found `,`
@@ -863,7 +868,6 @@ match xs.len():  # error: match is missing '_' (add `_:` for all other values)
 var n = 0
 let th = spawn(fn(): n += 1)  # error: spawn closure cannot capture var 'n'
 ```
-<!-- MERGE-PRINT MERGE-EQ: the lines with print(xs) and s == Shape.Empty above. -->
 
 <!-- check: wrong -->
 ```ruster
@@ -876,8 +880,8 @@ fn main():
 
 Others: ``expected `fn`, `struct` or `enum`, found ...`` (a statement or variable at the left edge); `main must take no parameters and return nothing`; `inconsistent indentation`;
 `tabs are not allowed for indentation`; `expected an indented block, found ...` (an empty block); `use must be at the top of the file`; `cannot find module 'x' (looked for x.rus)`;
-`struct 'A' contains itself` (make the field `A?` or a list); `map key must be int or str`; `cannot sort list[P] (use sort_by)`; `cannot search list[P]` (`contains` on a list of
-structs: write a loop); `sort_by needs a function with a bool result (write ...)`; `'x' is a module name`, `'X' is an enum name` (rename the variable);
+`struct 'A' contains itself` (make the field `A?` or a list); `map key must be int or str`; `cannot sort list[P] (use sort_by)`; `cannot search list[fn()]` (functions cannot be compared);
+`sort_by needs a function with a bool result (write ...)`; `'x' is a module name`, `'X' is an enum name` (rename the variable);
 `expected an optional, found int` (`if let` needs a `T?`); `break outside loop`.
 
 ## 17. Panics (errors while running)
@@ -888,7 +892,7 @@ A panic prints `panic at app.rus:12: index out of bounds` to stderr and ends the
 |---|---|---|
 | `index out of bounds` | `xs[i]`, `insert`, `remove`, `slice` | check `i >= 0 and i < xs.len()` |
 | `pop from empty list` | `pop()` | `if xs.len() > 0:` |
-| `key not found` | `m[k]`, `m[k] += v` | `m.contains(k)` or `m.get(k)` |
+| `key not found` | `m[k]`, `m[k] += v` | `k in m` or `m.get(k)` |
 | `unwrapped a missing value` | `.unwrap()` on `none` | `if let`, `match` |
 | `called unwrap on an error: <message>` | `.unwrap()` on an error | `match`, `try` |
 | `integer overflow` | `+ - * / abs`, unary `-`, results outside 64 bits | smaller numbers, `%`, `float` |
@@ -931,7 +935,7 @@ fn main():
                 for part in line.split(" "):
                     let w = clean(part)
                     if w == "": continue
-                    if counts.contains(w): counts[w] += 1
+                    if w in counts: counts[w] += 1
                     else: counts[w] = 1
     let sorted: list[Count] = []
     for w in counts: sorted.push(Count(word: w, n: counts[w]))
@@ -1061,6 +1065,8 @@ fn peek(p: Parser) -> str:
     if p.pos < p.chars.len(): return p.chars[p.pos]
     return ""
 
+fn is_digit(c: str) -> bool: return c in "0123456789"
+
 fn number(p: Parser) -> Expr!:
     if peek(p) == "(":
         p.pos += 1
@@ -1069,7 +1075,7 @@ fn number(p: Parser) -> Expr!:
         p.pos += 1
         return e
     var digits = ""
-    while p.pos < p.chars.len() and "0123456789".contains(p.chars[p.pos]):
+    while p.pos < p.chars.len() and is_digit(p.chars[p.pos]):
         digits += p.chars[p.pos]
         p.pos += 1
     if let n = digits.to_int(): return Expr.Num(value: n)
@@ -1275,6 +1281,7 @@ fn main():
 ruster run app.rus                              # build and run
 ruster run app.rus -- first "second argument"   # arguments for the program: os.args()
 ruster run app.rus --leak-check                 # also report objects that were never freed
+ruster check app.rus                            # only look for errors; no output and exit code 0 if there are none
 ruster build app.rus                            # writes ./app (Linux) or app.exe (Windows)
 ruster build app.rus --target windows -o my.exe # a Windows program, also from Linux; --target linux the other way
 ```
@@ -1282,7 +1289,7 @@ ruster build app.rus --target windows -o my.exe # a Windows program, also from L
 - Exit codes: 0 fine, 1 compile error, 101 panic, 102 leak (only with `--leak-check`), otherwise what `os.exit` was given.
 - On Windows the compiler is `ruster.exe`; the user opens a terminal in the folder of the file and types the same commands. The finished program needs nothing installed (on Linux,
   window programs need GTK 3).
-- To check a program without running it, `ruster build` it. If you can run commands, always build and run what you wrote; fix the first error, build again. <!-- MERGE-CHECK -->
+- If you can run commands, always `ruster check` and run what you wrote; fix the first error, check again.
 - If you cannot run anything, say so to the user, and ask for the exact text of the first error line.
 
 ## 21. Checklist before you hand over code
@@ -1291,13 +1298,13 @@ Go through the code line by line; each question names the most frequent mistake.
 
 1. Is every statement inside a function? Is there one `fn main():` without parameters and result? Are the `use` lines first?
 2. Does every new variable have `let` or `var`, and is everything that changes a `var` (not a parameter or loop variable)?
-3. Do all `[]`, `{}`, `none` and `channel()` have a type from the declaration, a parameter or a field?
+3. Do all `[]`, `{}`, `none` and `channel()` get a type from the declaration, a parameter, a field or the other side of `==`?
 4. In every `+ - * / == <`: do both sides have the same type? Floats written `2.0`? Text only joined with text?
 5. Does every condition give a `bool`?
 6. Is every `T?` opened with `if let`, `match` or `unwrap()`, and every `T!` used with `try`, `match` or `unwrap()`? Is each `try` in a function that returns `T!` or `!`?
 7. Do struct and enum values name all fields, function calls none? Do `match` arms use the bare variant name, with one name per field?
 8. Does every `match` cover everything, with `_:` last for `int` and `str`? Does every function with a result end in `return`?
-9. Does each printed value have a printable type? Is there no `end=`, no f-string, no single quote?
+9. Is there no `end=`, no f-string, no single quote, no `is`? Is text that a list or struct holds printed with `join` or from the field where quotes would disturb?
 10. Is there a compound statement after a `:` on the same line (`for x in xs: if ...`)? Move it to its own line.
 11. Does the `)` after a block closure stand on its own line? Are closure parameters typed, and is there a `return`?
 12. Are all methods and functions in the tables of sections 8, 9 and 13? If one is not there, it does not exist.

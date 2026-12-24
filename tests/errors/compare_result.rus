@@ -1,0 +1,5 @@
+# error: 5:11: error: cannot compare int!
+fn f() -> int!:
+    return 1
+fn main():
+    print(f() == f())

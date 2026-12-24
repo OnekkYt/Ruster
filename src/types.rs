@@ -43,7 +43,7 @@ use crate::error::{err, CompileError};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// Hint for a number or bool that is added to a str.
+/// Hint for another value that is added to a str.
 const TO_TEXT: &str = " (use '.to_str()' to make it text)";
 type R<T> = Result<T, CompileError>;
 
@@ -460,31 +460,64 @@ pub fn resolve<'t>(prog: &Program, t: &'t TypeExpr) -> Result<Type, (String, Opt
     }
 }
 
+/// `t` as it is written in the source; `short` leaves out the modules of the program's own types.
+pub fn type_name(prog: &Program, t: &Type, short: bool) -> String {
+    let show = |t: &Type| type_name(prog, t, short);
+    let own = |n: &str| if short { n[prefix_of(n).len()..].to_string() } else { n.to_string() };
+    match t {
+        Type::Int => "int".into(),
+        Type::Float => "float".into(),
+        Type::Bool => "bool".into(),
+        Type::Str => "str".into(),
+        Type::Void => "void".into(),
+        Type::List(e) => format!("list[{}]", show(e)),
+        Type::Map(k, v) => format!("map[{}, {}]", show(k), show(v)),
+        Type::Channel(e) => format!("channel[{}]", show(e)),
+        Type::Thread => "thread".into(),
+        Type::Struct(i) => own(&prog.structs[*i].name),
+        Type::Enum(i) => own(&prog.enums[*i].name),
+        Type::Option(t) => format!("{}?", show(t)),
+        Type::Result(t) if **t == Type::Void => "!".into(),
+        Type::Result(t) => format!("{}!", show(t)),
+        Type::Error => "error".into(),
+        Type::Ui(k) => crate::ui::type_name(*k).into(),
+        Type::Fn(ps, r) => {
+            let ps: Vec<String> = ps.iter().map(|p| show(p)).collect();
+            match &**r {
+                Type::Void => format!("fn({})", ps.join(", ")),
+                r => format!("fn({}) -> {}", ps.join(", "), show(r)),
+            }
+        }
+    }
+}
+
 /// Built-in functions on int or float, with their number of arguments; a function of the program with that name wins.
 pub const NUMBER_FNS: &[(&str, usize)] = &[("min", 2), ("max", 2), ("abs", 1)];
 
 /// Names of the methods a value of type `t` has, as `C::expr` accepts them.
 fn methods(t: &Type) -> Vec<&'static str> {
-    match t {
+    let mut all = match t {
         Type::List(e) => {
             let mut v = vec!["len", "pop", "push", "slice", "insert", "remove", "reverse", "sort_by"];
             if matches!(**e, Type::Int | Type::Float | Type::Str) { v.push("sort"); }
-            if matches!(**e, Type::Int | Type::Bool | Type::Float | Type::Str) { v.push("contains"); }
+            v.push("contains");
             if **e == Type::Str { v.push("join"); }
             v
         }
         Type::Str => vec!["len", "slice", "contains", "find", "to_int", "to_float", "split", "upper", "lower", "trim", "replace", "starts_with", "ends_with"],
-        Type::Bool => vec!["to_str"],
-        Type::Int => vec!["to_float", "to_str"],
-        Type::Float => vec!["to_int", "to_str"],
+        Type::Int => vec!["to_float"],
+        Type::Float => vec!["to_int"],
         Type::Map(_, v) if matches!(**v, Type::Option(_) | Type::Result(_)) => vec!["len", "keys", "contains", "remove"],
         Type::Map(..) => vec!["len", "keys", "contains", "remove", "get"],
         Type::Ui(k) => crate::ui::METHODS.iter().copied().filter(|m| crate::ui::method(*k, m).is_some()).collect(),
         Type::Channel(_) => vec!["send", "recv", "try_recv", "close"],
         Type::Thread => vec!["join"],
         Type::Option(_) | Type::Result(_) => vec!["unwrap"],
+        Type::Void => return vec![],
         _ => vec![],
-    }
+    };
+    all.push("to_str");
+    all
 }
 
 /// Variant name and binds of a non-wildcard pattern; `some x` / `none` name the optional's variants,
@@ -679,6 +712,45 @@ impl<'a> C<'a> {
         }
     }
 
+    /// Why `==` does not work on type `t`, as the end of an error message; `None` if it does.
+    fn incomparable(&self, t: &Type) -> Option<String> {
+        let (mut seen, mut todo) = (vec![t.clone()], vec![t.clone()]);
+        while let Some(u) = todo.pop() {
+            let parts: Vec<Type> = match &u {
+                Type::Int | Type::Float | Type::Bool | Type::Str => vec![],
+                Type::List(e) | Type::Map(_, e) | Type::Option(e) => vec![(**e).clone()],
+                Type::Struct(i) => { // of a weak field only the target's identity counts
+                    let weak = self.prog.structs[*i].fields.iter().map(|(.., w)| *w);
+                    self.structs[*i].iter().zip(weak).filter(|(_, w)| !w).map(|((_, t), _)| t.clone()).collect()
+                }
+                Type::Enum(i) => self.enums[*i].iter().flat_map(|(_, fs)| fs).map(|(_, t)| t.clone()).collect(),
+                _ => return Some(if u == *t { String::new() } else { format!(" (there is {} in it)", self.show(&u)) }),
+            };
+            for p in parts {
+                if !seen.contains(&p) {
+                    seen.push(p.clone());
+                    todo.push(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Check `x` where it is looked for in a value of type `t`, at `line:col`.
+    fn searched(&self, t: &Type, x: &Expr, line: u32, col: u32) -> R<Type> {
+        let elem = match t {
+            Type::List(e) => &**e,
+            Type::Map(k, _) => &**k,
+            Type::Str => t,
+            _ => return err(line, col, format!("cannot search {}", self.show(t))),
+        };
+        if let Some(why) = self.incomparable(elem) {
+            return err(line, col, format!("cannot search {}{why}", self.show(t)));
+        }
+        self.coerce(elem, x)?;
+        Ok(Type::Bool)
+    }
+
     fn check_channels_in(&self, t: &Type, line: u32, col: u32) -> R<()> {
         match t {
             Type::Channel(e) => {
@@ -699,33 +771,7 @@ impl<'a> C<'a> {
         }
     }
 
-    fn show(&self, t: &Type) -> String {
-        match t {
-            Type::Int => "int".into(),
-            Type::Float => "float".into(),
-            Type::Bool => "bool".into(),
-            Type::Str => "str".into(),
-            Type::Void => "void".into(),
-            Type::List(e) => format!("list[{}]", self.show(e)),
-            Type::Map(k, v) => format!("map[{}, {}]", self.show(k), self.show(v)),
-            Type::Channel(e) => format!("channel[{}]", self.show(e)),
-            Type::Thread => "thread".into(),
-            Type::Struct(i) => self.prog.structs[*i].name.clone(),
-            Type::Enum(i) => self.prog.enums[*i].name.clone(),
-            Type::Option(t) => format!("{}?", self.show(t)),
-            Type::Result(t) if **t == Type::Void => "!".into(),
-            Type::Result(t) => format!("{}!", self.show(t)),
-            Type::Error => "error".into(),
-            Type::Ui(k) => crate::ui::type_name(*k).into(),
-            Type::Fn(ps, r) => {
-                let ps: Vec<String> = ps.iter().map(|p| self.show(p)).collect();
-                match &**r {
-                    Type::Void => format!("fn({})", ps.join(", ")),
-                    r => format!("fn({}) -> {}", ps.join(", "), self.show(r)),
-                }
-            }
-        }
-    }
+    fn show(&self, t: &Type) -> String { type_name(self.prog, t, false) }
 
     fn want(&self, want: &Type, got: &Type, line: u32, col: u32) -> R<()> {
         if want == got { Ok(()) } else { err(line, col, format!("expected {}, found {}", self.show(want), self.show(got))) }
@@ -831,8 +877,8 @@ impl<'a> C<'a> {
                 }
                 let tt = self.expr(target, None)?;
                 self.coerce(&tt, value).map_err(|mut e| {
-                    let number = ["int", "float", "bool"].iter().any(|t| e.msg == format!("expected str, found {t}"));
-                    if *op == Some(BinOp::Add) && number && (e.line, e.col) == (value.line, value.col) { e.msg += TO_TEXT; }
+                    let other = value.ty.borrow().as_ref().is_some_and(|t| *t != Type::Void && e.msg == format!("expected str, found {}", self.show(t)));
+                    if *op == Some(BinOp::Add) && other && (e.line, e.col) == (value.line, value.col) { e.msg += TO_TEXT; }
                     e
                 })?;
                 match op {
@@ -1085,18 +1131,31 @@ impl<'a> C<'a> {
                 self.want(&want, &t, x.line, x.col)?;
                 want
             }
+            ExprKind::Binary(BinOp::In, a, b) => {
+                let tb = self.expr(b, None)?;
+                self.searched(&tb, a, b.line, b.col)?
+            }
             ExprKind::Binary(op, a, b) => {
-                let ta = self.expr(a, None)?;
-                let tb = self.expr(b, Some(&ta))?;
+                // `none == x`: the other side tells the type of these
+                let bare = matches!(&a.kind, ExprKind::None) || matches!(&a.kind, ExprKind::List(v) if v.is_empty()) || matches!(&a.kind, ExprKind::MapLit(v) if v.is_empty());
+                let (ta, tb) = if bare && matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let tb = self.expr(b, None)?;
+                    (self.expr(a, Some(&tb))?, tb)
+                } else {
+                    let ta = self.expr(a, None)?;
+                    let tb = self.expr(b, Some(&ta))?;
+                    (ta, tb)
+                };
                 let opt = matches!(ta, Type::Option(_)) || matches!(tb, Type::Option(_));
                 if ta != tb && (opt || matches!((&ta, &tb), (Type::Int, Type::Float) | (Type::Float, Type::Int))) {
                     let verb = match op {
                         BinOp::Add => "add", BinOp::Sub => "subtract", BinOp::Mul => "multiply", BinOp::Div => "divide",
                         BinOp::Rem => "take the remainder of", BinOp::And | BinOp::Or => "combine", _ => "compare",
                     };
-                    return err(l, c, format!("cannot {} {} and {}", verb, self.show(&ta), self.show(&tb)));
+                    let hint = if (op, &ta) == (&BinOp::Add, &Type::Str) { TO_TEXT } else { "" };
+                    return err(l, c, format!("cannot {} {} and {}{hint}", verb, self.show(&ta), self.show(&tb)));
                 }
-                if (op, &ta) == (&BinOp::Add, &Type::Str) && matches!(tb, Type::Int | Type::Float | Type::Bool) {
+                if (op, &ta) == (&BinOp::Add, &Type::Str) && !matches!(tb, Type::Str | Type::Void) {
                     return err(b.line, b.col, format!("expected str, found {}{TO_TEXT}", self.show(&tb)));
                 }
                 self.want(&ta, &tb, b.line, b.col)?;
@@ -1109,8 +1168,10 @@ impl<'a> C<'a> {
                         Type::Int
                     }
                     BinOp::Eq | BinOp::Ne => {
-                        if !matches!(ta, Type::Int | Type::Float | Type::Bool | Type::Str) {
-                            return err(l, c, format!("cannot compare {}", self.show(&ta)));
+                        // Whether there is a value takes no comparing.
+                        let none = |e: &Expr| matches!(e.kind, ExprKind::None);
+                        if let Some(why) = self.incomparable(&ta).filter(|_| !none(a) && !none(b)) {
+                            return err(l, c, format!("cannot compare {}{why}", self.show(&ta)));
                         }
                         Type::Bool
                     }
@@ -1118,6 +1179,7 @@ impl<'a> C<'a> {
                         if !matches!(ta, Type::Float | Type::Str) { self.want(&Type::Int, &ta, a.line, a.col)?; }
                         Type::Bool
                     }
+                    BinOp::In => unreachable!("handled above"),
                     BinOp::And | BinOp::Or => {
                         self.want(&Type::Bool, &ta, a.line, a.col)?;
                         Type::Bool
@@ -1134,8 +1196,8 @@ impl<'a> C<'a> {
                 } else if name == "print" {
                     for a in args {
                         let t = self.expr(a, None)?;
-                        if !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str) {
-                            return err(a.line, a.col, format!("cannot print {}", self.show(&t)));
+                        if t == Type::Void {
+                            return err(a.line, a.col, "cannot print void");
                         }
                     }
                     Type::Void
@@ -1306,11 +1368,10 @@ impl<'a> C<'a> {
                     (Type::List(_) | Type::Str, "len") => { self.args(&[], args, l, c)?; Type::Int }
                     (Type::Int, "to_float") => { self.args(&[], args, l, c)?; Type::Float }
                     (Type::Float, "to_int") => { self.args(&[], args, l, c)?; Type::Int }
-                    (Type::Float | Type::Int | Type::Bool, "to_str") => { self.args(&[], args, l, c)?; Type::Str }
+                    (t, "to_str") if *t != Type::Void => { self.args(&[], args, l, c)?; Type::Str }
                     (Type::List(_), "pop") => { self.args(&[], args, l, c)?; match tr { Type::List(t) => *t, _ => unreachable!() } }
                     (Type::List(t), "push") => { self.args(&[(**t).clone()], args, l, c)?; Type::Void }
                     (Type::Str, "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; Type::Str }
-                    (Type::Str, "contains") => { self.args(&[Type::Str], args, l, c)?; Type::Bool }
                     (Type::Str, "find") => { self.args(&[Type::Str], args, l, c)?; Type::Option(Box::new(Type::Int)) }
                     (Type::Str, "to_int") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Int)) }
                     (Type::Str, "to_float") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Float)) }
@@ -1334,14 +1395,13 @@ impl<'a> C<'a> {
                         Type::Void
                     }
                     (Type::List(_), "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; tr.clone() }
-                    (Type::List(t), "contains") if matches!(**t, Type::Int | Type::Bool | Type::Float | Type::Str) => {
-                        self.args(&[(**t).clone()], args, l, c)?;
-                        Type::Bool
-                    }
-                    (Type::List(_), "contains") => return err(l, c, format!("cannot search {}", self.show(&tr))),
+                    (Type::List(_) | Type::Map(..) | Type::Str, "contains") => match args.as_slice() {
+                        [x] => self.searched(&tr, x, l, c)?,
+                        _ => return err(l, c, arg_count(1, args.len())),
+                    },
                     (Type::Map(..), "len") => { self.args(&[], args, l, c)?; Type::Int }
                     (Type::Map(k, _), "keys") => { self.args(&[], args, l, c)?; Type::List(k.clone()) }
-                    (Type::Map(k, _), "contains" | "remove") => { self.args(&[(**k).clone()], args, l, c)?; Type::Bool }
+                    (Type::Map(k, _), "remove") => { self.args(&[(**k).clone()], args, l, c)?; Type::Bool }
                     (Type::Map(_, v), "get") if matches!(**v, Type::Option(_) | Type::Result(_)) => {
                         return err(l, c, format!("get on {} would nest an optional; use contains and [ ]", self.show(&tr)));
                     }
@@ -1362,6 +1422,10 @@ impl<'a> C<'a> {
                         // `xs.delete(3)` may mean the element 3, not the one at index 3: only a typo of `remove` itself is fixed.
                         if matches!(tr, Type::List(_)) && autofix::distance(m, "remove") > 2 {
                             self.edit.borrow_mut().take_if(|e| e.to == "remove");
+                        }
+                        // Every value has `to_str`, so `xs.to_set()`, `to_iter` or `to_a` must not become it.
+                        if !["to_s", "str"].contains(&m) && autofix::distance(m, "to_str") > 1 && autofix::distance(m, "to_string") > 2 {
+                            self.edit.borrow_mut().take_if(|e| e.to == "to_str");
                         }
                         return r;
                     }

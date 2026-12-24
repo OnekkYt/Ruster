@@ -1,0 +1,5 @@
+# error: 5:16: error: cannot print void
+fn f():
+    return
+fn main():
+    print([1], f())

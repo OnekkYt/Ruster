@@ -3927,7 +3927,7 @@ fn beginner_hints() {
         ("[\"b\"].sort_by(fn(a: str, b: str): return a < b)", "3:19: error: sort_by needs a function with a bool result (write 'fn(a: str, b: str) -> bool: ...')"),
         ("match 5:\n        1: print(1)\n        else: print(2)", "5:9: error: expected a name, found `else` (write '_:' for all other values)"),
         // no hint: nothing to convert, or another operator
-        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int]"),
+        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int] (use '.to_str()' to make it text)"),
         ("print(\"5\" == 5)", "3:18: error: expected str, found int"),
         ("print(5 + \"a\")", "3:15: error: expected int, found str"),
         // the usual suggestion stays
@@ -4222,8 +4222,7 @@ fn list_folders() {
 /// - without one: a whole program. An `input` block after it is its stdin, an `output` block what it prints; without one,
 ///   it prints the texts of its comments `# -> text`, in this order.
 /// - `body`: like that, but the lines go into `main`; `use`, `struct`, `enum` and `fn` at the left edge stay outside.
-/// - `values`: like `body`, with lines `expression  # -> what print shows`. A `T?` shows as `none` or `some x`, a `T!` as
-///   `ok x` or `err message`, a failure as `panic: message`.
+/// - `values`: like `body`, with lines `expression  # -> what print shows`, or `# -> panic: message`.
 /// - `errors`: like `body`; every line (with the indented ones below it) that has `# error: message` is compiled alone, after
 ///   those without one. With `# fix: line` after the message it must compile with that line instead.
 /// - `wrong`: a whole program with one line that ends in `# error: message`, `# panic: message` or `# leak`.
@@ -4327,18 +4326,13 @@ mod ai_guides {
                     let Some((e, r)) = l.split_once("  # -> ") else { good.push(l.into()); continue };
                     let e = e.trim_end();
                     if r.starts_with("panic: ") {
-                        let src: Vec<&str> = good.iter().map(String::as_str).filter(|l| !l.starts_with("print(") && !l.starts_with("match ")).chain([e]).collect();
+                        let src: Vec<&str> = good.iter().map(String::as_str).filter(|l| !l.starts_with("print(")).chain([e]).collect();
                         let (src, at_line) = wrap(&src);
                         must_fail(&src, *at_line.last().unwrap(), r, files, at);
                         continue;
                     }
                     want += &format!("{r}\n");
-                    good.push(match r.split(' ').next().unwrap() {
-                        "none" | "some" => format!("match {e}:\n        some v: print(\"some\", v)\n        none: print(\"none\")"),
-                        "ok" if r == "ok" => format!("match {e}:\n        ok: print(\"ok\")\n        err v: print(\"err\", v.message)"),
-                        "ok" | "err" => format!("match {e}:\n        ok v: print(\"ok\", v)\n        err v: print(\"err\", v.message)"),
-                        _ => format!("print({e})"),
-                    });
+                    good.push(format!("print({e})"));
                 }
                 same(&wrap(&good.iter().map(String::as_str).collect::<Vec<_>>()).0, &want);
             }
@@ -4487,5 +4481,66 @@ mod ai_guides {
                 assert!(!name.is_empty() && src.split(|c| !word(c)).any(|w| w == name), "line {}: no `{name}` in {file}.rs", n + 1);
             }
         }
+    }
+}
+
+/// `ruster check` says what `build` says, writes nothing and runs nothing.
+#[test]
+fn check_command() {
+    let files = [
+        ("good.rus", "use part\n\nfn main():\n    print(part.f(1))\n"),
+        ("part.rus", "fn f(n: int) -> int:\n    return n + 1\n"),
+        ("bad.rus", "fn main():\n    print(cuont)\n"),
+        ("fixed.rus", "use autofix\n\nfn main():\n    println(\"hi\")\n"),
+        ("fixed_bad.rus", "use autofix\n\nfn main():\n    println(\"hi\")\n    print(1 + \"a\")\n"),
+    ];
+    let dir = temp_project("check", &files);
+    let run = |args: &[&str]| {
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(args).current_dir(&dir).output().unwrap();
+        (r.status.code(), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+    };
+    let fixed = "fixed.rus:4:5: fixed 'println' -> 'print'\n";
+    assert_eq!(run(&["check", "good.rus"]), (Some(0), String::new(), String::new()));
+    assert_eq!(run(&["check", "fixed.rus"]), (Some(0), String::new(), fixed.into()));
+    for bad in ["bad.rus", "fixed_bad.rus", "none.rus"] {
+        let r = run(&["check", bad]);
+        assert_eq!((r.0, r.1.as_str()), (Some(1), ""), "{bad}");
+        assert_eq!(r, run(&["build", bad]), "{bad}");
+    }
+    assert!(run(&["check", "bad.rus"]).2.starts_with("bad.rus:2:11: error: unknown name 'cuont'"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len(), "check wrote a file");
+    for args in [&["check"][..], &["check", "good.rus", "-o", "x"], &["check", "good.rus", "--", "a"], &["check", "good.rus", "--leak-check"], &["check", "good.rus", "bad.rus"]] {
+        let r = run(args);
+        assert!(r.0 == Some(2) && r.2.starts_with("usage: "), "{args:?}: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `x is y` of other languages means `==`: `is` must never become the operator `in`, only the `in` of a loop.
+#[test]
+fn is_does_not_become_in() {
+    let src = "use autofix\nfn main():\n    let x = [1]\n    if 1 is x: print(1)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert_eq!((code, err.as_str()), (1, "main.rus:4:10: error: expected `:`, found `is`\n"));
+    let src = "use autofix\nfn main():\n    for i in [1]: print(i is 1)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert!(code == 1 && !err.contains("fixed"), "{err}");
+    let src = "use autofix\nfn main():\n    for i is [1]:\n        if i im [1]: print(i)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert_eq!((code, err.as_str()), (0, "main.rus:3:11: fixed 'is' -> 'in'\nmain.rus:4:14: fixed 'im' -> 'in'\n"));
+}
+
+/// `to_str` is on every value now: methods that make something else must not become it.
+#[test]
+fn other_conversions_do_not_become_to_str() {
+    for m in ["to_set", "to_seq", "to_arr", "to_iter", "to_a"] {
+        let src = format!("use autofix\nfn main():\n    print([1].{m}())\n");
+        let (code, err, _) = build_files("to_str", &[("main.rus", &src)]);
+        assert_eq!((code, err), (1, format!("main.rus:3:11: error: no method '{m}' on list[int] (did you mean 'to_str'?)\n")));
+    }
+    for m in ["to_s", "str", "to_srt", "tostr", "to_string", "toString", "to_strign"] {
+        let src = format!("use autofix\nfn main():\n    print([1].{m}())\n");
+        let (code, err, _) = build_files("to_str", &[("main.rus", &src)]);
+        assert_eq!((code, err), (0, format!("main.rus:3:15: fixed '{m}' -> 'to_str'\n")));
     }
 }

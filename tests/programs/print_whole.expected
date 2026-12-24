@@ -1,0 +1,36 @@
+[1, -2, 3]
+["a", "b\n\t\r\"\\", "żółw", ""]
+on its own: "\
+{"a": 1, "b": 2} {3: "x"} {1: [true, false]}
+[1.5, -0.0, 1e300, nan]
+Point(x: 1, y: 2)
+Nothing(unused: none) Nothing(unused: 4)
+Shape.Empty
+Shape.Circle(r: 2.0) Shape.Rect(a: Point(x: 1, y: 2), b: Point(x: 1, y: 2), label: "q\"q")
+[Shape.Empty, Shape.Circle(r: 0.5)]
+Mixed(name: "m", at: Point(x: 1, y: 2), tags: ["t"], more: {1: 0.5}, on: true, left: none, half: 0.5)
+[Mixed(name: "", at: Point(x: 1, y: 2), tags: [], more: {}, on: false, left: Point(x: 1, y: 2), half: 0.25)]
+[] {} [[], [1], []]
+text
+none none
+5 ["x", none, "none"] Point(x: 1, y: 2)
+4 error("odd \"7\"") ok error("too big")
+error("bad\nthing")
+[1, error("odd \"3\"")]
+p = Point(x: 1, y: 2), str, [Point(x: 1, y: 2), Point(x: 1, y: 2)]
+6 true 5 error("odd \"3\"")
+xs: ["a"]
+fn [fn] fn fn
+Node(v: 2, next: Node(v: 1, next: none))
+Node(v: 1, next: Node(v: 2, next: ...))
+[Node(v: 1, next: Node(v: 2, next: ...)), Node(v: 1, next: Node(v: 2, next: ...))]
+Tree(name: "root", parent: none, root: none, kids: [Tree(name: "l", parent: weak Tree, root: weak list[int], kids: []), Tree(name: "r", parent: weak Tree, root: weak list[int], kids: [])])
+[Tree(name: "l", parent: none, root: weak list[int], kids: []), Tree(name: "r", parent: weak Tree, root: weak list[int], kids: [])]
+Tree(name: "root", parent: none, root: none, kids: [Tree(name: "l", parent: none, root: weak list[int], kids: []), Tree(name: "r", parent: weak Tree, root: weak list[int], kids: [])])
+{2: "b", 3: "c", 4: "d"}
+{3: "c"}
+{3: "c", 1: "back"}
+{}
+{2: [2], 3: []}
+Json.Obj(fields: {"a": Json.Null, "b": Json.Arr(items: [Json.Num(n: 1), Json.Null, Json.Arr(items: [])])})
+[1] 2 [1, 9]

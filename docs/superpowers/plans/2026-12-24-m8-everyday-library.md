@@ -21,7 +21,7 @@ xs.sort_by(fn(a: P, b: P) -> bool: return a.age < b.age)
 min(a, b); max(a, b); abs(x)
 ```
 
-- **print:** all values are evaluated left to right, then joined with one space and written as one line (one lock in threaded programs). One value compiles as before. Lists, maps, structs, enums and optionals are still an error (`cannot print list[int]`): a safe version needs a worklist, cycle detection and a text format of its own, so it is not cheap.
+- **print:** all values are evaluated left to right, then joined with one space and written as one line (one lock in threaded programs). One value compiles as before. Lists, maps, structs, enums and optionals are still an error (`cannot print list[int]`): a safe version needs a worklist, cycle detection and a text format of its own, so it is not cheap. (Done after the milestone: `print` and `to_str` take every value, see README "Everyday library" and `src/show.rs`.)
 - **str comparison:** `<`, `<=`, `>`, `>=` compare bytes (unsigned); for UTF-8 that is code point order (`"Z" < "a" < "ą"`). A str is smaller than a longer one that starts with it.
 - **upper/lower:** ASCII and every letter of U+00C0–U+017F (Latin-1 and Latin Extended-A: Polish, Czech, Slovak, Hungarian, German umlauts, French, Spanish, Nordic, Baltic, ...) whose upper and lower forms map one-to-one inside U+0000–U+017F. Unchanged: `ß` (would be two letters), `ı`, `İ`, `ŉ`, `ſ`, `ĸ`, `µ`, other scripts, and bytes that are not valid UTF-8. The length in bytes never changes. The tables come from Rust's Unicode data.
 - **trim:** takes spaces, `\t`, `\n`, `\r`, vertical tab and form feed off both ends; nothing else (no non-breaking space).

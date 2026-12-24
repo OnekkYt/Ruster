@@ -21,7 +21,7 @@ fn main():
 ```
 
 `main.rs::real_main` reads the arguments and calls `main.rs::front` (everything that can fail with a compile error), then `lower.rs::lower`, then `codegen.rs::compile_image`, and
-writes the bytes. It runs on a thread with a 512 MiB stack, because the parser, checker and lowering recurse once per nesting level.
+writes the bytes (`ruster check` stops after `front`). It runs on a thread with a 512 MiB stack, because the parser, checker and lowering recurse once per nesting level.
 
 **Lexer**, `lexer.rs::lex_with`: `&str` to `Vec<Token>`; `lexer.rs::Token` is `{ tok, line, col }`, counted in characters from 1. Line 2 of the program becomes
 
@@ -175,6 +175,10 @@ Assignments: evaluate the new value first, swap it in, release the old value las
 **before** the right side runs and holds it (`lower.rs::compound`).
 
 Captured variables live in boxes (`lower.rs::declare`). Always go through `read_var`, `read_box` and `store`; a slot in `Cx::boxes` holds the box, not the value. A loop variable gets a new box per iteration.
+
+**Helpers per type.** `copy`, `print`/`to_str` and `==` need code for each type: `copy#T`, `text#T` and `show#T`, `eq#T`, `has#T`. They are IR functions generated on first use, remembered in `Out::made`, by `lower.rs::copy_fn`, `show.rs::text_fn`, `equal.rs::equal` and
+`equal.rs::has_fn`. None recurses over the data: each keeps a worklist or a stack of frames in a list (rule 2); the head comments of `show.rs` and `equal.rs` describe theirs. Arguments are borrowed. A new kind of type needs an arm in each of them, and in
+`types.rs::type_name`, `resolve`, `incomparable`, `check_sendable` and `Type::is_ref`.
 
 Leaving a scope early (`return`, `break`, `continue`, `try`) calls `lower.rs::release_scopes` and then continues in `lower.rs::dead_block`. A vreg you own that is neither in a scope nor held is invisible to it.
 
@@ -338,7 +342,8 @@ As done for `a implies b` on `bool`, one level below `or`:
 2. `ast.rs::BinOp`.
 3. `parser.rs`: a function for its level, called from `parser.rs::expr`; copy `parser.rs::or`, which uses `parser.rs::bin` so nesting is counted.
 4. `cargo build` now lists matches without that variant: `types.rs::expr` and `lower.rs::expr_unwrapped`. It does not list those with a `_` arm: the verbs ("combine", "compare") in `types.rs::expr` and `lower.rs::arith`.
-5. Lower it. `and`/`or` show how the right side runs only when needed.
+5. Lower it. `and`/`or` show how the right side runs only when needed; `in` (`lower.rs::contains`) shows operands that are refs.
+6. A new keyword also needs a word in `tools/vscode/syntaxes/ruster.tmLanguage.json`, and so does a new built-in function or type.
 
 A new **statement or expression kind** has to be handled in every walk over the AST: `parser.rs::stmt` or `primary`, `types.rs::stmt` or `expr`, the `Apply` walk in `types.rs`, `types.rs::terminates` and `types.rs::breaks`, the `Q` walk in `modules.rs`, and in `lower.rs`: `expr_threads` or
 `stmt_threads`, the `Scan` walk (free names of closures: forget a binding here and closures capture wrongly), `stmt` or `expr_unwrapped`. The compiler finds these, except `terminates` and `breaks`. If the new thing can be written with existing AST nodes, let the parser build those.
