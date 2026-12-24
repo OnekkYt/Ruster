@@ -1175,7 +1175,7 @@ pub(crate) fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
     v
 }
 
-fn fcmp(f: &mut FnBuilder, c: FCond, a: V, b: V) -> V {
+pub(crate) fn fcmp(f: &mut FnBuilder, c: FCond, a: V, b: V) -> V {
     let v = f.vreg();
     f.push(FCmp(c, v, a, b));
     v
@@ -1508,7 +1508,7 @@ pub(crate) fn panic_if(f: &mut FnBuilder, bad: V, msg: &str, line: V) {
 }
 
 /// Address of element i of list l, panicking at `line` unless 0 <= i < len.
-fn elem_addr(f: &mut FnBuilder, l: V, i: V, line: V) -> V {
+pub(crate) fn elem_addr(f: &mut FnBuilder, l: V, i: V, line: V) -> V {
     let (zero, len) = (k(f, 0), load(f, l, 16));
     let (neg, past) = (cmp(f, Cond::L, i, zero), cmp(f, Cond::Ge, i, len));
     let bad = bin(f, BinOp::Or, neg, past);

@@ -1,0 +1,4 @@
+# panic: :4: index out of bounds
+fn main():
+    let xs = ["a" + "b"]
+    xs.insert(2, "c" + "d")

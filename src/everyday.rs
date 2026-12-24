@@ -1,6 +1,6 @@
 //! Runtime of the everyday `str` and `list` methods: changing case, trimming, replacing, comparing, text to float, sorting.
-use crate::ir::{BinOp, BlockId, FOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{bin, call, cmp, count_loop, data, k, load, lp, panic_if, pow10, ret_int_opt, str_new};
+use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
+use crate::runtime::{bin, call, cmp, count_loop, data, elem_addr, elem_at, fcmp, k, load, lp, panic_if, pow10, ret_int_opt, str_new};
 use crate::x86::Cond;
 
 /// Letters of U+0000..U+017F as `rt_str_upper` / `rt_str_lower` map them, one u32 each; a letter whose other form is
@@ -560,12 +560,190 @@ fn rt_float_nearest() -> Func {
     f.finish()
 }
 
+// ---- lists ----
+
+/// rt_list_insert(l, i, v, line): v moves in before element i, or at the end if i = len.
+fn rt_list_insert() -> Func {
+    let mut f = FnBuilder::new("rt_list_insert", 4);
+    let (l, i, v, line) = (f.param(0), f.param(1), f.param(2), f.param(3));
+    let (len, zero) = (load(&mut f, l, 16), k(&mut f, 0));
+    let (low, high) = (cmp(&mut f, Cond::L, i, zero), cmp(&mut f, Cond::G, i, len));
+    let bad = bin(&mut f, BinOp::Or, low, high);
+    panic_if(&mut f, bad, "msg_bounds", line);
+    f.push(Call(None, "rt_list_push".into(), vec![l, v])); // makes room
+    let (p, moved) = (elem_at(&mut f, l, len), bin(&mut f, BinOp::Sub, len, i));
+    count_loop(&mut f, moved, 1, |f, _| { // from the end back
+        let (e, eight) = (load(f, p, -8), k(f, 8));
+        f.push(Store(p, 0, e));
+        f.push(Bin(BinOp::Sub, p, p, eight));
+    });
+    f.push(Store(p, 0, v));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_list_remove(l, i, line) -> element i, owned by the caller; the later ones move down.
+fn rt_list_remove() -> Func {
+    let mut f = FnBuilder::new("rt_list_remove", 3);
+    let (l, i, line) = (f.param(0), f.param(1), f.param(2));
+    let p = elem_addr(&mut f, l, i, line);
+    let (v, len, one) = (load(&mut f, p, 0), load(&mut f, l, 16), k(&mut f, 1));
+    let last = bin(&mut f, BinOp::Sub, len, one);
+    let moved = bin(&mut f, BinOp::Sub, last, i);
+    count_loop(&mut f, moved, 1, |f, _| {
+        let (e, eight) = (load(f, p, 8), k(f, 8));
+        f.push(Store(p, 0, e));
+        f.push(Bin(BinOp::Add, p, p, eight));
+    });
+    f.push(Store(l, 16, last));
+    f.push(Ret(Some(v)));
+    f.finish()
+}
+
+fn rt_list_reverse() -> Func {
+    let mut f = FnBuilder::new("rt_list_reverse", 1);
+    let l = f.param(0);
+    let (len, one) = (load(&mut f, l, 16), k(&mut f, 1));
+    let (half, last) = (bin(&mut f, BinOp::Shr, len, one), bin(&mut f, BinOp::Sub, len, one));
+    count_loop(&mut f, half, 1, |f, i| {
+        let j = bin(f, BinOp::Sub, last, i);
+        let (p, q) = (elem_at(f, l, i), elem_at(f, l, j));
+        let (x, y) = (load(f, p, 0), load(f, q, 0));
+        f.push(Store(p, 0, y));
+        f.push(Store(q, 0, x));
+    });
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// `name(f, a, b)` -> whether element a belongs before b (both borrowed), as `rt_list_sort` asks it; `f` is the closure
+/// of sort_by.
+fn before(name: &str, body: impl FnOnce(&mut FnBuilder, V, V, V) -> V) -> Func {
+    let mut f = FnBuilder::new(name, 3);
+    let (clo, a, b) = (f.param(0), f.param(1), f.param(2));
+    let r = body(&mut f, clo, a, b);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+fn before_fns() -> [Func; 5] {
+    let ask = |refs: bool| move |f: &mut FnBuilder, clo: V, a: V, b: V| {
+        if refs { // the closure releases its arguments
+            for v in [a, b] { f.push(Call(None, "rt_inc".into(), vec![v])); }
+        }
+        let (code, r) = (load(f, clo, 16), f.vreg());
+        f.push(CallInd(Some(r), code, vec![clo, a, b]));
+        r
+    };
+    [
+        before("rt_before_int", |f, _, a, b| cmp(f, Cond::L, a, b)),
+        before("rt_before_str", |f, _, a, b| {
+            let (d, zero) = (call(f, "rt_str_cmp", vec![a, b]), k(f, 0));
+            cmp(f, Cond::L, d, zero)
+        }),
+        // NaNs after everything else
+        before("rt_before_float", |f, _, a, b| {
+            let (less, a_num, b_nan) = (fcmp(f, FCond::Lt, a, b), fcmp(f, FCond::Eq, a, a), fcmp(f, FCond::Ne, b, b));
+            let last = bin(f, BinOp::And, a_num, b_nan);
+            bin(f, BinOp::Or, less, last)
+        }),
+        before("rt_before_by", ask(false)),
+        before("rt_before_by_refs", ask(true)),
+    ]
+}
+
+/// rt_list_sort(l, before, f): stable merge sort, bottom up. It sorts a copy, since `before` may run user code that
+/// changes l; at the end the copy's buffer becomes l's, and what l holds by then is released.
+fn rt_list_sort() -> Func {
+    let mut f = FnBuilder::new("rt_list_sort", 3);
+    let (l, before, clo) = (f.param(0), f.param(1), f.param(2));
+    let (zero, one, eight, three) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 8), k(&mut f, 3));
+    let len = load(&mut f, l, 16);
+    let own = call(&mut f, "rt_list_slice", vec![l, zero, len, zero]);
+    let (cap, src) = (load(&mut f, own, 24), load(&mut f, own, 32));
+    let size = bin(&mut f, BinOp::Shl, cap, three);
+    let dst = call(&mut f, "rt_mem_alloc", vec![size]);
+    // Byte offsets: runs of `w` bytes are sorted; [lo, mid) and [mid, hi) of src are merged into dst.
+    let (n, w) = (bin(&mut f, BinOp::Shl, len, three), k(&mut f, 8));
+    let (lo, mid, hi, i, j, o) = (f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg(), f.vreg());
+    let (x, y, right) = (f.vreg(), f.vreg(), f.vreg());
+    let (pass, runs, run, merge, next, left, both, take_l, take_r, merged, swap, done) = (
+        f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(),
+    );
+    f.push(Jump(pass));
+    f.switch_to(pass);
+    f.push(Copy(lo, zero));
+    let more = cmp(&mut f, Cond::L, w, n);
+    f.push(Branch(more, runs, done));
+    f.switch_to(runs);
+    let more = cmp(&mut f, Cond::L, lo, n);
+    f.push(Branch(more, run, swap));
+    f.switch_to(run);
+    for (to, from) in [(mid, lo), (hi, mid)] { // to = min(from + w, n)
+        let (cut, go) = (f.block(), f.block());
+        f.push(Bin(BinOp::Add, to, from, w));
+        let past = cmp(&mut f, Cond::G, to, n);
+        f.push(Branch(past, cut, go));
+        f.switch_to(cut);
+        f.push(Copy(to, n));
+        f.push(Jump(go));
+        f.switch_to(go);
+    }
+    for (to, from) in [(i, lo), (j, mid), (o, lo)] { f.push(Copy(to, from)); }
+    f.push(Jump(merge));
+    f.switch_to(merge);
+    let more = cmp(&mut f, Cond::L, o, hi);
+    f.push(Branch(more, next, merged));
+    f.switch_to(next);
+    let more = cmp(&mut f, Cond::L, i, mid);
+    let (px, py) = (bin(&mut f, BinOp::Add, src, i), bin(&mut f, BinOp::Add, src, j));
+    f.push(Branch(more, left, take_r));
+    f.switch_to(left);
+    let more = cmp(&mut f, Cond::L, j, hi);
+    f.push(Branch(more, both, take_l));
+    f.switch_to(both);
+    f.push(Load(x, px, 0));
+    f.push(Load(y, py, 0));
+    f.push(CallInd(Some(right), before, vec![clo, y, x])); // only then: equal elements keep their order
+    f.push(Branch(right, take_r, take_l));
+    for (blk, p, at) in [(take_l, px, i), (take_r, py, j)] {
+        f.switch_to(blk);
+        let (v, to) = (load(&mut f, p, 0), bin(&mut f, BinOp::Add, dst, o));
+        f.push(Store(to, 0, v));
+        f.push(Bin(BinOp::Add, at, at, eight));
+        f.push(Bin(BinOp::Add, o, o, eight));
+        f.push(Jump(merge));
+    }
+    f.switch_to(merged);
+    f.push(Copy(lo, hi));
+    f.push(Jump(runs));
+    f.switch_to(swap);
+    f.push(Copy(x, src));
+    f.push(Copy(src, dst));
+    f.push(Copy(dst, x));
+    f.push(Bin(BinOp::Shl, w, w, one));
+    f.push(Jump(pass));
+    f.switch_to(done);
+    f.push(Store(own, 32, src));
+    f.push(Call(None, "rt_mem_free".into(), vec![dst]));
+    for off in [16, 24, 32] {
+        let (a, b) = (load(&mut f, l, off), load(&mut f, own, off));
+        f.push(Store(l, off, b));
+        f.push(Store(own, off, a));
+    }
+    f.push(Call(None, "rt_dec".into(), vec![own]));
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// Called by `lower` rather than `add_runtime`: these functions need `add_rodata`.
 pub fn add_everyday_runtime(m: &mut Module) {
     m.funcs.extend([
         str_case("rt_str_upper", "case_upper"), str_case("rt_str_lower", "case_lower"), rt_str_trim(), rt_str_replace(),
         rt_str_has_at(), rt_str_cmp(), rt_str_byte(), rt_str_to_float(), rt_float_nearest(), rt_dec_double(), rt_dec_halve(), rt_dec_whole(),
+        rt_list_insert(), rt_list_remove(), rt_list_reverse(), rt_list_sort(),
     ]);
+    m.funcs.extend(before_fns());
 }
 
 /// Add the tables and texts of the functions above that the program kept, so that others stay as small as they were.

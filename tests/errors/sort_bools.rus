@@ -1,0 +1,4 @@
+# error: 4:5: error: cannot sort list[bool] (use sort_by)
+fn main():
+    let xs = [true]
+    xs.sort()

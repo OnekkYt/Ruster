@@ -1818,6 +1818,33 @@ impl<'a> Cx<'a> {
                         self.push(Call(None, "rt_list_push".into(), vec![l, vs[1]])); // the element moves in
                         None
                     }
+                    "remove" => {
+                        let line = self.loc(e.line);
+                        Some(self.call("rt_list_remove", vec![l, vs[1], line])) // like pop
+                    }
+                    "insert" => {
+                        let line = self.loc(e.line);
+                        self.push(Call(None, "rt_list_insert".into(), vec![l, vs[1], vs[2], line])); // like push
+                        None
+                    }
+                    "reverse" => {
+                        self.push(Call(None, "rt_list_reverse".into(), vec![l]));
+                        None
+                    }
+                    "sort" | "sort_by" => {
+                        let Type::List(et) = ty(recv) else { unreachable!() };
+                        let before = match *et {
+                            _ if name == "sort_by" => if et.is_ref() { "rt_before_by_refs" } else { "rt_before_by" },
+                            Type::Str => "rt_before_str",
+                            Type::Float => "rt_before_float",
+                            _ => "rt_before_int",
+                        };
+                        let (code, f) = (self.f.vreg(), if name == "sort_by" { vs[1] } else { self.konst(0) });
+                        self.push(AddrFunc(code, before.into()));
+                        self.push(Call(None, "rt_list_sort".into(), vec![l, code, f]));
+                        if name == "sort_by" { self.dec(f); }
+                        None
+                    }
                     _ => unreachable!("checker rejects other list methods"),
                 };
                 self.dec(l);

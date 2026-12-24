@@ -1,0 +1,4 @@
+# error: expected int, found str
+fn main():
+    let xs = ["a"]
+    xs.remove("a")

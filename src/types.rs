@@ -462,7 +462,8 @@ pub fn resolve<'t>(prog: &Program, t: &'t TypeExpr) -> Result<Type, (String, Opt
 fn methods(t: &Type) -> Vec<&'static str> {
     match t {
         Type::List(e) => {
-            let mut v = vec!["len", "pop", "push", "slice"];
+            let mut v = vec!["len", "pop", "push", "slice", "insert", "remove", "reverse", "sort_by"];
+            if matches!(**e, Type::Int | Type::Float | Type::Str) { v.push("sort"); }
             if matches!(**e, Type::Int | Type::Bool | Type::Float | Type::Str) { v.push("contains"); }
             if **e == Type::Str { v.push("join"); }
             v
@@ -1281,6 +1282,15 @@ impl<'a> C<'a> {
                     (Type::Str, "split") => { self.args(&[Type::Str], args, l, c)?; Type::List(Box::new(Type::Str)) }
                     (Type::List(t), "join") if **t == Type::Str => { self.args(&[Type::Str], args, l, c)?; Type::Str }
                     (Type::List(_), "join") => return err(l, c, "join needs list[str]"),
+                    (Type::List(_), "reverse") => { self.args(&[], args, l, c)?; Type::Void }
+                    (Type::List(t), "insert") => { self.args(&[Type::Int, (**t).clone()], args, l, c)?; Type::Void }
+                    (Type::List(t), "remove") => { self.args(&[Type::Int], args, l, c)?; (**t).clone() }
+                    (Type::List(t), "sort") if matches!(**t, Type::Int | Type::Float | Type::Str) => { self.args(&[], args, l, c)?; Type::Void }
+                    (Type::List(_), "sort") => return err(l, c, format!("cannot sort {} (use sort_by)", self.show(&tr))),
+                    (Type::List(t), "sort_by") => {
+                        self.args(&[Type::Fn(vec![(**t).clone(), (**t).clone()], Box::new(Type::Bool))], args, l, c)?;
+                        Type::Void
+                    }
                     (Type::List(_), "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; tr.clone() }
                     (Type::List(t), "contains") if matches!(**t, Type::Int | Type::Bool | Type::Float | Type::Str) => {
                         self.args(&[(**t).clone()], args, l, c)?;
@@ -1366,7 +1376,7 @@ mod tests {
         let prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![vec![]] };
         let types = [
             Type::Int, Type::Float, Type::Bool, Type::Str, Type::Error, Type::Thread, Type::Channel(b(Type::Int)),
-            Type::List(b(Type::Int)), Type::List(b(Type::Str)), Type::List(b(Type::Error)), Type::Option(b(Type::Int)), Type::Result(b(Type::Int)),
+            Type::List(b(Type::Int)), Type::List(b(Type::Float)), Type::List(b(Type::Str)), Type::List(b(Type::Error)), Type::Option(b(Type::Int)), Type::Result(b(Type::Int)),
             Type::Map(b(Type::Str), b(Type::Int)), Type::Map(b(Type::Str), b(Type::Option(b(Type::Int)))),
             Type::Ui(UiKind::Window), Type::Ui(UiKind::TextBox), Type::Ui(UiKind::Button), Type::Ui(UiKind::Canvas),
         ];
