@@ -131,7 +131,7 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 | `channel[T]` | `channel()` (type from context) | `send(v: T)`, `recv() -> T?`, `try_recv() -> T?`, `close()` |
 | `thread` | `spawn(fn(): ...)` or `spawn(top_fn)` | `join()` |
 
-- Values sent over a channel or captured by `spawn` are deep-copied automatically (mortal heap strings are cloned, internal weak cycles stay connected, and weak fields pointing outside the copied graph become `none`). Channels themselves share one synchronized queue across threads via atomic reference counts.
+- Values sent over a channel or captured by `spawn` are deep-copied automatically (mortal heap strings are cloned, internal weak cycles stay connected, and weak fields pointing outside the copied graph become `none`, except to an enum value without a payload, which every thread shares). Channels themselves share one synchronized queue across threads via atomic reference counts.
 - `channel[T]` cannot hold `T?` or `T!` directly (wrap them in a struct or enum), and cannot contain `ui.*`, `fn(...)`, or `thread`.
 - `spawn` closures cannot capture outer `var` variables or values containing `ui.*`, `fn(...)`, or `thread`.
 - `t.join()` waits for thread `t` to finish (a second `join()` is a no-op). Dropping a `thread` handle detaches it without blocking, and returning from `main` waits for all spawned threads before exiting and running `--leak-check`.
@@ -142,6 +142,8 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 
 - Calls work only on names: `fs[1]()` and `b.on_click(3)` are not supported; put the function in a local first (`let f = fs[1]` then `f()`).
 - A closure argument that spans several lines needs the call's closing `)` on its own line.
+- A thread waiting in `recv()` on a channel that nobody closes keeps the program alive after `main` returns, so close your channels.
+- A finished thread keeps its resources (such as its stack) while you hold its handle without calling `join()`; join it or let go of the handle.
 
 ## Measured (hello world)
 

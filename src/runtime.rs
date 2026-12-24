@@ -47,7 +47,7 @@ pub(crate) fn call(f: &mut FnBuilder, name: &str, args: Vec<V>) -> V {
 }
 
 pub(crate) const ATOMIC_OBJ: i64 = -2;
-pub(crate) const TLS_PAGE: i64 = 4096;
+pub(crate) const TLS_PAGE: i64 = 8192;
 pub(crate) const TLS_SELF: i32 = 0;
 pub(crate) const TLS_IS_MAIN: i32 = 8;
 pub(crate) const TLS_POOL_NEXT: i32 = 16;
@@ -62,6 +62,10 @@ pub(crate) const TLS_SIGALT: i32 = 80;
 pub(crate) const TLS_NUMBUF: i32 = 104;
 pub(crate) const TLS_FLTBUF: i32 = 144;
 pub(crate) const TLS_FREE_LISTS: i32 = 208;
+/// From a thread's free list slot to the same size's spare list and to the byte count of the free list.
+const SPARE: i32 = 8 * (SMALL_MAX as i32 / 16 + 1);
+const FREE_BYTES: i32 = 2 * SPARE;
+const _: () = assert!((TLS_FREE_LISTS + 3 * SPARE) as i64 <= TLS_PAGE);
 
 pub(crate) fn rt_slot(f: &mut FnBuilder, threaded: bool, sym: &str, tls_off: i32) -> V {
     if !threaded {
@@ -277,8 +281,14 @@ fn rt_panic(gui: bool, threaded: bool) -> Func {
 // Blocks: [b] = block size (a multiple of 16), user memory p = b + 8. Sizes <= SMALL_MAX come from
 // per-size free lists (`free_lists` + size/2, linked through [b]) refilled from 64 KiB chunks;
 // bigger blocks are their own mmap, rounded to pages.
+// With threads, the free lists are per thread, and a block may be freed on another thread than the one that
+// allocated it. So a free list that reaches CACHE bytes becomes the thread's spare list, and the spare it replaces goes
+// as a whole to `shared_lists` (+ size/2; lists linked through the last word of their first block, which keeps the
+// freed mark at [b + 8]), where any thread that runs dry takes it. Two lists per size mean at least CACHE bytes of
+// frees or allocations between two uses of `heap_lock`. A finished thread's lists stay in its pooled ThreadState.
 const SMALL_MAX: i64 = 4096;
 const CHUNK: i64 = 65536;
+const CACHE: i64 = 16384;
 /// Written into the rc of a freed object: no live count (> 0) or immortal mark (-1) can equal it.
 const FREED: i64 = i64::MIN;
 /// The rc of an object whose strong count reached 0 while weak references remain: dropped, memory kept
@@ -370,12 +380,32 @@ fn rt_mem_alloc(leak_check: bool, threaded: bool) -> Func {
     let off = bin(&mut f, BinOp::Shr, size, one);
     let slot = bin(&mut f, BinOp::Add, lists, off);
     let head = load(&mut f, slot, 0);
-    f.push(Branch(head, reuse, fresh));
+    if threaded {
+        let (dry, take) = (f.block(), f.block());
+        f.push(Branch(head, reuse, dry));
+        // Unlocked look at the shared list (one aligned word): rt_mem_take looks again under the lock.
+        f.switch_to(dry);
+        let sh = data(&mut f, "shared_lists");
+        let shared = bin(&mut f, BinOp::Add, sh, off);
+        let (spare, any) = (load(&mut f, slot, SPARE), load(&mut f, shared, 0));
+        let any = bin(&mut f, BinOp::Or, spare, any);
+        f.push(Branch(any, take, fresh));
+        f.switch_to(take);
+        f.push(Call(Some(head), "rt_mem_take".into(), vec![slot, shared, size]));
+        f.push(Branch(head, reuse, fresh));
+    } else {
+        f.push(Branch(head, reuse, fresh));
+    }
 
     // Reused memory is dirty: zero it (size - 8 >= 8 bytes, a multiple of 8).
     f.switch_to(reuse);
     let next = load(&mut f, head, 0);
     f.push(Store(slot, 0, next));
+    if threaded {
+        let held = load(&mut f, slot, FREE_BYTES);
+        let held = bin(&mut f, BinOp::Sub, held, size);
+        f.push(Store(slot, FREE_BYTES, held));
+    }
     f.push(Store(head, 0, size));
     let (p, q, z) = (bin(&mut f, BinOp::Add, head, eight), f.vreg(), k(&mut f, 0));
     let end = bin(&mut f, BinOp::Add, head, size);
@@ -436,7 +466,76 @@ fn rt_mem_free(leak_check: bool, threaded: bool) -> Func {
     let head = load(&mut f, slot, 0);
     f.push(Store(b, 0, head));
     f.push(Store(slot, 0, b));
+    if threaded {
+        let (held, cache) = (load(&mut f, slot, FREE_BYTES), k(&mut f, CACHE));
+        let held = bin(&mut f, BinOp::Add, held, size);
+        f.push(Store(slot, FREE_BYTES, held));
+        let (give, done) = (f.block(), f.block());
+        let full = cmp(&mut f, Cond::Ge, held, cache);
+        f.push(Branch(full, give, done));
+        f.switch_to(give);
+        let sh = data(&mut f, "shared_lists");
+        let shared = bin(&mut f, BinOp::Add, sh, off);
+        f.push(Call(None, "rt_mem_give".into(), vec![slot, shared, size]));
+        f.push(Jump(done));
+        f.switch_to(done);
+    }
     f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_mem_give(slot, shared, size): the full free list becomes the spare list; the old spare goes to the shared lists.
+fn rt_mem_give() -> Func {
+    let mut f = FnBuilder::new("rt_mem_give", 3);
+    let (slot, shared, size) = (f.param(0), f.param(1), f.param(2));
+    let (full, old, zero, eight) = (load(&mut f, slot, 0), load(&mut f, slot, SPARE), k(&mut f, 0), k(&mut f, 8));
+    f.push(Store(slot, SPARE, full));
+    f.push(Store(slot, 0, zero));
+    f.push(Store(slot, FREE_BYTES, zero));
+    let (share, done) = (f.block(), f.block());
+    f.push(Branch(old, share, done));
+    f.switch_to(share);
+    let (lk, end) = (data(&mut f, "heap_lock"), bin(&mut f, BinOp::Add, old, size));
+    let link = bin(&mut f, BinOp::Sub, end, eight);
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    let next = load(&mut f, shared, 0);
+    f.push(Store(link, 0, next));
+    f.push(Store(shared, 0, old));
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Jump(done));
+    f.switch_to(done);
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_mem_take(slot, shared, size) -> head of the free list, refilled from the spare or else a shared list; 0 if none.
+fn rt_mem_take() -> Func {
+    let mut f = FnBuilder::new("rt_mem_take", 3);
+    let (slot, shared, size) = (f.param(0), f.param(1), f.param(2));
+    let (list, zero, eight, cache) = (load(&mut f, slot, SPARE), k(&mut f, 0), k(&mut f, 8), k(&mut f, CACHE));
+    let (look, pop, unlock, got, none) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Store(slot, SPARE, zero));
+    f.push(Branch(list, got, look));
+    f.switch_to(look);
+    let lk = data(&mut f, "heap_lock");
+    f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+    f.push(Load(list, shared, 0));
+    f.push(Branch(list, pop, unlock));
+    f.switch_to(pop);
+    let end = bin(&mut f, BinOp::Add, list, size);
+    let link = bin(&mut f, BinOp::Sub, end, eight);
+    let next = load(&mut f, link, 0);
+    f.push(Store(shared, 0, next));
+    f.push(Jump(unlock));
+    f.switch_to(unlock);
+    f.push(Call(None, "os_mutex_unlock".into(), vec![lk]));
+    f.push(Branch(list, got, none));
+    f.switch_to(got);
+    f.push(Store(slot, 0, list));
+    f.push(Store(slot, FREE_BYTES, cache)); // every spare and shared list was full
+    f.push(Ret(Some(list)));
+    f.switch_to(none);
+    f.push(Ret(Some(zero)));
     f.finish()
 }
 
@@ -1989,7 +2088,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
         rt_put_digits(), rt_put_zeros(), rt_float_to_str(threaded), rt_print_float(),
     ]);
     if threaded {
-        m.funcs.extend([rt_panic_enter(), rt_tls_acquire(), rt_thread_inc_active(), rt_thread_finish(), rt_threads_wait_all()]);
+        m.funcs.extend([rt_mem_give(), rt_mem_take(), rt_panic_enter(), rt_tls_acquire(), rt_thread_inc_active(), rt_thread_finish(), rt_threads_wait_all()]);
         crate::thread::add_thread_runtime(m);
     }
     crate::map::add_map_runtime(m);
@@ -2034,8 +2133,9 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
             m.data.push(("sigaction_buf".into(), 32));
         }
         m.data.push(("live_objects".into(), 8));
+        m.data.push(("shared_lists".into(), SPARE as u64));
         for n in [
-            "io_stdout_lock", "io_stdin_lock", "panic_lock",
+            "io_stdout_lock", "io_stdin_lock", "panic_lock", "heap_lock",
             "thread_lock", "active_threads", "active_cond", "thread_state_pool",
         ] {
             m.data.push((n.into(), 8));
