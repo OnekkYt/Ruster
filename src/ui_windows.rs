@@ -6,10 +6,11 @@
 //! control that gets the keyboard when the window is activated (0 for none), first the first text field; ON_KEY
 //! handler; ON_CLOSE handler, CLOSING: 1 while that runs; CALLS: list of the handlers of menu items and timers (owned);
 //! MENU_BAR; and the fields of a column.
-//! Widget object (drop fn `ui_widget_drop`): HWND (0 for a box or menu), CLOSED (set with the window's), up to three
-//! handler closures (owned, 0 for none): click/change/select/draw, enter/open/canvas click, drag; and what the layout
+//! Widget object (drop fn `ui_widget_drop`): HWND (0 for a box or menu), CLOSED (set with the window's), up to four
+//! handler closures (owned, 0 for none): click/change/select/draw, enter/open/canvas click, drag, release; and what the layout
 //! needs (see `ui_layout`). A canvas also has DC, the device context while on_draw runs (else 0), its PEN and BRUSH
-//! (both made by the paint or color(), deleted when replaced and when the paint ends), and COLOR, its COLORREF.
+//! (both made by the paint or color(), deleted when replaced and when the paint ends), COLOR, its COLORREF, THICK, the pen's
+//! width in pixels, and TEXT_FONT, made by text_size() (0: the window's) and deleted like the pen.
 //! A timer object only has TIMER_ID.
 //! PARENT does not own the parent and is only used while the window is open, so window and widgets can outlive each
 //! other. The window -> widget -> closure -> window cycle is broken on WM_NCDESTROY, which releases every closure. The
@@ -52,6 +53,7 @@ const CLOSING: i32 = 144;
 const HANDLER: i32 = 32;
 const HANDLER2: i32 = 40;
 const HANDLER3: i32 = 48;
+const HANDLERS: [i32; 4] = [HANDLER, HANDLER2, HANDLER3, HANDLER4];
 const PARENT: i32 = 64; // the box or window it is in
 const FLEX_W: i32 = 80; // 1: shares the free width of a row
 const FLEX_H: i32 = 88; // 1: shares the free height of a column
@@ -77,10 +79,13 @@ const PEN: i32 = 160;
 const BRUSH: i32 = 168;
 const COLOR: i32 = 176;
 const POINT: i32 = 184; // the last mouse position it was told
+const TEXT_FONT: i32 = 192;
+const THICK: i32 = 200;
 const SEL: i32 = 152; // list box and drop-down: the selection the program knows
 const QUIET: i32 = 152; // edits: 1 while set_text runs
 const OWN_W: i32 = 240; // set_width in pixels, 0: none; its width in a row then
-const WIDGET_SIZE: i64 = 248;
+const HANDLER4: i32 = 248;
+const WIDGET_SIZE: i64 = 256;
 /// --leak-check: this many paints in a row that leave GDI objects behind are a leak (see `ui_canvas_proc`).
 const GDI_GROWN: i64 = 40;
 const NO_SELECTION: i64 = 0xffff_ffff;
@@ -116,6 +121,7 @@ const PAINTSTRUCT_SIZE: i64 = 72;
 /// NONCLIENTMETRICSW (for the system message font): its size and lfMessageFont's offset.
 const NCM_SIZE: i64 = 504;
 const NCM_MESSAGE_FONT: i32 = 408;
+const LOGFONT_SIZE: i64 = 92; // lfHeight at 0
 
 const GWLP_USERDATA: i64 = -21;
 const WS_OVERLAPPEDWINDOW: i64 = 0x00cf_0000;
@@ -682,7 +688,7 @@ fn clamp0(f: &mut FnBuilder, v: V) -> V {
 fn ui_widget_drop() -> Func {
     let mut f = FnBuilder::new("ui_widget_drop", 1);
     let w = f.param(0);
-    for off in [HANDLER, HANDLER2, HANDLER3] {
+    for off in HANDLERS {
         let cb = load(&mut f, w, off);
         f.push(Call(None, "rt_dec".into(), vec![cb]));
     }
@@ -844,6 +850,16 @@ fn to_px(f: &mut FnBuilder, cv: V, vs: &[V]) -> Vec<V> {
     vs.iter().map(|&v| call(f, "ui_scale", vec![v, dpi, c96])).collect()
 }
 
+/// v device pixels (not negative) in canvas units, rounded up.
+fn units_up(f: &mut FnBuilder, cv: V, v: V) -> V {
+    let (dpi, c96, one, units) = (call(f, "ui_canvas_dpi", vec![cv]), k(f, 96), k(f, 1), f.vreg());
+    let up = bin(f, BinOp::Sub, dpi, one);
+    let v = bin(f, BinOp::Mul, v, c96);
+    let v = bin(f, BinOp::Add, v, up);
+    f.push(Div(units, v, dpi));
+    units
+}
+
 /// rt_ui_width / rt_ui_height(cv, loc) -> the canvas's client size in canvas units (96-DPI pixels). Rounded up: the layout
 /// gives a canvas the pixels of a whole number of units, which ui_scale truncated (223 units are 334 pixels at 150%).
 fn rt_ui_extent(name: &str, shift: i64) -> Func {
@@ -858,13 +874,7 @@ fn rt_ui_extent(name: &str, shift: i64) -> Func {
     let shift = k(&mut f, shift);
     let v = bin(&mut f, BinOp::Shr, right_bottom, shift);
     let v = dword(&mut f, v);
-    let (dpi, c96) = (call(&mut f, "ui_canvas_dpi", vec![cv]), k(&mut f, 96));
-    let one = k(&mut f, 1);
-    let up = bin(&mut f, BinOp::Sub, dpi, one);
-    let v = bin(&mut f, BinOp::Mul, v, c96);
-    let v = bin(&mut f, BinOp::Add, v, up);
-    let units = f.vreg();
-    f.push(Div(units, v, dpi));
+    let units = units_up(&mut f, cv, v);
     f.push(Ret(Some(units)));
     f.finish()
 }
@@ -893,13 +903,13 @@ fn clamp_byte(f: &mut FnBuilder, v: V) -> V {
     r
 }
 
-/// ui_set_color(cv, dc, colorref) -> the pen dc had: a new pen (solid, 1 px) and brush of that colour replace the
-/// canvas's ones; the pen is selected into dc before the old one is deleted.
+/// ui_set_color(cv, dc, colorref) -> the pen dc had: a new pen (solid, THICK pixels wide; CreatePen's wide ones have round
+/// ends and joins) and brush of that colour replace the canvas's ones; the pen is selected into dc before the old one is deleted.
 fn ui_set_color() -> Func {
     let mut f = FnBuilder::new("ui_set_color", 3);
     let (cv, dc, c) = (f.param(0), f.param(1), f.param(2));
-    let (solid, one) = (k(&mut f, 0), k(&mut f, 1)); // PS_SOLID
-    let pen = gdi(&mut f, "CreatePen", vec![solid, one, c]);
+    let (solid, thick) = (k(&mut f, 0), load(&mut f, cv, THICK)); // PS_SOLID
+    let pen = gdi(&mut f, "CreatePen", vec![solid, thick, c]);
     let brush = gdi(&mut f, "CreateSolidBrush", vec![c]);
     let had = gdi(&mut f, "SelectObject", vec![dc, pen]);
     for (off, new) in [(PEN, pen), (BRUSH, brush)] {
@@ -932,7 +942,84 @@ fn rt_ui_color() -> Func {
     f.finish()
 }
 
-// Drawing coordinates are canvas units (96-DPI pixels), scaled to device pixels at the GDI call; the pen stays 1 px.
+/// rt_ui_line_width(cv, units, loc): the pen for lines and outlines until the paint ends (1 px at its start).
+fn rt_ui_line_width() -> Func {
+    let mut f = FnBuilder::new("rt_ui_line_width", 3);
+    let (cv, units, loc) = (f.param(0), f.param(1), f.param(2));
+    let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let units = widgets::clamp(&mut f, units, 1, 1000);
+    let thick = to_px(&mut f, cv, &[units])[0];
+    f.push(Store(cv, THICK, thick));
+    let c = load(&mut f, cv, COLOR);
+    f.push(Call(None, "ui_set_color".into(), vec![cv, dc, c]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// ui_font(units) -> a new font (the caller deletes it): the window's, units (clamped to 1..=1000) high, without the
+/// space above accents and below (a negative lfHeight), like the size of a font in other programs.
+fn ui_font() -> Func {
+    let mut f = FnBuilder::new("ui_font", 1);
+    let units = f.param(0);
+    let units = widgets::clamp(&mut f, units, 1, 1000);
+    let (px, zero, size) = (call(&mut f, "ui_px", vec![units]), k(&mut f, 0), k(&mut f, LOGFONT_SIZE));
+    let (win, lf, height) = (data(&mut f, "ui_window"), call(&mut f, "rt_mem_alloc", vec![size]), bin(&mut f, BinOp::Sub, zero, px));
+    let win = load(&mut f, win, 0);
+    let font = load(&mut f, win, FONT);
+    f.push(CallImport(None, GDI32, "GetObjectW", vec![font, size, lf]));
+    f.push(Store32(lf, 0, height));
+    let new = gdi(&mut f, "CreateFontIndirectW", vec![lf]);
+    f.push(Call(None, "rt_mem_free".into(), vec![lf]));
+    f.push(Ret(Some(new)));
+    f.finish()
+}
+
+/// rt_ui_text_size(cv, units, loc): the font of text() and text_width() until the paint ends.
+fn rt_ui_text_size() -> Func {
+    let mut f = FnBuilder::new("rt_ui_text_size", 3);
+    let (cv, units, loc) = (f.param(0), f.param(1), f.param(2));
+    let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
+    let (font, old) = (call(&mut f, "ui_font", vec![units]), load(&mut f, cv, TEXT_FONT));
+    f.push(CallImport(None, GDI32, "SelectObject", vec![dc, font]));
+    f.push(CallImport(None, GDI32, "DeleteObject", vec![old])); // nothing for 0
+    f.push(Store(cv, TEXT_FONT, font));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_text_width(cv, s, loc) -> how far text() goes to the right: on the paint's device context while on_draw runs, else
+/// in the window's font.
+fn rt_ui_text_width() -> Func {
+    let mut f = FnBuilder::new("rt_ui_text_width", 3);
+    let (cv, s, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![cv, loc]));
+    let (zero, eight, painting) = (k(&mut f, 0), k(&mut f, 8), load(&mut f, cv, DC));
+    let (t, size, dc, n, cx) = (call(&mut f, "ui_wstr", vec![s, zero]), call(&mut f, "rt_mem_alloc", vec![eight]), f.vreg(), f.vreg(), f.vreg());
+    f.push(CallImport(Some(n), "kernel32.dll", "lstrlenW", vec![t]));
+    let (n, h, outside) = (dword(&mut f, n), load(&mut f, cv, HWND), cmp(&mut f, Cond::E, painting, zero));
+    f.push(Copy(dc, painting));
+    when(&mut f, outside, |f| {
+        f.push(CallImport(Some(dc), USER32, "GetDC", vec![h]));
+        let win = data(f, "ui_window");
+        let win = load(f, win, 0);
+        let font = load(f, win, FONT);
+        f.push(CallImport(None, GDI32, "SelectObject", vec![dc, font]));
+    });
+    f.push(CallImport(None, GDI32, "GetTextExtentPoint32W", vec![dc, t, n, size]));
+    f.push(Load32(cx, size, 0));
+    when(&mut f, outside, |f| {
+        let font = k(f, 13); // SYSTEM_FONT, the one it had
+        let font = gdi(f, "GetStockObject", vec![font]);
+        f.push(CallImport(None, GDI32, "SelectObject", vec![dc, font]));
+        f.push(CallImport(None, USER32, "ReleaseDC", vec![h, dc]));
+    });
+    for p in [t, size] { f.push(Call(None, "rt_mem_free".into(), vec![p])); }
+    let units = units_up(&mut f, cv, cx);
+    f.push(Ret(Some(units)));
+    f.finish()
+}
+
+// Drawing coordinates are canvas units (96-DPI pixels), scaled to device pixels at the GDI call; the pen is 1 px without line_width.
 // shortcut: drawing coordinates go to GDI as 32-bit ints (bigger values wrap); clamp them if a program needs that.
 /// rt_ui_line(cv, x1, y1, x2, y2, loc): the current pen from (x1, y1) to (x2, y2), the end point excluded.
 fn rt_ui_line() -> Func {
@@ -986,7 +1073,7 @@ fn rt_ui_fill_rect() -> Func {
     f.finish()
 }
 
-/// rt_ui_draw_text(cv, x, y, s, loc): s in the window's font and the current colour, top left at (x, y), no background.
+/// rt_ui_draw_text(cv, x, y, s, loc): s in the current font (text_size) and colour, top left at (x, y), no background.
 fn rt_ui_draw_text() -> Func {
     let mut f = FnBuilder::new("rt_ui_draw_text", 5);
     let (cv, x, y, s, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
@@ -997,7 +1084,7 @@ fn rt_ui_draw_text() -> Func {
     f.push(CallImport(Some(n), "kernel32.dll", "lstrlenW", vec![t])); // in UTF-16 units
     let (n, color) = (dword(&mut f, n), load(&mut f, cv, COLOR));
     f.push(CallImport(None, GDI32, "SetTextColor", vec![dc, color]));
-    let p = to_px(&mut f, cv, &[x, y]); // the font is the window's, already scaled to its DPI
+    let p = to_px(&mut f, cv, &[x, y]); // the font is scaled to the DPI already
     f.push(CallImport(None, GDI32, "TextOutW", vec![dc, p[0], p[1], t, n]));
     f.push(Call(None, "rt_mem_free".into(), vec![t]));
     f.push(Ret(None));
@@ -1055,10 +1142,11 @@ fn ui_canvas_proc(leak_check: bool) -> Func {
     f.push(Branch(cb, draw, end)); // no on_draw: the class brush has erased the background
     f.switch_to(draw);
     f.push(Call(None, "rt_inc".into(), vec![cv])); // used after on_draw, which may drop every other reference
-    let saved: Vec<(i32, V)> = [DC, PEN, BRUSH, COLOR].into_iter().map(|off| (off, load(&mut f, cv, off))).collect();
-    for off in [PEN, BRUSH] {
+    let saved: Vec<(i32, V)> = [DC, PEN, BRUSH, COLOR, TEXT_FONT, THICK].into_iter().map(|off| (off, load(&mut f, cv, off))).collect();
+    for off in [PEN, BRUSH, TEXT_FONT] {
         f.push(Store(cv, off, zero));
     }
+    f.push(Store(cv, THICK, one));
     let (r, white) = (k(&mut f, RECT_SIZE), k(&mut f, 6)); // COLOR_WINDOW + 1
     let r = call(&mut f, "rt_mem_alloc", vec![r]);
     f.push(CallImport(None, USER32, "GetClientRect", vec![hwnd, r]));
@@ -1090,7 +1178,7 @@ fn ui_canvas_proc(leak_check: bool) -> Func {
     f.push(Store(painting, 0, n));
     f.push(CallImport(None, GDI32, "SelectObject", vec![dc, own_pen]));
     f.push(CallImport(None, GDI32, "SelectObject", vec![dc, own_font]));
-    for off in [PEN, BRUSH] {
+    for off in [PEN, BRUSH, TEXT_FONT] {
         let obj = load(&mut f, cv, off);
         f.push(CallImport(None, GDI32, "DeleteObject", vec![obj]));
     }
@@ -1247,7 +1335,7 @@ fn ui_wndproc() -> Func {
     count_loop(&mut f, n, 1, |f, i| {
         let a = elem_at(f, list, i);
         let w = load(f, a, 0);
-        for off in [HANDLER, HANDLER2, HANDLER3] {
+        for off in HANDLERS {
             let cb = load(f, w, off);
             f.push(Store(w, off, zero));
             f.push(Call(None, "rt_dec".into(), vec![cb]));
@@ -1273,7 +1361,7 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
         ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text", true), rt_ui_text("rt_ui_input_text", false), rt_ui_text("rt_ui_label_text", false),
         rt_ui_set_text("rt_ui_set_text", true), rt_ui_set_text("rt_ui_input_set_text", false), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
         rt_ui_extent("rt_ui_width", 0), rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(),
-        rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);
+        rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(), rt_ui_line_width(), ui_font(), rt_ui_text_size(), rt_ui_text_width(), ui_canvas_proc(leak_check)]);
     widgets::add_widgets(m, threaded);
     add_portable_helpers(m);
     for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
@@ -1362,7 +1450,7 @@ mod tests {
     #[test]
     fn nonclientmetricsw_layout() {
         type N = NONCLIENTMETRICSW;
-        assert_eq!((size_of::<LOGFONTW>(), offset_of!(LOGFONTW, face_name)), (92, 28));
+        assert_eq!((size_of::<LOGFONTW>(), offset_of!(LOGFONTW, height), offset_of!(LOGFONTW, face_name)), (LOGFONT_SIZE as usize, 0, 28));
         assert_eq!((size_of::<N>(), offset_of!(N, caption_font), offset_of!(N, padded_border_width)), (504, 24, 500));
         assert_eq!((NCM_SIZE as usize, NCM_MESSAGE_FONT as usize), (size_of::<N>(), offset_of!(N, message_font)));
     }
@@ -1410,7 +1498,7 @@ mod tests {
     fn handlers_outlive_their_release() {
         let m = windows_module(true);
         let ins = |name: &str| -> Vec<&crate::ir::Inst> { m.funcs.iter().find(|f| f.name == name).unwrap().blocks.iter().flatten().collect() };
-        for (name, handlers) in [("ui_command", 1), ("ui_notified", 3), ("ui_mouse", 2), ("ui_key", 3)] {
+        for (name, handlers) in [("ui_command", 1), ("ui_notified", 3), ("ui_mouse", 3), ("ui_key", 3)] {
             let ins = ins(name);
             let calls: Vec<usize> = (0..ins.len()).filter(|&i| matches!(ins[i], CallInd(..))).collect();
             assert_eq!(calls.len(), handlers, "{name}");

@@ -92,7 +92,7 @@ pub(super) fn is(f: &mut FnBuilder, c: Cond, v: V, n: i64) -> V {
 }
 
 /// v clamped to lo..=hi
-fn clamp(f: &mut FnBuilder, v: V, lo: i64, hi: i64) -> V {
+pub(super) fn clamp(f: &mut FnBuilder, v: V, lo: i64, hi: i64) -> V {
     let (low, high, lo, hi) = (is(f, Cond::L, v, lo), is(f, Cond::G, v, hi), k(f, lo), k(f, hi));
     let v = pick(f, low, lo, v);
     pick(f, high, hi, v)
@@ -1155,7 +1155,7 @@ fn signed_word(f: &mut FnBuilder, v: V, shift: i64) -> V {
 }
 
 /// ui_mouse(cv, msg, wparam, lparam): WM_MOUSEMOVE, WM_LBUTTONDOWN or WM_LBUTTONUP on a canvas. The mouse is captured
-/// while the button is down, so on_drag also gets places outside. Windows sends moves without a movement: ignored.
+/// while the button is down, so on_drag and on_release also get places outside. Windows sends moves without a movement: ignored.
 fn ui_mouse() -> Func {
     let mut f = FnBuilder::new("ui_mouse", 4);
     let (cv, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
@@ -1194,7 +1194,9 @@ fn ui_mouse() -> Func {
     });
     f.push(Ret(None));
     f.switch_to(released);
-    f.push(CallImport(None, USER32, "ReleaseCapture", vec![]));
+    f.push(CallImport(None, USER32, "ReleaseCapture", vec![])); // first: the handler may show a dialog
+    let cb = load(&mut f, cv, HANDLER4);
+    fire(&mut f, cb, &at);
     f.push(Ret(None));
     f.finish()
 }
@@ -1459,7 +1461,8 @@ fn ui_key() -> Func {
 // ---- circles ----
 
 /// rt_ui_circle / rt_ui_fill_circle(cv, x, y, r, loc): every point at most r from (x, y), nothing for r < 1.
-/// Ellipse draws inside its box, whose right and bottom edges are excluded, like Rectangle's.
+/// Ellipse draws inside its box, whose right and bottom edges are excluded, like Rectangle's. line_width is not for the filled
+/// one: its edge is drawn with the pen every device context has.
 fn rt_ui_circle(name: &str, fill: bool) -> Func {
     let mut f = FnBuilder::new(name, 5);
     let (cv, x, y, r, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
@@ -1476,8 +1479,14 @@ fn rt_ui_circle(name: &str, fill: bool) -> Func {
         gdi(&mut f, "GetStockObject", vec![hollow])
     };
     let old = gdi(&mut f, "SelectObject", vec![dc, brush]);
+    let edge = fill.then(|| {
+        let (color, pen) = (load(&mut f, cv, COLOR), k(&mut f, 19)); // DC_PEN: 1 px
+        f.push(CallImport(None, GDI32, "SetDCPenColor", vec![dc, color]));
+        let pen = gdi(&mut f, "GetStockObject", vec![pen]);
+        gdi(&mut f, "SelectObject", vec![dc, pen])
+    });
     f.push(CallImport(None, GDI32, "Ellipse", vec![dc, p[0], p[1], right, bottom]));
-    f.push(CallImport(None, GDI32, "SelectObject", vec![dc, old]));
+    for v in [Some(old), edge].into_iter().flatten() { f.push(CallImport(None, GDI32, "SelectObject", vec![dc, v])); }
     f.push(Ret(None));
     f.finish()
 }
@@ -1500,7 +1509,7 @@ pub(super) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_circle("rt_ui_circle", false), rt_ui_circle("rt_ui_fill_circle", true)]);
     m.funcs.extend([("rt_ui_on_click", HANDLER), ("rt_ui_input_on_change", HANDLER), ("rt_ui_textbox_on_change", HANDLER), ("rt_ui_input_on_enter", HANDLER2),
         ("rt_ui_check_on_change", HANDLER), ("rt_ui_list_on_select", HANDLER), ("rt_ui_list_on_open", HANDLER2),
-        ("rt_ui_drop_on_select", HANDLER), ("rt_ui_canvas_on_click", HANDLER2), ("rt_ui_on_drag", HANDLER3),
+        ("rt_ui_drop_on_select", HANDLER), ("rt_ui_canvas_on_click", HANDLER2), ("rt_ui_on_drag", HANDLER3), ("rt_ui_on_release", HANDLER4),
         ("rt_ui_on_key", ON_KEY), ("rt_ui_on_close", ON_CLOSE)].map(|(name, off)| set_handler(name, off)));
     m.rodata.push(("msg_ui_timer".into(), lp(b"timer needs at least 1 ms")));
     for (n, s) in [("ui_static_class", "STATIC"), ("ui_listbox_class", "LISTBOX"), ("ui_combobox_class", "COMBOBOX")] {
