@@ -858,7 +858,9 @@ fn ui_key_cb() -> Func {
     let idle = bin(&mut f, BinOp::Or, button, check);
     let idle = bin(&mut f, BinOp::Or, idle, nothing);
     let arrow = bin(&mut f, BinOp::And, arrow, idle);
+    let f10 = one_of(&mut f, &[F1 + 9]); // else it would open the menu too
     let keep = bin(&mut f, BinOp::Or, closed, arrow);
+    let keep = bin(&mut f, BinOp::Or, keep, f10);
     f.push(Branch(keep, taken, pass));
     callback(f, None)
 }
