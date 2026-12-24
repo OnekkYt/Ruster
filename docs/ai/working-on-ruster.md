@@ -122,7 +122,7 @@ Every heap object starts with the same 16 bytes. Offsets in bytes; every slot is
 | box of a captured variable | `[16]` the value | `rt_box_drop_ref` or 0 |
 | thread handle | `[16]` handle of the OS layer, 0 after `join` | `rt_thread_drop` |
 | channel | `[0]` -2, `[8]` drop, `[16]` atomic count, `[24]` mutex, `[32]` condition, `[40]` ring buffer, `[48]` capacity, `[56]` head, `[64]` len, `[72]` flags; see `thread.rs::OFF_BUF` and its neighbours | `rt_chan_drop` |
-| ui window and widgets | different per target: the head comments of `ui_windows.rs` and `ui_linux.rs` | `ui_window_drop`, `ui_widget_drop` |
+| ui window and widgets <!-- MERGE-M9 --> | different per target: the head comments of `ui_windows.rs` and `ui_linux.rs` | `ui_window_drop`, `ui_widget_drop` |
 
 - `T?` and `T!` are always heap objects or immortal ones, also `int?`. A tag at `[16]` and payload from `[24]` is what lets `lower.rs::match_stmt` treat enums, optionals and results alike.
 - Immortal objects live in rodata with count -1: string literals (`strlit_N`), `opt_none`, `res_ok_void`, `enum#..`, `clo#f`. `rt_inc`/`rt_dec` ignore them. **Never write to an object that may be immortal.** Build a
@@ -269,6 +269,7 @@ SRWLocks behind `os_mutex_lock` and `os_cond_wait`. `lower.rs::uses_threads` dec
 `ui.rs` is the contract: `ui.rs::signature`, `type_of`, `method` for the checker, and `ui.rs::RT` with every runtime function, its number of parameters (with `loc`) and whether it returns a value. `lower.rs::ui_call` calls `rt_ui_<name>(recv, args.., loc)`. Each backend
 implements all of `RT`; the unit test `every_ui_function_is_implemented` in both files checks it.
 
+<!-- MERGE-M9: nested boxes, menus, timers, more handler slots -->
 The life of a widget: the window object owns a list of its widgets, a widget owns its handler closure, and closures often capture the window: a cycle on purpose. Closing the window breaks it (`ui_linux.rs::ui_on_destroy`, the `WM_NCDESTROY` part of `ui_windows.rs::ui_wndproc`) in a fixed
 order: first mark the window and every widget closed, then take the handlers out and release them, because a release can run code that uses the widgets. `ui_check_open` at the start of every method panics after that.
 
@@ -287,8 +288,8 @@ As done for `repeat(n) -> str` above. All places:
 1. `tests/programs/str_repeat.rus` and `.expected`; for the panic `tests/panics/str_repeat.rus` with the first line `# panic: cannot repeat a str less than 0 times`. Run `cargo test`, see `no method 'repeat' on str`.
 2. `types.rs::methods`: add the name to the list of the type (a unit test compares it with the next step).
 3. `types.rs::expr`, the `(type, name)` match in the `Method` arm: `(Type::Str, "repeat") => { self.args(&[Type::Int], args, l, c)?; Type::Str }`.
-4. `lower.rs::expr_unwrapped`, the arm for methods of `Type::Str` (a list method: the last `Method` arm): `"repeat" => self.call("rt_str_repeat", vec![vs[0], vs[1], line]),`. The str arm releases all ref arguments itself; in the list arm you release what the helper
-   borrowed, and not what moved in.
+4. `lower.rs::expr_unwrapped`, the arm for methods of `Type::Str` (a list method: the last `Method` arm): `"repeat" => self.call("rt_str_repeat", vec![vs[0], vs[1], line]),`. Both arms get their parts from `lower.rs::vals`, all owned. The str arm releases every ref part after the match. The list arm releases only the list
+   itself (`self.dec(l)`): in your line release the other ref arguments the helper borrowed, as `"join"` does, but not an element that moved in, as in `"push"`.
 5. `everyday.rs`: the function of section 6, its name in `everyday.rs::add_everyday_runtime`, its text in `everyday.rs::add_rodata`: `add("rt_str_repeat", "msg_repeat_negative", || lp(b"cannot repeat a str less than 0 times"));`. The `use` line at the top needs `bytes`.
 6. `autofix.rs::METHOD_ALIASES` or `OTHER_MEANING`, if other languages have the word with this or another meaning.
 
@@ -319,6 +320,7 @@ fn rt_os_pid() -> Func {                                  // os_windows.rs
 4. A test program for both targets if the output is fixed, else a test in `tests/run.rs` next to `run.rs::args_env_and_exit_code`. `run.rs::std_modules_import_only_what_they_call` lists the Windows imports.
 
 ### A method of a ui widget
+<!-- MERGE-M9 -->
 
 As done for `ui.Button.text() -> str`:
 

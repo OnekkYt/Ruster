@@ -646,21 +646,7 @@ fn main():
 The same source works on Windows and Linux (GTK 3). One window per program. Build it, set the handlers, then call `win.run()`, which returns when the
 window is closed. A handler is a closure; it runs while `run()` is running and must be quick (no `time.sleep`, no waiting `recv()`).
 
-<!-- check: window -->
-```ruster
-use ui
-
-fn main():
-    let win = ui.window("Counter", 300, 200)     # title, width, height
-    let box = win.textbox()
-    let more = win.button("More")
-    var n = 0
-    more.on_click(fn():
-        n += 1
-        box.set_text("clicked " + n.to_str())
-    )
-    win.run()
-```
+Complete programs: Notes window, Treasure hunt and Paint window in section 19.
 
 <!-- MERGE-M9: check this whole table and the rules below it against the merged ui.rs and README; the `pending` programs below become `window`. -->
 
@@ -685,7 +671,7 @@ choose a file (`none` = cancelled). They wait for the answer.
   free height. In a `row()` they stand side by side; inputs, drop-downs, text boxes, canvases, list boxes and columns share the width. There is no way
   to set positions, sizes, colours or fonts of widgets.
 - Handlers are `fn()` without a result, so `try` cannot be used in them: `match` the result and show errors with `ui.alert`.
-- Handlers may use and change the variables of `main` (`var n` above). They may close the window or make new widgets.
+- Handlers may use and change the variables of `main`. They may close the window or make new widgets.
 - `set_text`, `set_checked`, `select` and `set_items` called by the program do not run handlers. `button.click()` does.
 - `selected()` is `none` if nothing is selected. `select(i)` out of range panics `index out of bounds`. A drop-down starts at item 0; `set_items` clears a list box.
 - `on_key` gets the typed character (`"a"`, `"A"`, `" "`) or a name: `Left` `Right` `Up` `Down` `Home` `End` `PageUp` `PageDown` `Enter` `Escape` `Backspace` `Delete` `F1`..`F12`,
@@ -782,13 +768,9 @@ Text that grows in a loop is faster as a `list[str]` with one `join` at the end 
 | global variables, constants | a function `fn max_size() -> int: return 100`, or a struct passed around |
 | methods, classes, inheritance, interfaces | structs and functions; an `enum` for "one of several kinds"; a `fn` field for behaviour |
 | generics, tuples, sets | a function per type, a struct, `map[T, bool]` |
-| exceptions, `finally` | `T!`, `try`, `match` |
-| comprehensions, `map`, `filter`, iterators, generators | loops |
-| `match` as a value, conditional expression | a function with `return` in each arm, or `var` and assignments |
 | printing or comparing whole lists, maps, structs, enums <!-- MERGE-PRINT MERGE-EQ --> | a function `fn show(p: P) -> str:` or `fn same(a: P, b: P) -> bool:` |
 | `in` as an operator <!-- MERGE-IN --> | `.contains(...)` |
 | bit operators, hex, `**` | arithmetic: `x * 8`, `x / 8`, `x % 8` |
-| maths library | the helpers above |
 | regular expressions, JSON, dates, HTTP, subprocesses, databases | `split`, `find`, `slice`; simple line formats such as `name;value` in files |
 | characters as numbers | a table string and `find`, as in `letter_number` |
 | comments over several lines, docstrings | `#` on every line |
@@ -1014,6 +996,55 @@ fn main():
 nothing to do
 ```
 
+**Sales table**: reads simple data, names the line of an error, prints columns.
+
+```ruster
+struct Sale:
+    item: str
+    cents: int
+
+fn parse(text: str) -> list[Sale]!:
+    let sales: list[Sale] = []
+    let lines = text.split("\n")
+    for i in 0..lines.len():
+        let parts = lines[i].split(";")
+        if lines[i].starts_with("#") or parts.len() != 2: continue
+        match parts[1].trim().to_int():
+            some cents: sales.push(Sale(item: parts[0].trim(), cents: cents))
+            none: return error("line " + (i + 1).to_str() + ": not a number: " + parts[1])
+    return sales
+
+fn money(cents: int) -> str:
+    let rest = (cents % 100).to_str()
+    if rest.len() == 1: return (cents / 100).to_str() + ".0" + rest
+    return (cents / 100).to_str() + "." + rest
+
+fn pad(s: str, width: int) -> str:
+    var out = s
+    while out.len() < width: out += " "
+    return out
+
+fn report(text: str) -> !:
+    var total = 0
+    for s in try parse(text):
+        print(pad(s.item, 8) + money(s.cents))
+        total += s.cents
+    print(pad("total", 8) + money(total))
+
+fn main():
+    for text in ["# item;cents\ntea; 250\ncake; 1005", "tea;x"]:
+        match report(text):
+            ok: print("ok")
+            err e: print("error:", e.message)
+```
+```output
+tea     2.50
+cake    10.05
+total   12.55
+ok
+error: line 1: not a number: x
+```
+
 **Calculator**: recursive data with an enum, a small parser with a state struct.
 
 ```ruster
@@ -1126,33 +1157,61 @@ fn main():
     win.run()
 ```
 
-**Bar chart window**: drawing on a canvas, data changed by a button.
+**Treasure hunt**: a small game on a canvas, played with buttons.
 
 <!-- check: window -->
 ```ruster
 use ui
 use random
 
-fn draw(cv: ui.Canvas, values: list[int]):
-    let step = cv.width() / values.len()
-    for i in 0..values.len():
-        let h = (cv.height() - 30) * values[i] / 100
-        cv.color(40, 40 + i * 30, 200)
-        cv.fill_rect(i * step + 4, cv.height() - 20 - h, step - 8, h)
-        cv.color(0, 0, 0)
-        cv.text(i * step + 4, cv.height() - 18, values[i].to_str())
-    cv.line(0, cv.height() - 20, cv.width(), cv.height() - 20)
+struct Game:
+    x: int
+    y: int
+    gold_x: int
+    gold_y: int
+    found: int
+    moves: int
+
+fn hide_gold(g: Game):
+    g.gold_x = random.int(0, 7)
+    g.gold_y = random.int(0, 4)
+
+fn move(g: Game, dx: int, dy: int):
+    g.x = max(0, min(7, g.x + dx))
+    g.y = max(0, min(4, g.y + dy))
+    g.moves += 1
+    if g.x == g.gold_x and g.y == g.gold_y:
+        g.found += 1
+        hide_gold(g)
+
+fn draw(cv: ui.Canvas, g: Game):
+    let size = min(cv.width() / 8, (cv.height() - 24) / 5)
+    cv.color(200, 200, 200)
+    for y in 0..5:
+        for x in 0..8: cv.rect(x * size, y * size, size, size)
+    cv.color(230, 180, 0)
+    cv.fill_rect(g.gold_x * size + size / 4, g.gold_y * size + size / 4, size / 2, size / 2)
+    cv.color(30, 90, 200)
+    cv.fill_rect(g.x * size + 3, g.y * size + 3, size - 6, size - 6)
+    cv.color(0, 0, 0)
+    cv.text(4, 5 * size + 4, "gold: " + g.found.to_str() + "   moves: " + g.moves.to_str())
 
 fn main():
-    let values = [30, 80, 55, 10, 100, 65]
-    let win = ui.window("Chart", 480, 320)
+    let g = Game(x: 0, y: 0, gold_x: 0, gold_y: 0, found: 0, moves: 0)
+    hide_gold(g)
+    let win = ui.window("Treasure hunt", 400, 460)
     let cv = win.canvas()
-    let shuffle = win.button("New numbers")
-    cv.on_draw(fn(): draw(cv, values))
-    shuffle.on_click(fn():
-        for i in 0..values.len(): values[i] = random.int(5, 100)
-        cv.redraw()
-    )
+    cv.on_draw(fn(): draw(cv, g))
+    let add = fn(label: str, dx: int, dy: int):
+        let b = win.button(label)
+        b.on_click(fn():
+            move(g, dx, dy)
+            cv.redraw()
+        )
+    add("Left", -1, 0)
+    add("Right", 1, 0)
+    add("Up", 0, -1)
+    add("Down", 0, 1)
     win.run()
 ```
 
