@@ -2221,12 +2221,12 @@ mod pe_tests {
             for p in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "exe")) {
                 let name = p.file_stem().unwrap().to_str().unwrap();
                 println!("{name}"); // shown if the walk fails
-                let gui = name.starts_with("ui_") || name == "notes_window" || name == "canvas_demo";
+                let gui = name.starts_with("ui_") || ["notes_window", "canvas_demo", "widgets_demo"].contains(&name);
                 assert_eq!(parse(std::fs::read(&p).unwrap()).subsystem, if gui { 2 } else { 3 }, "{name}: subsystem");
                 exes += 1;
             }
         }
-        assert_eq!(exes, rows.len() + 5, "programs outside tests.csv: big_output, count_input and three by hand");
+        assert_eq!(exes, rows.len() + 6, "programs outside tests.csv: big_output, count_input and four by hand");
     }
 }
 
@@ -2776,6 +2776,26 @@ mod linux_ui_tests {
         let want = "key F1; key F2; text y; text y!; text by code; key F3; click; key k; key Escape; close? false; \
             key F4; xz abc by code; key Escape; close? true; ";
         assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
+    }
+
+    /// Without a text box or input nothing has the focus at first, as on Windows: Space goes to on_key, not to the button.
+    #[test]
+    fn linux_ui_no_focus_at_first() {
+        if Command::new("xdotool").arg("version").output().is_err() {
+            eprintln!("skipped: no xdotool");
+            return;
+        }
+        let dir = temp_dir("no_focus");
+        let src = dir.join("no_focus.rus");
+        std::fs::write(&src, "use ui\n\nfn main():\n    let win = ui.window(\"no_focus\", 200, 100)\n    let b = win.button(\"b\")\n    var log = \"\"\n    \
+            b.on_click(fn(): log += \"button \")\n    win.on_key(fn(key: str):\n        log += \"<\" + key + \"> \"\n        \
+            if key == \"Escape\":\n            win.close()\n    )\n    win.run()\n    print(log)\n").unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^no_focus$' | tail -1)
+            sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3; xdotool key --delay 80 space Tab space Escape");
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = String::from_utf8_lossy(&out.stdout); // the end of the X server may add a line
+        assert_eq!((out.status.code(), text.lines().next()), (Some(0), Some("< > button <Escape> ")));
     }
 
     /// A timer closes the window while a dialog waits: the dialog goes away and gives the answer of a closed one.
