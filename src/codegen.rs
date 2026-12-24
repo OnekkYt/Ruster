@@ -638,7 +638,8 @@ mod tests {
                 assert_eq!(c.imports.len(), 1);
                 let (at, dll, sym) = c.imports[0];
                 assert_eq!((dll, sym), ("kernel32.dll", "Probe"));
-                let start = at + 4 + 3 + 7 + 7 - want.len(); // the call ends at at+4; then mov, sub, store
+                let tail = asm(|a| { a.mov_rr(Rsp, Rbp); a.sub_ri32(Rsp, frame); a.store(Rbp, -8, Rax) });
+                let start = at + 4 + tail.len() - want.len(); // the call ends at at+4
                 assert_eq!(&c.code[start..start + want.len()], &want[..], "nvregs {nvregs}, nargs {nargs}");
                 assert_eq!(&c.code[at - 2..at], [0xff, 0x15]);
             }
@@ -730,7 +731,8 @@ mod tests {
                     a.sub_ri32(Rsp, frame);
                     a.store(Rbp, -8, Rax);
                 });
-                let start = at + 4 + 3 + 7 + 7 - want.len();
+                let tail = asm(|a| { a.mov_rr(Rsp, Rbp); a.sub_ri32(Rsp, frame); a.store(Rbp, -8, Rax) });
+                let start = at + 4 + tail.len() - want.len();
                 assert_eq!(&c.code[start..start + want.len()], &want[..], "nvregs {nvregs}, ni {ni}, nf {nf}");
                 assert_eq!(&c.code[at - 2..at], [0xff, 0x15]);
             }

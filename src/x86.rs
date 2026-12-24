@@ -1,4 +1,4 @@
-//! Minimal x86-64 encoder. Memory operands are always `[base + disp32]`.
+//! Minimal x86-64 encoder. Memory operands are always `[base + disp]`; displacements and immediates take the shortest form.
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Reg { Rax = 0, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15 }
@@ -39,13 +39,23 @@ impl Asm {
         self.b(op);
         self.code.push(0xC0 | (reg & 7) << 3 | (rm & 7));
     }
+    /// ModRM and displacement for [base + disp]. rsp and r12 need a SIB byte; rbp and r13 have no form without a displacement.
+    fn base_disp(&mut self, reg: u8, base: u8, disp: i32) {
+        let short = i8::try_from(disp).ok();
+        let mode = match short { Some(0) if base & 7 != 5 => 0, Some(_) => 0x40, None => 0x80 };
+        self.code.push(mode | (reg & 7) << 3 | (base & 7));
+        if base & 7 == 4 { self.code.push(0x24); }
+        match short {
+            _ if mode == 0 => {}
+            Some(d) => self.code.push(d as u8),
+            None => self.b(&disp.to_le_bytes()),
+        }
+    }
     fn mem(&mut self, op: &[u8], reg: u8, base: Reg, disp: i32) {
         let base = base as u8;
         self.code.push(rex(reg, base));
         self.b(op);
-        self.code.push(0x80 | (reg & 7) << 3 | (base & 7));
-        if base & 7 == 4 { self.code.push(0x24); }
-        self.b(&disp.to_le_bytes());
+        self.base_disp(reg, base, disp);
     }
     fn mem32(&mut self, op: &[u8], reg: u8, base: Reg, disp: i32) {
         let base = base as u8;
@@ -53,14 +63,18 @@ impl Asm {
             self.code.push(0x40 | ((reg >> 3) << 2) | (base >> 3));
         }
         self.b(op);
-        self.code.push(0x80 | (reg & 7) << 3 | (base & 7));
-        if base & 7 == 4 { self.code.push(0x24); }
-        self.b(&disp.to_le_bytes());
+        self.base_disp(reg, base, disp);
     }
     fn ext(&mut self, op: u8, ext: u8, r: Reg) { self.rr(&[op], ext, r as u8); }
     fn imm(&mut self, ext: u8, r: Reg, v: i32) {
-        self.rr(&[0x81], ext, r as u8);
-        self.b(&v.to_le_bytes());
+        self.rm_imm(0x81, ext, r as u8, v);
+    }
+    /// `op` with a 32-bit immediate, or its form with a sign-extended byte (opcode + 2)
+    fn rm_imm(&mut self, op: u8, reg: u8, rm: u8, v: i32) {
+        match i8::try_from(v) {
+            Ok(b) => { self.rr(&[op + 2], reg, rm); self.code.push(b as u8) }
+            Err(_) => { self.rr(&[op], reg, rm); self.b(&v.to_le_bytes()) }
+        }
     }
     fn rel32(&mut self, op: &[u8]) -> usize {
         self.b(op);
@@ -71,8 +85,17 @@ impl Asm {
     pub fn mov_rr(&mut self, dst: Reg, src: Reg) { self.rr(&[0x89], src as u8, dst as u8) }
     pub fn mov_ri(&mut self, dst: Reg, v: i64) {
         let d = dst as u8;
-        self.b(&[0x48 | (d >> 3), 0xB8 + (d & 7)]);
-        self.b(&v.to_le_bytes());
+        if let Ok(v) = u32::try_from(v) { // mov r32: the upper half becomes zero
+            if d >= 8 { self.code.push(0x41); }
+            self.code.push(0xB8 + (d & 7));
+            self.b(&v.to_le_bytes());
+        } else if let Ok(v) = i32::try_from(v) {
+            self.ext(0xC7, 0, dst);
+            self.b(&v.to_le_bytes());
+        } else {
+            self.b(&[0x48 | (d >> 3), 0xB8 + (d & 7)]);
+            self.b(&v.to_le_bytes());
+        }
     }
     /// dst = zero-extended low 32 bits of src
     pub fn mov32_rr(&mut self, dst: Reg, src: Reg) {
@@ -102,7 +125,7 @@ impl Asm {
     pub fn alu_ri32(&mut self, op: Alu, dst: Reg, v: i32) { self.imm(op as u8, dst, v) }
     pub fn imul_rm(&mut self, dst: Reg, base: Reg, disp: i32) { self.mem(&[0x0F, 0xAF], dst as u8, base, disp) }
     /// dst = src * v
-    pub fn imul_rri32(&mut self, dst: Reg, src: Reg, v: i32) { self.rr(&[0x69], dst as u8, src as u8); self.b(&v.to_le_bytes()) }
+    pub fn imul_rri32(&mut self, dst: Reg, src: Reg, v: i32) { self.rm_imm(0x69, dst as u8, src as u8, v) }
     pub fn shl_ri(&mut self, r: Reg, n: u8) { self.ext(0xC1, 4, r); self.code.push(n) }
     pub fn shr_ri(&mut self, r: Reg, n: u8) { self.ext(0xC1, 5, r); self.code.push(n) }
     pub fn store_i32(&mut self, base: Reg, disp: i32, v: i32) { self.mem(&[0xC7], 0, base, disp); self.b(&v.to_le_bytes()) }
@@ -195,11 +218,11 @@ mod tests {
         assert_eq!(enc(|a| a.mov_rr(Rbp, Rsp)), [0x48, 0x89, 0xe5]);
         assert_eq!(enc(|a| a.ret()), [0xc3]);
         assert_eq!(enc(|a| a.syscall()), [0x0f, 0x05]);
-        assert_eq!(enc(|a| a.load(Rax, Rbp, -8)), [0x48, 0x8b, 0x85, 0xf8, 0xff, 0xff, 0xff]);
-        assert_eq!(enc(|a| a.store(Rbp, -16, Rcx)), [0x48, 0x89, 0x8d, 0xf0, 0xff, 0xff, 0xff]);
-        assert_eq!(enc(|a| a.load(Rax, Rsp, 8)), [0x48, 0x8b, 0x84, 0x24, 8, 0, 0, 0]);
+        assert_eq!(enc(|a| a.load(Rax, Rbp, -8)), [0x48,0x8b,0x45,0xf8]);
+        assert_eq!(enc(|a| a.store(Rbp, -16, Rcx)), [0x48,0x89,0x4d,0xf0]);
+        assert_eq!(enc(|a| a.load(Rax, Rsp, 8)), [0x48,0x8b,0x44,0x24,0x08]);
         assert_eq!(enc(|a| a.call_reg(Rax)), [0xff, 0xd0]);
-        assert_eq!(enc(|a| a.mov_ri(Rdi, 42)), [0x48, 0xbf, 42, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(enc(|a| a.mov_ri(Rdi, 42)), [0xbf,0x2a,0x00,0x00,0x00]);
         assert_eq!(enc(|a| a.idiv(Rcx)), [0x48, 0xf7, 0xf9]);
         assert_eq!(enc(|a| a.cqo()), [0x48, 0x99]);
         assert_eq!(enc(|a| a.imul_rr(Rax, Rcx)), [0x48, 0x0f, 0xaf, 0xc1]);
@@ -220,22 +243,66 @@ mod tests {
         let h = |v: &[u8]| v.to_vec();
         assert_eq!(enc(|a| a.alu_rr(Alu::Xor, R12, Rsi)), h(&[0x49,0x31,0xf4])); // xor r12,rsi
         assert_eq!(enc(|a| a.alu_rr(Alu::Add, Rbx, R15)), h(&[0x4c,0x01,0xfb])); // add rbx,r15
-        assert_eq!(enc(|a| a.alu_rm(Alu::Add, R13, Rbp, -16)), h(&[0x4c,0x03,0xad,0xf0,0xff,0xff,0xff])); // add r13,QWORD PTR [rbp-0x10]
-        assert_eq!(enc(|a| a.alu_rm(Alu::Cmp, Rax, Rbp, -8)), h(&[0x48,0x3b,0x85,0xf8,0xff,0xff,0xff])); // cmp rax,QWORD PTR [rbp-0x8]
-        assert_eq!(enc(|a| a.alu_rm(Alu::Sub, Rsi, R12, 8)), h(&[0x49,0x2b,0xb4,0x24,0x08,0x00,0x00,0x00])); // sub rsi,QWORD PTR [r12+0x8]
-        assert_eq!(enc(|a| a.alu_ri32(Alu::Cmp, R14, -5)), h(&[0x49,0x81,0xfe,0xfb,0xff,0xff,0xff])); // cmp r14,0xfffffffffffffffb
+        assert_eq!(enc(|a| a.alu_rm(Alu::Add, R13, Rbp, -16)), h(&[0x4c,0x03,0x6d,0xf0])); // add r13,QWORD PTR [rbp-0x10]
+        assert_eq!(enc(|a| a.alu_rm(Alu::Cmp, Rax, Rbp, -8)), h(&[0x48,0x3b,0x45,0xf8])); // cmp rax,QWORD PTR [rbp-0x8]
+        assert_eq!(enc(|a| a.alu_rm(Alu::Sub, Rsi, R12, 8)), h(&[0x49,0x2b,0x74,0x24,0x08])); // sub rsi,QWORD PTR [r12+0x8]
+        assert_eq!(enc(|a| a.alu_ri32(Alu::Cmp, R14, -5)), h(&[0x49,0x83,0xfe,0xfb])); // cmp r14,0xfffffffffffffffb
         assert_eq!(enc(|a| a.alu_ri32(Alu::Or, Rbx, 256)), h(&[0x48,0x81,0xcb,0x00,0x01,0x00,0x00])); // or rbx,0x100
-        assert_eq!(enc(|a| a.imul_rm(R12, Rbp, -8)), h(&[0x4c,0x0f,0xaf,0xa5,0xf8,0xff,0xff,0xff])); // imul r12,QWORD PTR [rbp-0x8]
+        assert_eq!(enc(|a| a.imul_rm(R12, Rbp, -8)), h(&[0x4c,0x0f,0xaf,0x65,0xf8])); // imul r12,QWORD PTR [rbp-0x8]
         assert_eq!(enc(|a| a.imul_rri32(Rax, R13, 1000)), h(&[0x49,0x69,0xc5,0xe8,0x03,0x00,0x00])); // imul rax,r13,0x3e8
-        assert_eq!(enc(|a| a.imul_rri32(R9, Rcx, -7)), h(&[0x4c,0x69,0xc9,0xf9,0xff,0xff,0xff])); // imul r9,rcx,0xfffffffffffffff9
+        assert_eq!(enc(|a| a.imul_rri32(R9, Rcx, -7)), h(&[0x4c,0x6b,0xc9,0xf9])); // imul r9,rcx,0xfffffffffffffff9
         assert_eq!(enc(|a| a.shl_ri(R12, 3)), h(&[0x49,0xc1,0xe4,0x03])); // shl r12,0x3
         assert_eq!(enc(|a| a.shr_ri(Rax, 63)), h(&[0x48,0xc1,0xe8,0x3f])); // shr rax,0x3f
-        assert_eq!(enc(|a| a.store_i32(R12, 8, -1)), h(&[0x49,0xc7,0x84,0x24,0x08,0x00,0x00,0x00,0xff,0xff,0xff,0xff])); // mov QWORD PTR [r12+0x8],0xffffffffffffffff
+        assert_eq!(enc(|a| a.store_i32(R12, 8, -1)), h(&[0x49,0xc7,0x44,0x24,0x08,0xff,0xff,0xff,0xff])); // mov QWORD PTR [r12+0x8],0xffffffffffffffff
         assert_eq!(enc(|a| a.store_i32(Rcx, 256, 5)), h(&[0x48,0xc7,0x81,0x00,0x01,0x00,0x00,0x05,0x00,0x00,0x00])); // mov QWORD PTR [rcx+0x100],0x5
-        assert_eq!(enc(|a| a.store32_i32(R13, 0, 1)), h(&[0x41,0xc7,0x85,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00])); // mov DWORD PTR [r13+0x0],0x1
-        assert_eq!(enc(|a| a.store32_i32(Rcx, 0, -1)), h(&[0xc7,0x81,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff])); // mov DWORD PTR [rcx+0x0],0xffffffff
-        assert_eq!(enc(|a| a.store8_i8(R15, 0, 200)), h(&[0x49,0xc6,0x87,0x00,0x00,0x00,0x00,0xc8])); // rex.WB mov BYTE PTR [r15+0x0],0xc8
-        assert_eq!(enc(|a| a.store8_i8(Rcx, 5, 10)), h(&[0x48,0xc6,0x81,0x05,0x00,0x00,0x00,0x0a])); // rex.W mov BYTE PTR [rcx+0x5],0xa
+        assert_eq!(enc(|a| a.store32_i32(R13, 0, 1)), h(&[0x41,0xc7,0x45,0x00,0x01,0x00,0x00,0x00])); // mov DWORD PTR [r13+0x0],0x1
+        assert_eq!(enc(|a| a.store32_i32(Rcx, 0, -1)), h(&[0xc7,0x01,0xff,0xff,0xff,0xff])); // mov DWORD PTR [rcx],0xffffffff
+        assert_eq!(enc(|a| a.store8_i8(R15, 0, 200)), h(&[0x49,0xc6,0x07,0xc8])); // rex.WB mov BYTE PTR [r15],0xc8
+        assert_eq!(enc(|a| a.store8_i8(Rcx, 5, 10)), h(&[0x48,0xc6,0x41,0x05,0x0a])); // rex.W mov BYTE PTR [rcx+0x5],0xa
+        assert_eq!(enc(|a| a.mov32_rr(Rax, R12)), h(&[0x44,0x89,0xe0])); // mov eax,r12d
+        assert_eq!(enc(|a| a.mov32_rr(R9, Rbx)), h(&[0x41,0x89,0xd9])); // mov r9d,ebx
+        assert_eq!(enc(|a| a.mov_rr(R15, Rbx)), h(&[0x49,0x89,0xdf])); // mov r15,rbx
+        assert_eq!(enc(|a| a.mov_ri(R12, 7)), h(&[0x41,0xbc,0x07,0x00,0x00,0x00])); // mov r12d,0x7
+        assert_eq!(enc(|a| a.load(R13, R12, 16)), h(&[0x4d,0x8b,0x6c,0x24,0x10])); // mov r13,QWORD PTR [r12+0x10]
+        assert_eq!(enc(|a| a.store(R13, 0, R14)), h(&[0x4d,0x89,0x75,0x00])); // mov QWORD PTR [r13+0x0],r14
+        assert_eq!(enc(|a| a.store8(R12, 0, Rsi)), h(&[0x49,0x88,0x34,0x24])); // rex.WB mov BYTE PTR [r12],sil
+        assert_eq!(enc(|a| a.load8(R14, R13, 0)), h(&[0x4d,0x0f,0xb6,0x75,0x00])); // movzx r14,BYTE PTR [r13+0x0]
+        assert_eq!(enc(|a| a.load32(R15, R12, 4)), h(&[0x45,0x8b,0x7c,0x24,0x04])); // mov r15d,DWORD PTR [r12+0x4]
+        assert_eq!(enc(|a| a.store32(R13, 4, R12)), h(&[0x45,0x89,0x65,0x04])); // mov DWORD PTR [r13+0x4],r12d
+        assert_eq!(enc(|a| a.push(R12)), h(&[0x41,0x54])); // push r12
+        assert_eq!(enc(|a| a.call_reg(R13)), h(&[0x41,0xff,0xd5])); // call r13
+        assert_eq!(enc(|a| a.idiv(R14)), h(&[0x49,0xf7,0xfe])); // idiv r14
+        assert_eq!(enc(|a| a.neg(R15)), h(&[0x49,0xf7,0xdf])); // neg r15
+        assert_eq!(enc(|a| a.setcc(Cond::L, R12)), h(&[0x41,0x0f,0x9c,0xc4,0x4d,0x0f,0xb6,0xe4])); // setl r12b ; movzx r12,r12b
+        assert_eq!(enc(|a| a.setcc(Cond::Ne, Rdi)), h(&[0x40,0x0f,0x95,0xc7,0x48,0x0f,0xb6,0xff])); // setne dil ; movzx rdi,dil
+        assert_eq!(enc(|a| a.movq_xr(1, R13)), h(&[0x66,0x49,0x0f,0x6e,0xcd])); // movq xmm1,r13
+        assert_eq!(enc(|a| a.movq_rx(R14, 0)), h(&[0x66,0x49,0x0f,0x7e,0xc6])); // movq r14,xmm0
+        assert_eq!(enc(|a| a.cvtsi2sd(0, R12)), h(&[0xf2,0x49,0x0f,0x2a,0xc4])); // cvtsi2sd xmm0,r12
+        assert_eq!(enc(|a| a.lock_xadd64(R13, 0, Rax)), h(&[0xf0,0x49,0x0f,0xc1,0x45,0x00])); // lock xadd QWORD PTR [r13+0x0],rax
+        assert_eq!(enc(|a| a.lock_cmpxchg32(R12, 0, Rdx)), h(&[0xf0,0x41,0x0f,0xb1,0x14,0x24])); // lock cmpxchg DWORD PTR [r12],edx
+        assert_eq!(enc(|a| a.xchg32(R15, 0, Rax)), h(&[0x41,0x87,0x07])); // xchg DWORD PTR [r15],eax
+        assert_eq!(enc(|a| a.load_fs0(R12)), h(&[0x64,0x4c,0x8b,0x24,0x25,0x00,0x00,0x00,0x00])); // mov r12,QWORD PTR fs:0x0
+        assert_eq!(enc(|a| a.test_rr(R12, R12)), h(&[0x4d,0x85,0xe4])); // test r12,r12
+        assert_eq!(enc(|a| a.imul_rr(R12, R13)), h(&[0x4d,0x0f,0xaf,0xe5])); // imul r12,r13
+        assert_eq!(enc(|a| a.load(Rax, Rbp, -136)), h(&[0x48,0x8b,0x85,0x78,0xff,0xff,0xff])); // mov rax,QWORD PTR [rbp-0x88]
+        assert_eq!(enc(|a| a.load(Rcx, Rbx, 127)), h(&[0x48,0x8b,0x4b,0x7f])); // mov rcx,QWORD PTR [rbx+0x7f]
+        assert_eq!(enc(|a| a.load(Rcx, Rbx, 128)), h(&[0x48,0x8b,0x8b,0x80,0x00,0x00,0x00])); // mov rcx,QWORD PTR [rbx+0x80]
+        assert_eq!(enc(|a| a.load(Rcx, Rbp, 0)), h(&[0x48,0x8b,0x4d,0x00])); // mov rcx,QWORD PTR [rbp+0x0]
+        assert_eq!(enc(|a| a.store(R12, 0, Rax)), h(&[0x49,0x89,0x04,0x24])); // mov QWORD PTR [r12],rax
+        assert_eq!(enc(|a| a.store(R12, 1000, Rax)), h(&[0x49,0x89,0x84,0x24,0xe8,0x03,0x00,0x00])); // mov QWORD PTR [r12+0x3e8],rax
+        assert_eq!(enc(|a| a.store(R13, 0, Rax)), h(&[0x49,0x89,0x45,0x00])); // mov QWORD PTR [r13+0x0],rax
+        assert_eq!(enc(|a| a.store(Rsp, 0, Rax)), h(&[0x48,0x89,0x04,0x24])); // mov QWORD PTR [rsp],rax
+        assert_eq!(enc(|a| a.add_ri32(Rsi, 127)), h(&[0x48,0x83,0xc6,0x7f])); // add rsi,0x7f
+        assert_eq!(enc(|a| a.add_ri32(Rsi, 128)), h(&[0x48,0x81,0xc6,0x80,0x00,0x00,0x00])); // add rsi,0x80
+        assert_eq!(enc(|a| a.add_ri32(Rsi, -128)), h(&[0x48,0x83,0xc6,0x80])); // add rsi,0xffffffffffffff80
+        assert_eq!(enc(|a| a.add_ri32(Rsi, -129)), h(&[0x48,0x81,0xc6,0x7f,0xff,0xff,0xff])); // add rsi,0xffffffffffffff7f
+        assert_eq!(enc(|a| a.imul_rri32(Rax, Rcx, 128)), h(&[0x48,0x69,0xc1,0x80,0x00,0x00,0x00])); // imul rax,rcx,0x80
+        assert_eq!(enc(|a| a.mov_ri(Rax, 4294967295)), h(&[0xb8,0xff,0xff,0xff,0xff])); // mov eax,0xffffffff
+        assert_eq!(enc(|a| a.mov_ri(R8, 4294967295)), h(&[0x41,0xb8,0xff,0xff,0xff,0xff])); // mov r8d,0xffffffff
+        assert_eq!(enc(|a| a.mov_ri(Rax, 4294967296)), h(&[0x48,0xb8,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00])); // movabs rax,0x100000000
+        assert_eq!(enc(|a| a.mov_ri(Rax, -2147483648)), h(&[0x48,0xc7,0xc0,0x00,0x00,0x00,0x80])); // mov rax,0xffffffff80000000
+        assert_eq!(enc(|a| a.mov_ri(Rax, -2147483649)), h(&[0x48,0xb8,0xff,0xff,0xff,0x7f,0xff,0xff,0xff,0xff])); // movabs rax,0xffffffff7fffffff
+        assert_eq!(enc(|a| a.store_i32(Rbp, -8, i32::MIN)), h(&[0x48,0xc7,0x45,0xf8,0x00,0x00,0x00,0x80])); // mov QWORD PTR [rbp-0x8],0xffffffff80000000
     }
 
     #[test]
@@ -247,14 +314,14 @@ mod tests {
         assert_eq!(enc(|a| a.setcc(Ne, R9)), h(&[0x41,0x0f,0x95,0xc1,0x4d,0x0f,0xb6,0xc9]));
         assert_eq!(enc(|a| { a.lea_rip(Rcx); }), h(&[0x48,0x8d,0x0d,0,0,0,0]));
         assert_eq!(enc(|a| { a.lea_rip(R10); }), h(&[0x4c,0x8d,0x15,0,0,0,0]));
-        assert_eq!(enc(|a| a.load8(Rax, Rbx, 4)), h(&[0x48,0x0f,0xb6,0x83,4,0,0,0]));
-        assert_eq!(enc(|a| a.load8(R9, R11, 0)), h(&[0x4d,0x0f,0xb6,0x8b,0,0,0,0]));
-        assert_eq!(enc(|a| a.store8(Rbx, 4, Rsi)), h(&[0x48,0x88,0xb3,4,0,0,0]));
-        assert_eq!(enc(|a| a.store8(R8, -1, Rdi)), h(&[0x49,0x88,0xb8,0xff,0xff,0xff,0xff]));
-        assert_eq!(enc(|a| a.store8(Rbp, 0, R9)), h(&[0x4c,0x88,0x8d,0,0,0,0]));
+        assert_eq!(enc(|a| a.load8(Rax, Rbx, 4)), h(&[0x48,0x0f,0xb6,0x43,0x04]));
+        assert_eq!(enc(|a| a.load8(R9, R11, 0)), h(&[0x4d,0x0f,0xb6,0x0b]));
+        assert_eq!(enc(|a| a.store8(Rbx, 4, Rsi)), h(&[0x48,0x88,0x73,0x04]));
+        assert_eq!(enc(|a| a.store8(R8, -1, Rdi)), h(&[0x49,0x88,0x78,0xff]));
+        assert_eq!(enc(|a| a.store8(Rbp, 0, R9)), h(&[0x4c,0x88,0x4d,0x00]));
         assert_eq!(enc(|a| a.and_ri32(Rax, 255)), h(&[0x48,0x81,0xe0,0xff,0,0,0]));
-        assert_eq!(enc(|a| a.add_ri32(Rcx, -5)), h(&[0x48,0x81,0xc1,0xfb,0xff,0xff,0xff]));
-        assert_eq!(enc(|a| a.sub_ri32(R9, 16)), h(&[0x49,0x81,0xe9,0x10,0,0,0]));
+        assert_eq!(enc(|a| a.add_ri32(Rcx, -5)), h(&[0x48,0x83,0xc1,0xfb]));
+        assert_eq!(enc(|a| a.sub_ri32(R9, 16)), h(&[0x49,0x83,0xe9,0x10]));
         assert_eq!(enc(|a| a.neg(Rdx)), h(&[0x48,0xf7,0xda]));
         assert_eq!(enc(|a| a.neg(R8)), h(&[0x49,0xf7,0xd8]));
         assert_eq!(enc(|a| a.test_rr(Rax, Rcx)), h(&[0x48,0x85,0xc8]));
@@ -276,10 +343,10 @@ mod tests {
         assert_eq!(enc(|a| { a.jcc_rel32(Ne); }), h(&[0x0f,0x85,0,0,0,0]));
         assert_eq!(enc(|a| { a.call_rel32(); }), h(&[0xe8,0,0,0,0]));
         assert_eq!(enc(|a| a.call_reg(R11)), h(&[0x41,0xff,0xd3]));
-        assert_eq!(enc(|a| a.load(R8, Rbp, -8)), h(&[0x4c,0x8b,0x85,0xf8,0xff,0xff,0xff]));
-        assert_eq!(enc(|a| a.load(Rax, R9, 8)), h(&[0x49,0x8b,0x81,8,0,0,0]));
-        assert_eq!(enc(|a| a.store(Rsp, 8, R10)), h(&[0x4c,0x89,0x94,0x24,8,0,0,0]));
-        assert_eq!(enc(|a| a.store(R8, 0, R9)), h(&[0x4d,0x89,0x88,0,0,0,0]));
+        assert_eq!(enc(|a| a.load(R8, Rbp, -8)), h(&[0x4c,0x8b,0x45,0xf8]));
+        assert_eq!(enc(|a| a.load(Rax, R9, 8)), h(&[0x49,0x8b,0x41,0x08]));
+        assert_eq!(enc(|a| a.store(Rsp, 8, R10)), h(&[0x4c,0x89,0x54,0x24,0x08]));
+        assert_eq!(enc(|a| a.store(R8, 0, R9)), h(&[0x4d,0x89,0x08]));
         assert_eq!(enc(|a| a.movq_xr(0, Rax)), h(&[0x66,0x48,0x0f,0x6e,0xc0]));
         assert_eq!(enc(|a| a.movq_xr(1, Rcx)), h(&[0x66,0x48,0x0f,0x6e,0xc9]));
         assert_eq!(enc(|a| a.movq_rx(Rax, 0)), h(&[0x66,0x48,0x0f,0x7e,0xc0]));
@@ -293,15 +360,15 @@ mod tests {
         assert_eq!(enc(|a| a.cvttsd2si(Rcx, 0)), h(&[0xf2,0x48,0x0f,0x2c,0xc8]));
         assert_eq!(enc(|a| a.setcc(A, Rax)), h(&[0x40,0x0f,0x97,0xc0,0x48,0x0f,0xb6,0xc0]));
         assert_eq!(enc(|a| a.setcc(Np, Rcx)), h(&[0x40,0x0f,0x9b,0xc1,0x48,0x0f,0xb6,0xc9]));
-        assert_eq!(enc(|a| a.mov_ri(R9, -1)), h(&[0x49,0xb9,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.mov_ri(R9, -1)), h(&[0x49,0xc7,0xc1,0xff,0xff,0xff,0xff]));
         assert_eq!(enc(|a| { a.call_rip_mem(); }), h(&[0xff,0x15,0,0,0,0]));
-        assert_eq!(enc(|a| a.and_ri32(Rsp, -16)), h(&[0x48,0x81,0xe4,0xf0,0xff,0xff,0xff]));
-        assert_eq!(enc(|a| a.sub_ri32(Rsp, 48)), h(&[0x48,0x81,0xec,0x30,0,0,0]));
-        assert_eq!(enc(|a| a.store(Rsp, 40, Rax)), h(&[0x48,0x89,0x84,0x24,0x28,0,0,0]));
-        assert_eq!(enc(|a| a.load(R9, Rbp, -16)), h(&[0x4c,0x8b,0x8d,0xf0,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.and_ri32(Rsp, -16)), h(&[0x48,0x83,0xe4,0xf0]));
+        assert_eq!(enc(|a| a.sub_ri32(Rsp, 48)), h(&[0x48,0x83,0xec,0x30]));
+        assert_eq!(enc(|a| a.store(Rsp, 40, Rax)), h(&[0x48,0x89,0x44,0x24,0x28]));
+        assert_eq!(enc(|a| a.load(R9, Rbp, -16)), h(&[0x4c,0x8b,0x4d,0xf0]));
         assert_eq!(enc(|a| a.mov_rr(Rsp, Rbp)), h(&[0x48,0x89,0xec]));
         assert_eq!(enc(|a| a.mov_rr(Rax, Rsp)), h(&[0x48,0x89,0xe0]));
-        assert_eq!(enc(|a| a.load(Rsi, Rbp, -24)), h(&[0x48,0x8b,0xb5,0xe8,0xff,0xff,0xff]));
+        assert_eq!(enc(|a| a.load(Rsi, Rbp, -24)), h(&[0x48,0x8b,0x75,0xe8]));
         assert_eq!(enc(|a| a.push(Rsp)), h(&[0x54]));
         assert_eq!(enc(|a| a.pop(Rsi)), h(&[0x5e]));
         assert_eq!(enc(|a| a.movq_xr(2, Rax)), h(&[0x66,0x48,0x0f,0x6e,0xd0]));
@@ -313,15 +380,15 @@ mod tests {
         assert_eq!(enc(|a| a.xor_rr(Rcx, Rcx)), h(&[0x48,0x31,0xc9]));
         assert_eq!(enc(|a| a.mov_rr(R9, Rdx)), h(&[0x49,0x89,0xd1]));
         assert_eq!(enc(|a| a.mov_rr(Rdx, Rsp)), h(&[0x48,0x89,0xe2]));
-        assert_eq!(enc(|a| a.load32(Rax, Rcx, 0)), h(&[0x8b,0x81,0,0,0,0]));
-        assert_eq!(enc(|a| a.load32(R8, R9, 16)), h(&[0x45,0x8b,0x81,0x10,0,0,0]));
-        assert_eq!(enc(|a| a.store32(Rcx, 0, Rax)), h(&[0x89,0x81,0,0,0,0]));
-        assert_eq!(enc(|a| a.store32(Rsp, 8, R10)), h(&[0x44,0x89,0x94,0x24,0x08,0,0,0]));
-        assert_eq!(enc(|a| a.lock_xadd64(Rcx, 0, Rax)), h(&[0xf0,0x48,0x0f,0xc1,0x81,0,0,0,0]));
-        assert_eq!(enc(|a| a.lock_xadd64(R8, 16, R9)), h(&[0xf0,0x4d,0x0f,0xc1,0x88,0x10,0,0,0]));
-        assert_eq!(enc(|a| a.lock_xadd32(Rcx, 0, Rax)), h(&[0xf0,0x0f,0xc1,0x81,0,0,0,0]));
-        assert_eq!(enc(|a| a.lock_cmpxchg32(Rcx, 0, Rdx)), h(&[0xf0,0x0f,0xb1,0x91,0,0,0,0]));
-        assert_eq!(enc(|a| a.xchg32(Rcx, 0, Rax)), h(&[0x87,0x81,0,0,0,0]));
+        assert_eq!(enc(|a| a.load32(Rax, Rcx, 0)), h(&[0x8b,0x01]));
+        assert_eq!(enc(|a| a.load32(R8, R9, 16)), h(&[0x45,0x8b,0x41,0x10]));
+        assert_eq!(enc(|a| a.store32(Rcx, 0, Rax)), h(&[0x89,0x01]));
+        assert_eq!(enc(|a| a.store32(Rsp, 8, R10)), h(&[0x44,0x89,0x54,0x24,0x08]));
+        assert_eq!(enc(|a| a.lock_xadd64(Rcx, 0, Rax)), h(&[0xf0,0x48,0x0f,0xc1,0x01]));
+        assert_eq!(enc(|a| a.lock_xadd64(R8, 16, R9)), h(&[0xf0,0x4d,0x0f,0xc1,0x48,0x10]));
+        assert_eq!(enc(|a| a.lock_xadd32(Rcx, 0, Rax)), h(&[0xf0,0x0f,0xc1,0x01]));
+        assert_eq!(enc(|a| a.lock_cmpxchg32(Rcx, 0, Rdx)), h(&[0xf0,0x0f,0xb1,0x11]));
+        assert_eq!(enc(|a| a.xchg32(Rcx, 0, Rax)), h(&[0x87,0x01]));
         assert_eq!(enc(|a| a.load_fs0(Rax)), h(&[0x64,0x48,0x8b,0x04,0x25,0,0,0,0]));
         assert_eq!(enc(|a| a.load_fs0(R8)), h(&[0x64,0x4c,0x8b,0x04,0x25,0,0,0,0]));
         assert_eq!(enc(|a| a.pause()), h(&[0xf3,0x90]));
