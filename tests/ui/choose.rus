@@ -1,0 +1,20 @@
+use ui
+use fs
+
+# Driven by xdotool (tests/run.rs, linux_ui_choose): every answer goes into ui_choose.txt.
+fn main():
+    let win = ui.window("ui_choose", 300, 200)
+    let text = win.textbox()
+    var log = ""
+    win.on_key(fn(key: str):
+        if key == "Escape": win.close()
+        if key == "F1":
+            match ui.choose("Save the changes?", ["_Save it", "Don't save", "Cancel"]):
+                some i: log = log + i.to_str() + " "
+                none: log = log + "none "
+            text.focus()
+    )
+    win.run()
+    match fs.write("ui_choose.txt", log):
+        ok: return
+        err e: ui.alert(e.message)

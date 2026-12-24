@@ -20,7 +20,7 @@ pub(crate) const LIBC: &str = "libc.so.6";
 pub(crate) const GLIB: &str = "libglib-2.0.so.0";
 pub(crate) const GOBJECT: &str = "libgobject-2.0.so.0";
 pub(crate) const GTK: &str = "libgtk-3.so.0";
-const CAIRO: &str = "libcairo.so.2";
+pub(crate) const CAIRO: &str = "libcairo.so.2";
 pub(crate) const PANGO: &str = "libpango-1.0.so.0";
 const PANGOCAIRO: &str = "libpangocairo-1.0.so.0";
 
@@ -1078,7 +1078,7 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
         m.data.push((n.into(), 8));
     }
     crate::ui_linux_widgets::add_widgets(m, threaded);
-    crate::ui_linux_apps::add_apps(m);
+    crate::ui_linux_apps::add_apps(m, threaded);
 }
 
 #[cfg(test)]
@@ -1137,6 +1137,10 @@ mod tests {
             ("ui_canvas_draw_cb", 3),
             ("ui_close_idle_cb", 1),
             ("ui_delete_cb", 3),
+            ("ui_release_cb", 3),
+            ("ui_width_cb", 3),
+            ("ui_width_for_height_cb", 4),
+            ("ui_real_class_cb", 2),
         ] {
             let f = m.funcs.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name} missing"));
             assert_eq!((f.abi, f.params.len()), (Abi::SysV, np), "{name}");

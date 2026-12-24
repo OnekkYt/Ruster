@@ -47,7 +47,7 @@ add prog 1 "$mine/win_files.rus"
 add panic 30 "$mine/threads_fail_together.rus"
 for n in ui_click ui_reentry ui_text ui_canvas ui_layout ui_widgets ui_timer ui_close_focus ui_sizes ui_timers2 ui_images ui_text_canvas; do add ui 1 "$mine/$n.rus"; done
 add ui 10 "$mine/ui_threads.rus"
-for n in ui_closed ui_draw_outside ui_panic_in_click ui_panic_in_draw ui_closed_row ui_panic_select ui_panic_timer ui_panic_set_ms; do add uipanic 1 "$mine/$n.rus"; done
+for n in ui_closed ui_draw_outside ui_panic_in_click ui_panic_in_draw ui_closed_row ui_panic_select ui_panic_timer ui_panic_set_ms ui_panic_choose; do add uipanic 1 "$mine/$n.rus"; done
 add uipanic 5 "$mine/ui_panic_in_worker.rus"
 cp "$mine"/ui_images.{png,jpg} "$pack/files/tests/"
 

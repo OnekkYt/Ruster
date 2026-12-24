@@ -8,7 +8,7 @@ use crate::runtime::{bin, bytes, call, cmp, count_loop, data, elem_at, k, load, 
 use crate::ui_linux::*;
 use crate::x86::Cond;
 
-const GDK: &str = "libgdk-3.so.0";
+pub(crate) const GDK: &str = "libgdk-3.so.0";
 
 const GTK_SELECTION_BROWSE: i64 = 2;
 const GTK_TREE_VIEW_COLUMN_FIXED: i64 = 2;
@@ -595,10 +595,11 @@ fn ui_dialog_parent() -> Func {
     end(f, Some(r))
 }
 
-/// ui_message(msg, type, buttons, loc) -> response (low 32 bits): a GtkMessageDialog, modal to the open window if any.
+/// ui_message(msg, type, buttons, options, loc) -> response (low 32 bits): a GtkMessageDialog, modal to the open window if any.
+/// options: a list of more buttons, whose responses are 0, 1, ..., or 0.
 fn ui_message() -> Func {
-    let (mut f, p) = func("ui_message", 4);
-    let parent = call(&mut f, "ui_dialog_parent", vec![p[3]]);
+    let (mut f, p) = func("ui_message", 5);
+    let parent = call(&mut f, "ui_dialog_parent", vec![p[4]]);
     let (flags, fmt, yes) = (k(&mut f, GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT), data(&mut f, "ui_fmt_s"), k(&mut f, GTK_RESPONSE_YES));
     let (kind, buttons) = (p[1], p[2]);
     let dlg = with_cstr(&mut f, p[0], |f, c| sysv(f, GTK, "gtk_message_dialog_new", vec![parent, flags, kind, buttons, fmt, c]));
@@ -611,6 +612,19 @@ fn ui_message() -> Func {
     f.switch_to(titled);
     sysv_void(&mut f, GTK, "gtk_window_set_title", vec![dlg, title]);
     sysv_void(&mut f, GTK, "gtk_dialog_set_default_response", vec![dlg, yes]); // nothing when it has no such button
+    let (more, run, zero) = (f.block(), f.block(), k(&mut f, 0));
+    f.push(Branch(p[3], more, run));
+    f.switch_to(more);
+    let n = load(&mut f, p[3], 16);
+    count_loop(&mut f, n, 1, |f, i| {
+        let at = elem_at(f, p[3], i);
+        let s = load(f, at, 0);
+        let button = with_cstr(f, s, |f, c| sysv(f, GTK, "gtk_dialog_add_button", vec![dlg, c, i]));
+        sysv_void(f, GTK, "gtk_button_set_use_underline", vec![button, zero]); // else "a_b" would lose its line
+    });
+    sysv_void(&mut f, GTK, "gtk_dialog_set_default_response", vec![dlg, zero]);
+    f.push(Jump(run));
+    f.switch_to(run);
     let r = sysv(&mut f, GTK, "gtk_dialog_run", vec![dlg]);
     sysv_void(&mut f, GTK, "gtk_widget_destroy", vec![dlg]);
     sysv_void(&mut f, GOBJECT, "g_object_unref", vec![dlg]);
@@ -623,9 +637,23 @@ fn rt_ui_message(name: &str, threaded: bool, kind: i64, buttons: i64) -> Func {
     let (msg, loc) = (p[0], p[1]);
     main_thread_only(&mut f, threaded, loc);
     let (kind, buttons, yes) = (k(&mut f, kind), k(&mut f, buttons), k(&mut f, GTK_RESPONSE_YES & 0xffff_ffff));
-    let r = call(&mut f, "ui_message", vec![msg, kind, buttons, loc]);
+    let none = k(&mut f, 0);
+    let r = call(&mut f, "ui_message", vec![msg, kind, buttons, none, loc]);
     let r = cmp(&mut f, Cond::E, r, yes);
     end(f, (name == "rt_ui_ask").then_some(r))
+}
+
+/// rt_ui_choose(msg, options, loc) -> `int?`
+fn rt_ui_choose(threaded: bool) -> Func {
+    let (mut f, p) = func("rt_ui_choose", 3);
+    main_thread_only(&mut f, threaded, p[2]);
+    let (n, zero, kind) = (load(&mut f, p[1], 16), k(&mut f, 0), k(&mut f, GTK_MESSAGE_QUESTION));
+    let empty = cmp(&mut f, Cond::E, n, zero);
+    panic_if(&mut f, empty, "msg_ui_choose", p[2]);
+    let r = call(&mut f, "ui_message", vec![p[0], kind, zero, p[1], p[2]]); // zero: GTK_BUTTONS_NONE
+    let some = cmp(&mut f, Cond::L, r, n); // GTK's own responses are negative: as 32 bits without a sign more than any index
+    ret_int_opt(&mut f, r, some);
+    f.finish()
 }
 
 /// rt_ui_open_file(loc), rt_ui_save_file(name, loc) -> `str?`, starting in the current folder.
@@ -959,7 +987,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         ui_dialog_parent(), ui_message(),
         rt_ui_message("rt_ui_alert", threaded, GTK_MESSAGE_INFO, GTK_BUTTONS_OK),
         rt_ui_message("rt_ui_ask", threaded, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO),
-        rt_ui_file("rt_ui_open_file", threaded, false), rt_ui_file("rt_ui_save_file", threaded, true),
+        rt_ui_choose(threaded), rt_ui_file("rt_ui_open_file", threaded, false), rt_ui_file("rt_ui_save_file", threaded, true),
         set_handler("rt_ui_canvas_on_click", HANDLER2),
         set_handler("rt_ui_on_drag", HANDLER3),
         set_handler("rt_ui_on_release", HANDLER4),
@@ -968,6 +996,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_on_key(), ui_key_name(), ui_key_cb(), set_handler("rt_ui_on_close", ON_CLOSE),
     ]);
     m.rodata.push(("msg_ui_timer".into(), lp(b"timer needs at least 1 ms")));
+    m.rodata.push(("msg_ui_choose".into(), lp(b"choose needs at least one option")));
     for (n, s) in [
         ("ui_dialog_title", &b"Ruster\0"[..]), ("ui_open_title", b"Open\0"), ("ui_save_title", b"Save\0"), ("ui_here", b".\0"),
         ("ui_fmt_s", b"%s\0"), ("ui_empty", b"\0"), ("ui_css_list", b"* { -GtkComboBox-appears-as-list: 1; }\0"), ("ui_prop_text", b"text\0"), ("ui_prop_ellipsize", b"ellipsize\0"),
