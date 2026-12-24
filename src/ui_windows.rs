@@ -1370,6 +1370,24 @@ mod tests {
         m
     }
 
+    /// What follows a jump or return in a block could run in place of the block it falls through to.
+    #[test]
+    fn blocks_end_with_their_only_jump() {
+        for (leak, target, gui, threaded) in [
+            (true, Target::Windows, true, true), (false, Target::Windows, true, false), (true, Target::Windows, false, true),
+            (true, Target::Linux, false, true), (false, Target::Linux, false, false),
+        ] {
+            let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
+            crate::runtime::add_runtime(&mut m, leak, target, gui, threaded);
+            for f in &m.funcs {
+                for b in &f.blocks {
+                    let end = b.iter().position(|i| matches!(i, Jump(_) | Branch(..) | Ret(_) | Trap));
+                    assert!(b.is_empty() || end == Some(b.len() - 1), "{}: {:?}", f.name, b);
+                }
+            }
+        }
+    }
+
     fn calls(m: &Module, f: &str, callee: &str) -> bool {
         let f = m.funcs.iter().find(|x| x.name == f).unwrap();
         f.blocks.iter().flatten().any(|i| matches!(i, Call(_, n, _) if n == callee))
