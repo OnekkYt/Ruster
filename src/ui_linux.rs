@@ -7,7 +7,8 @@
 //! Widget object (`ui_widget_drop`; also a box, a menu, a menu item and a timer; all are in the window's children list):
 //! [16] GObject*, [24] closed, [32] handler closure (owned), [40] by kind: cairo_t* of a canvas while draw runs, GtkBox*
 //! of a box, last selected index of a list box; [48], [56] more handler closures (owned), [64] GSource id of a timer or of a
-//! text box that is about to run its on_change.
+//! text box that is about to run its on_change, [72] a fourth handler closure (owned), [80] by kind: size of the text a canvas
+//! draws, or of a label's; 0 for the usual one; [88] colour of a label (1 << 24 | r << 16 | g << 8 | b) or 0.
 //! Layout: every box is a GtkBox; the children that share its free space have the same size through a GtkSizeGroup
 //! (GtkBox alone would share only what is left over beyond their natural sizes), and are expanded by GTK's
 //! hexpand/vexpand, which spreads from a widget to the boxes around it.
@@ -20,6 +21,7 @@ pub(crate) const GLIB: &str = "libglib-2.0.so.0";
 pub(crate) const GOBJECT: &str = "libgobject-2.0.so.0";
 pub(crate) const GTK: &str = "libgtk-3.so.0";
 const CAIRO: &str = "libcairo.so.2";
+pub(crate) const PANGO: &str = "libpango-1.0.so.0";
 const PANGOCAIRO: &str = "libpangocairo-1.0.so.0";
 
 // Window object fields
@@ -43,7 +45,11 @@ pub(crate) const LAST_INDEX: i32 = 40;
 pub(crate) const HANDLER2: i32 = 48;
 pub(crate) const HANDLER3: i32 = 56;
 pub(crate) const SOURCE: i32 = 64;
-const WIDGET_SIZE: i64 = 72;
+pub(crate) const HANDLER4: i32 = 72;
+pub(crate) const TEXT_SIZE: i32 = 80;
+pub(crate) const COLOR: i32 = 88;
+const WIDGET_SIZE: i64 = 96;
+const HANDLERS: [i32; 4] = [HANDLER, HANDLER2, HANDLER3, HANDLER4];
 
 /// `ui_attach_widget`: shares the free width of a row, the free height of a column.
 pub(crate) const WIDE: i64 = 1;
@@ -311,7 +317,7 @@ fn ui_on_destroy() -> Func {
     count_loop(&mut f, n, 1, |f, i| {
         let a = elem_at(f, kids, i);
         let w = load(f, a, 0);
-        for slot in [HANDLER, HANDLER2, HANDLER3] {
+        for slot in HANDLERS {
             let cb = load(f, w, slot);
             f.push(Store(w, slot, zero));
             f.push(Call(None, "rt_dec".into(), vec![cb]));
@@ -388,7 +394,7 @@ fn ui_window_drop() -> Func {
 fn ui_widget_drop() -> Func {
     let mut f = FnBuilder::new("ui_widget_drop", 1);
     let w = f.param(0);
-    for slot in [HANDLER, HANDLER2, HANDLER3] {
+    for slot in HANDLERS {
         let cb = load(&mut f, w, slot);
         f.push(Call(None, "rt_dec".into(), vec![cb]));
     }
@@ -567,7 +573,7 @@ fn ui_new_widget() -> Func {
     let (size, drop) = (k(&mut f, WIDGET_SIZE), f.vreg());
     f.push(AddrFunc(drop, "ui_widget_drop".into()));
     let w = call(&mut f, "rt_alloc", vec![size, drop]);
-    for (off, v) in [(GTK_WIDGET, gw), (CLOSED, zero), (HANDLER, zero), (CAIRO_CR, zero), (HANDLER2, zero), (HANDLER3, zero), (SOURCE, zero)] {
+    for (off, v) in [(GTK_WIDGET, gw), (CLOSED, zero), (HANDLER, zero), (CAIRO_CR, zero), (HANDLER2, zero), (HANDLER3, zero), (SOURCE, zero), (HANDLER4, zero), (TEXT_SIZE, zero), (COLOR, zero)] {
         f.push(Store(w, off, v));
     }
     let win = data(&mut f, "ui_window");
@@ -844,7 +850,7 @@ fn rt_ui_canvas() -> Func {
     let cv = call(&mut f, "ui_attach_widget", vec![win, da, da, share]);
     let events = k(&mut f, crate::ui_linux_widgets::CANVAS_EVENTS);
     sysv_void(&mut f, GTK, "gtk_widget_add_events", vec![da, events]);
-    for (sig, cb) in [("ui_sig_draw", "ui_canvas_draw_cb"), ("ui_sig_press", "ui_press_cb"), ("ui_sig_motion", "ui_drag_cb")] {
+    for (sig, cb) in [("ui_sig_draw", "ui_canvas_draw_cb"), ("ui_sig_press", "ui_press_cb"), ("ui_sig_motion", "ui_drag_cb"), ("ui_sig_release", "ui_release_cb")] {
         connect(&mut f, da, sig, cb, cv);
     }
     f.push(Ret(Some(cv)));
@@ -872,6 +878,7 @@ fn ui_canvas_draw_cb() -> Func {
     f.push(Call(None, "rt_inc".into(), vec![cv]));
     let prev_cr = load(&mut f, cv, CAIRO_CR);
     f.push(Store(cv, CAIRO_CR, cr));
+    f.push(Store(cv, TEXT_SIZE, zero));
     let painting = data(&mut f, "ui_painting");
     let pn = load(&mut f, painting, 0);
     let pn = bin(&mut f, BinOp::Add, pn, one);
@@ -881,6 +888,7 @@ fn ui_canvas_draw_cb() -> Func {
     let pn = bin(&mut f, BinOp::Sub, pn, one);
     f.push(Store(painting, 0, pn));
     f.push(Store(cv, CAIRO_CR, prev_cr));
+    f.push(Store(cv, TEXT_SIZE, zero)); // text_width() outside on_draw is about the usual size
     f.push(Call(None, "rt_dec".into(), vec![cv]));
     f.push(Jump(done));
     f.switch_to(done);
@@ -1004,14 +1012,26 @@ fn rt_ui_fill_rect() -> Func {
     f.finish()
 }
 
-fn rt_ui_draw_text() -> Func {
-    let mut f = FnBuilder::new("rt_ui_draw_text", 5);
-    let (cv, x, y, s, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
-    let cr = call(&mut f, "ui_canvas_cr", vec![cv, loc]);
+/// ui_text_layout(cv, s) -> new PangoLayout* of s in the size that text_size set.
+fn ui_text_layout() -> Func {
+    let mut f = FnBuilder::new("ui_text_layout", 2);
+    let (cv, s) = (f.param(0), f.param(1));
     let da = load(&mut f, cv, GTK_WIDGET);
     let ct = call(&mut f, "ui_utf8_cstr", vec![s]);
     let layout = sysv(&mut f, GTK, "gtk_widget_create_pango_layout", vec![da, ct]);
     sysv_void(&mut f, GLIB, "g_free", vec![ct]);
+    let attrs = call(&mut f, "ui_text_attrs", vec![cv]);
+    sysv_void(&mut f, PANGO, "pango_layout_set_attributes", vec![layout, attrs]);
+    sysv_void(&mut f, PANGO, "pango_attr_list_unref", vec![attrs]);
+    f.push(Ret(Some(layout)));
+    f.finish()
+}
+
+fn rt_ui_draw_text() -> Func {
+    let mut f = FnBuilder::new("rt_ui_draw_text", 5);
+    let (cv, x, y, s, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
+    let cr = call(&mut f, "ui_canvas_cr", vec![cv, loc]);
+    let layout = call(&mut f, "ui_text_layout", vec![cv, s]);
     let (xf, yf) = (int_to_f(&mut f, x), int_to_f(&mut f, y));
     cairo_void(&mut f, "cairo_move_to", vec![cr], vec![xf, yf]);
     sysv_void(&mut f, PANGOCAIRO, "pango_cairo_show_layout", vec![cr, layout]);
@@ -1031,7 +1051,7 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
         rt_ui_canvas(), ui_canvas_draw_cb(), rt_ui_on_draw(), rt_ui_redraw(),
         rt_ui_extent("rt_ui_width", "gtk_widget_get_allocated_width"),
         rt_ui_extent("rt_ui_height", "gtk_widget_get_allocated_height"),
-        ui_canvas_cr(), rt_ui_color(), rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(),
+        ui_canvas_cr(), rt_ui_color(), rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), ui_text_layout(), rt_ui_draw_text(),
     ]);
     for (n, s) in [
         ("msg_ui_closed", "the window is closed"),
@@ -1050,6 +1070,7 @@ pub fn add_ui_linux(m: &mut Module, threaded: bool) {
         ("ui_sig_destroy", b"destroy\0"),
         ("ui_sig_clicked", b"clicked\0"),
         ("ui_sig_draw", b"draw\0"),
+        ("ui_sig_release", b"button-release-event\0"),
     ] {
         m.rodata.push((n.into(), s.to_vec()));
     }

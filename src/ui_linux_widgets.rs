@@ -28,6 +28,7 @@ const G_TYPE_STRING: i64 = 16 << 2;
 const G_PRIORITY_DEFAULT_IDLE: i64 = 200;
 const G_PRIORITY_HIGH: i64 = -100;
 const GDK_BUTTON_PRESS: i64 = 4;
+const GDK_BUTTON_RELEASE: i64 = 7;
 const GDK_CONTROL_MASK: i64 = 1 << 2;
 const GDK_MOD1_MASK: i64 = 1 << 3; // Alt
 const GDK_BUTTON1_MASK: i64 = 1 << 8;
@@ -672,10 +673,14 @@ fn rt_ui_file(name: &str, threaded: bool, save: bool) -> Func {
     end(f, Some(r))
 }
 
-/// ui_press_cb / ui_drag_cb(gw, event, cv) -> FALSE (Abi::SysV): calls the closure in `slot` with the mouse position
-/// when the left button goes down (once for a double click), or when the mouse moves with it down. A click takes the
-/// keyboard from the widget that had it.
-fn ui_mouse_cb(name: &str, slot: i32, press: bool) -> Func {
+/// What a mouse handler of a canvas waits for.
+#[derive(Clone, Copy, PartialEq)]
+enum Mouse { Press, Drag, Release }
+
+/// ui_press_cb / ui_drag_cb / ui_release_cb(gw, event, cv) -> FALSE (Abi::SysV): calls the closure in `slot` with the mouse
+/// position when the left button goes down (once for a double click), when the mouse moves with it down, or when it goes
+/// up again: GTK sends that to the widget where it went down. A click takes the keyboard from the widget that had it.
+fn ui_mouse_cb(name: &str, slot: i32, what: Mouse) -> Func {
     let (mut f, p) = func(name, 3);
     let (ev, cv) = (p[1], p[2]);
     let (zero, size, eight) = (k(&mut f, 0), k(&mut f, 16), k(&mut f, 8));
@@ -687,8 +692,8 @@ fn ui_mouse_cb(name: &str, slot: i32, press: bool) -> Func {
     let y_at = bin(&mut f, BinOp::Add, x_at, eight);
     let free = f.block();
     f.push(Store(x_at, 0, zero));
-    let ours_now = if press {
-        let (want, left) = (k(&mut f, GDK_BUTTON_PRESS), k(&mut f, 1));
+    let ours_now = if what != Mouse::Drag {
+        let (want, left) = (k(&mut f, if what == Mouse::Press { GDK_BUTTON_PRESS } else { GDK_BUTTON_RELEASE }), k(&mut f, 1));
         let kind = sysv(&mut f, GDK, "gdk_event_get_event_type", vec![ev]);
         let kind = u32_mask(&mut f, kind);
         let single = cmp(&mut f, Cond::E, kind, want);
@@ -718,7 +723,7 @@ fn ui_mouse_cb(name: &str, slot: i32, press: bool) -> Func {
         bin(&mut f, BinOp::Sub, i, shift)
     });
     f.push(Call(None, "rt_mem_free".into(), vec![x_at]));
-    if press {
+    if what == Mouse::Press {
         let top = sysv(&mut f, GTK, "gtk_widget_get_toplevel", vec![p[0]]);
         sysv_void(&mut f, GTK, "gtk_window_set_focus", vec![top, zero]);
     }
@@ -747,6 +752,7 @@ fn rt_ui_circle(name: &str, fill: bool) -> Func {
     let r = if fill { fbin(&mut f, FOp::Add, r, half) } else { r };
     cairo_void(&mut f, "cairo_new_path", vec![cr], vec![]); // text() leaves a point that would be joined to the circle
     cairo_void(&mut f, "cairo_arc", vec![cr], vec![x, y, r, from, to]);
+    cairo_void(&mut f, "cairo_close_path", vec![cr], vec![]); // a thick line would show where its ends meet
     cairo_void(&mut f, if fill { "cairo_fill" } else { "cairo_stroke" }, vec![cr], vec![]);
     f.push(Jump(done));
     f.switch_to(done);
@@ -956,7 +962,8 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_file("rt_ui_open_file", threaded, false), rt_ui_file("rt_ui_save_file", threaded, true),
         set_handler("rt_ui_canvas_on_click", HANDLER2),
         set_handler("rt_ui_on_drag", HANDLER3),
-        ui_mouse_cb("ui_press_cb", HANDLER2, true), ui_mouse_cb("ui_drag_cb", HANDLER3, false),
+        set_handler("rt_ui_on_release", HANDLER4),
+        ui_mouse_cb("ui_press_cb", HANDLER2, Mouse::Press), ui_mouse_cb("ui_drag_cb", HANDLER3, Mouse::Drag), ui_mouse_cb("ui_release_cb", HANDLER4, Mouse::Release),
         rt_ui_circle("rt_ui_circle", false), rt_ui_circle("rt_ui_fill_circle", true),
         rt_ui_on_key(), ui_key_name(), ui_key_cb(), set_handler("rt_ui_on_close", ON_CLOSE),
     ]);

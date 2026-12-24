@@ -2717,7 +2717,7 @@ mod linux_ui_tests {
     /// The self-tests of the milestone 9 widgets, layout and timers.
     #[test]
     fn linux_ui_widget_self_tests() {
-        for name in ["ui_layout", "ui_widgets", "ui_timer", "ui_close_focus", "ui_sizes", "ui_timers2"] {
+        for name in ["ui_layout", "ui_widgets", "ui_timer", "ui_close_focus", "ui_sizes", "ui_timers2", "ui_text_canvas"] {
             let (out, txt) = run_winpack_self_test(name);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!((out.status.code(), &*err, &*txt), (Some(0), "", "ok"), "{name}");
@@ -2748,11 +2748,12 @@ mod linux_ui_tests {
         // The canvas starts 8 px from the corner of the window. No window manager runs here to give the window the focus.
         let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_input$' | tail -1)
             sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3
-            xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
+            xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1 click 3 sleep 0.1
+            xdotool mousemove 58 58 sleep 0.1 mousedown 1 sleep 0.1 mousemove 458 28 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
             xdotool key --delay 80 w Down mousemove 200 118 click 1 sleep 0.1 key --delay 80 a Return F5 ctrl+s ctrl+c ctrl+Left Tab Down Return x Tab space Return Tab space Return Left Tab y Tab space Escape");
         let txt = std::fs::read_to_string(dir.join("ui_input.txt")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        let want = "click 20 20; drag 30 40; key w; key Down; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
+        let want = "click 20 20; drag 30 40; release 30 40; click 50 50; drag 450 20; release 450 20; key w; key Down; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
             key  ; check true; key Enter; button; button; key Left; beside; key Escape; ";
         assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
     }
@@ -2976,11 +2977,11 @@ mod linux_ui_tests {
                 assert!(libs.iter().any(|l| l == req), "{name}: missing {req} in {libs:?}");
             }
             if matches!(name, "canvas_demo.rus" | "notes.rus") {
-                for req in ["libcairo.so.2", "libpangocairo-1.0.so.0"] {
+                for req in ["libcairo.so.2", "libpango-1.0.so.0", "libpangocairo-1.0.so.0"] {
                     assert!(libs.iter().any(|l| l == req), "{name}: missing {req} in {libs:?}");
                 }
             } else {
-                for un in ["libcairo.so.2", "libpangocairo-1.0.so.0"] {
+                for un in ["libcairo.so.2", "libpango-1.0.so.0", "libpangocairo-1.0.so.0"] {
                     assert!(!libs.iter().any(|l| l == un), "{name}: unexpected {un} in {libs:?}");
                 }
             }

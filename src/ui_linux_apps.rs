@@ -1,4 +1,4 @@
-//! `ui` runtime for the Linux target, third part (milestone 10): set_width.
+//! `ui` runtime for the Linux target, third part (milestone 10): set_width, text sizes, line widths, looks of labels.
 //! The objects and the layout are described in `ui_linux.rs`.
 //! set_width: GTK knows only a smallest width, and asks each widget for it through its class. So a widget with a width of
 //! its own gets a copy of its class whose two functions for the width answer with that, the data "ui_width" of the
@@ -15,6 +15,7 @@ const CLASS_WIDTH_FOR_HEIGHT: i32 = 312;
 const CLASS_WIDTH: i32 = 320;
 const TYPE_QUERY_SIZE: i64 = 24; // GTypeQuery: [16] class_size (32 bits)
 const MAX_WIDTH: i64 = 32767; // of a window in X11
+const MAX_SIZE: i64 = 1000; // of a text or line
 
 /// The two class functions `name(gw, [height,] min*, natural*)` (Abi::SysV): both are the data "ui_width", or 1.
 fn ui_width_cb(name: &str, nparams: u32) -> Func {
@@ -266,10 +267,98 @@ fn rt_ui_set_width() -> Func {
     end(f, None)
 }
 
+/// ui_text_attrs(w) -> new PangoAttrList* with the size and colour set for w, a canvas or label.
+fn ui_text_attrs() -> Func {
+    let (mut f, p) = func("ui_text_attrs", 1);
+    let list = sysv(&mut f, PANGO, "pango_attr_list_new", vec![]);
+    let (size, color) = (load(&mut f, p[0], TEXT_SIZE), load(&mut f, p[0], COLOR));
+    when(&mut f, size, |f| {
+        let ten = k(f, 10); // PANGO_SCALE is 1024
+        let units = bin(f, BinOp::Shl, size, ten);
+        let a = sysv(f, PANGO, "pango_attr_size_new_absolute", vec![units]);
+        sysv_void(f, PANGO, "pango_attr_list_insert", vec![list, a]);
+    });
+    when(&mut f, color, |f| {
+        let rgb = [16, 8, 0].map(|shift| {
+            let (shift, byte, wide) = (k(f, shift), k(f, 255), k(f, 257)); // 255 becomes 65535
+            let c = bin(f, BinOp::Shr, color, shift);
+            let c = bin(f, BinOp::And, c, byte);
+            bin(f, BinOp::Mul, c, wide)
+        });
+        let a = sysv(f, PANGO, "pango_attr_foreground_new", rgb.to_vec());
+        sysv_void(f, PANGO, "pango_attr_list_insert", vec![list, a]);
+    });
+    end(f, Some(list))
+}
+
+/// rt_ui_text_size(cv, px, loc): for the rest of this on_draw.
+fn rt_ui_text_size() -> Func {
+    let (mut f, p) = func("rt_ui_text_size", 3);
+    call(&mut f, "ui_canvas_cr", vec![p[0], p[2]]);
+    let px = clamp(&mut f, p[1], 1, MAX_SIZE);
+    f.push(Store(p[0], TEXT_SIZE, px));
+    end(f, None)
+}
+
+fn rt_ui_text_width() -> Func {
+    let (mut f, p) = method("rt_ui_text_width", 3);
+    let (layout, size, zero) = (call(&mut f, "ui_text_layout", vec![p[0], p[1]]), k(&mut f, 8), k(&mut f, 0));
+    let at = call(&mut f, "rt_mem_alloc", vec![size]);
+    sysv_void(&mut f, PANGO, "pango_layout_get_pixel_size", vec![layout, at, zero]);
+    let w = f.vreg();
+    f.push(Load32(w, at, 0));
+    f.push(Call(None, "rt_mem_free".into(), vec![at]));
+    sysv_void(&mut f, GOBJECT, "g_object_unref", vec![layout]);
+    end(f, Some(w))
+}
+
+/// rt_ui_line_width(cv, px, loc): for the rest of this on_draw, with round ends and joins.
+fn rt_ui_line_width() -> Func {
+    let (mut f, p) = func("rt_ui_line_width", 3);
+    let (cr, round) = (call(&mut f, "ui_canvas_cr", vec![p[0], p[2]]), k(&mut f, 1)); // CAIRO_LINE_CAP_ROUND, _JOIN_ROUND
+    let px = clamp(&mut f, p[1], 1, MAX_SIZE);
+    let px = int_to_f(&mut f, px);
+    cairo_void(&mut f, "cairo_set_line_width", vec![cr], vec![px]);
+    cairo_void(&mut f, "cairo_set_line_cap", vec![cr, round], vec![]);
+    cairo_void(&mut f, "cairo_set_line_join", vec![cr, round], vec![]);
+    end(f, None)
+}
+
+/// ui_label_look(w): GTK keeps it when the text changes.
+fn ui_label_look() -> Func {
+    let (mut f, p) = func("ui_label_look", 1);
+    let (gw, attrs) = (load(&mut f, p[0], GTK_WIDGET), call(&mut f, "ui_text_attrs", vec![p[0]]));
+    sysv_void(&mut f, GTK, "gtk_label_set_attributes", vec![gw, attrs]);
+    sysv_void(&mut f, PANGO, "pango_attr_list_unref", vec![attrs]);
+    end(f, None)
+}
+
+fn rt_ui_label_size() -> Func {
+    let (mut f, p) = method("rt_ui_label_size", 3);
+    let px = clamp(&mut f, p[1], 1, MAX_SIZE);
+    f.push(Store(p[0], TEXT_SIZE, px));
+    f.push(Call(None, "ui_label_look".into(), vec![p[0]]));
+    end(f, None)
+}
+
+fn rt_ui_label_color() -> Func {
+    let (mut f, p) = method("rt_ui_label_color", 5);
+    let (mut rgb, eight) = (k(&mut f, 1), k(&mut f, 8)); // the 1 ends up as 1 << 24
+    for &c in &p[1..4] {
+        let c = clamp(&mut f, c, 0, 255);
+        rgb = bin(&mut f, BinOp::Shl, rgb, eight);
+        rgb = bin(&mut f, BinOp::Or, rgb, c);
+    }
+    f.push(Store(p[0], COLOR, rgb));
+    f.push(Call(None, "ui_label_look".into(), vec![p[0]]));
+    end(f, None)
+}
+
 pub(crate) fn add_apps(m: &mut Module) {
     m.funcs.extend([
         ui_width_cb("ui_width_cb", 3), ui_width_cb("ui_width_for_height_cb", 4), ui_own_class(), ui_real_class(), ui_real_class_cb(),
         ui_share_again(), ui_button_dots(), ui_fix_width(), ui_free_width(), rt_ui_set_width(),
+        ui_text_attrs(), rt_ui_text_size(), rt_ui_text_width(), rt_ui_line_width(), ui_label_look(), rt_ui_label_size(), rt_ui_label_color(),
     ]);
     for (n, s) in [("ui_width", &b"ui_width\0"[..]), ("ui_css_narrow", b"button, entry { padding-left: 2px; padding-right: 2px; }\0")] {
         m.rodata.push((n.into(), s.to_vec()));
