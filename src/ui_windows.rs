@@ -23,6 +23,8 @@ use crate::x86::Cond;
 
 #[path = "ui_windows_widgets.rs"]
 mod widgets;
+#[path = "ui_windows_images.rs"]
+mod images;
 use widgets::{first_focus, laid_out, widget, when};
 
 const USER32: &str = "user32.dll";
@@ -1365,6 +1367,7 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
         rt_ui_extent("rt_ui_width", 0), rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(),
         rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(), rt_ui_line_width(), ui_font(), rt_ui_text_size(), rt_ui_text_width(), ui_canvas_proc(leak_check)]);
     widgets::add_widgets(m, threaded);
+    images::add_images(m, threaded);
     add_portable_helpers(m);
     for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"), ("msg_ui_create", "cannot create the window")] {

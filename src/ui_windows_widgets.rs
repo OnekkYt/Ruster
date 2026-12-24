@@ -78,7 +78,7 @@ pub(super) fn ret_when(f: &mut FnBuilder, c: V, v: Option<V>) {
 }
 
 /// c ? a : b
-fn pick(f: &mut FnBuilder, c: V, a: V, b: V) -> V {
+pub(super) fn pick(f: &mut FnBuilder, c: V, a: V, b: V) -> V {
     let r = f.vreg();
     f.push(Copy(r, b));
     when(f, c, |f| f.push(Copy(r, a)));

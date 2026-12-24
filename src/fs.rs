@@ -39,6 +39,15 @@ pub(crate) fn result(f: &mut FnBuilder, tag: i64, payload: V) -> V {
     o
 }
 
+/// New `err` result with the message `msg` (a str, moves in).
+pub(crate) fn err_result(f: &mut FnBuilder, msg: V) -> V {
+    let (size, drop) = (k(f, 24), f.vreg());
+    f.push(AddrFunc(drop, "rt_error_drop".into()));
+    let err = call(f, "rt_alloc", vec![size, drop]);
+    f.push(Store(err, 16, msg));
+    result(f, 1, err)
+}
+
 /// rt_fs_cpath(path) -> new NUL-terminated copy (rt_mem_alloc block, caller frees), or -22 (EINVAL) if the path
 /// holds a NUL, or -36 (ENAMETOOLONG) if it is 4096 bytes or longer: Linux's PATH_MAX, checked here so both targets agree.
 fn rt_fs_cpath() -> Func {
@@ -108,11 +117,7 @@ fn rt_fs_fail() -> Func {
     f.push(Copy(msg, m));
     f.push(Jump(done));
     f.switch_to(done);
-    let (size, drop) = (k(&mut f, 24), f.vreg());
-    f.push(AddrFunc(drop, "rt_error_drop".into()));
-    let err = call(&mut f, "rt_alloc", vec![size, drop]);
-    f.push(Store(err, 16, msg));
-    let r = result(&mut f, 1, err);
+    let r = err_result(&mut f, msg);
     f.push(Ret(Some(r)));
     f.finish()
 }
