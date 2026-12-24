@@ -1051,23 +1051,27 @@ fn rt_send_copy() -> Func { copy_entry("rt_send_copy", 1) }
 
 // ---- strings: header, [16] len, [24..] bytes ----
 
-/// rt_memcpy(dst, src, n): copy n bytes.
+/// rt_memcpy(dst, src, n): copy n bytes, 8 at a time and the last few one by one; the ranges must not overlap.
 fn rt_memcpy() -> Func {
     let mut f = FnBuilder::new("rt_memcpy", 3);
     let (dst, src, n) = (f.param(0), f.param(1), f.param(2));
-    let (head, body, done) = (f.block(), f.block(), f.block());
-    let (i, one) = (k(&mut f, 0), k(&mut f, 1));
-    f.push(Jump(head));
-    f.switch_to(head);
-    let more = cmp(&mut f, Cond::L, i, n);
-    f.push(Branch(more, body, done));
-    f.switch_to(body);
-    let (s, d, c) = (bin(&mut f, BinOp::Add, src, i), bin(&mut f, BinOp::Add, dst, i), f.vreg());
-    f.push(Load8(c, s, 0));
-    f.push(Store8(d, 0, c));
-    f.push(Bin(BinOp::Add, i, i, one));
-    f.push(Jump(head));
-    f.switch_to(done);
+    let end = bin(&mut f, BinOp::Add, src, n);
+    for step in [8, 1] {
+        let (head, body, done) = (f.block(), f.block(), f.block());
+        let (room, st, c) = (k(&mut f, step - 1), k(&mut f, step), f.vreg());
+        let lim = bin(&mut f, BinOp::Sub, end, room);
+        f.push(Jump(head));
+        f.switch_to(head);
+        let more = cmp(&mut f, Cond::L, src, lim);
+        f.push(Branch(more, body, done));
+        f.switch_to(body);
+        f.push(if step == 8 { Load(c, src, 0) } else { Load8(c, src, 0) });
+        f.push(if step == 8 { Store(dst, 0, c) } else { Store8(dst, 0, c) });
+        f.push(Bin(BinOp::Add, src, src, st));
+        f.push(Bin(BinOp::Add, dst, dst, st));
+        f.push(Jump(head));
+        f.switch_to(done);
+    }
     f.push(Ret(None));
     f.finish()
 }
@@ -1100,29 +1104,40 @@ fn rt_str_concat() -> Func {
     f.finish()
 }
 
+/// rt_str_eq(a, b): same length, then 8 bytes at a time and the last few one by one.
 fn rt_str_eq() -> Func {
     let mut f = FnBuilder::new("rt_str_eq", 2);
     let (a, b) = (f.param(0), f.param(1));
-    let (cmp_len, head, body, step, yes, no) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let (cmp_len, start, yes, no) = (f.block(), f.block(), f.block(), f.block());
     let same = cmp(&mut f, Cond::E, a, b);
     f.push(Branch(same, yes, cmp_len));
     f.switch_to(cmp_len);
     let (la, lb) = (load(&mut f, a, 16), load(&mut f, b, 16));
     let eq_len = cmp(&mut f, Cond::E, la, lb);
-    let (i, one) = (k(&mut f, 0), k(&mut f, 1));
-    f.push(Branch(eq_len, head, no));
-    f.switch_to(head);
-    let more = cmp(&mut f, Cond::L, i, la);
-    f.push(Branch(more, body, yes));
-    f.switch_to(body);
-    let (pa, pb, x, y) = (bin(&mut f, BinOp::Add, a, i), bin(&mut f, BinOp::Add, b, i), f.vreg(), f.vreg());
-    f.push(Load8(x, pa, 24));
-    f.push(Load8(y, pb, 24));
-    let eq = cmp(&mut f, Cond::E, x, y);
-    f.push(Branch(eq, step, no));
-    f.switch_to(step);
-    f.push(Bin(BinOp::Add, i, i, one));
-    f.push(Jump(head));
+    f.push(Branch(eq_len, start, no));
+    f.switch_to(start);
+    let end = bin(&mut f, BinOp::Add, a, la); // a and b move along their bytes, which start at +24
+    for step in [8, 1] {
+        let (head, body, next, done) = (f.block(), f.block(), f.block(), f.block());
+        let (room, st, x, y) = (k(&mut f, step - 1), k(&mut f, step), f.vreg(), f.vreg());
+        let lim = bin(&mut f, BinOp::Sub, end, room);
+        f.push(Jump(head));
+        f.switch_to(head);
+        let more = cmp(&mut f, Cond::L, a, lim);
+        f.push(Branch(more, body, done));
+        f.switch_to(body);
+        for (v, p) in [(x, a), (y, b)] {
+            f.push(if step == 8 { Load(v, p, 24) } else { Load8(v, p, 24) });
+        }
+        let eq = cmp(&mut f, Cond::E, x, y);
+        f.push(Branch(eq, next, no));
+        f.switch_to(next);
+        f.push(Bin(BinOp::Add, a, a, st));
+        f.push(Bin(BinOp::Add, b, b, st));
+        f.push(Jump(head));
+        f.switch_to(done);
+    }
+    f.push(Jump(yes));
     for (blk, r) in [(yes, 1), (no, 0)] {
         f.switch_to(blk);
         let v = k(&mut f, r);

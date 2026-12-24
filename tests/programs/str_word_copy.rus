@@ -1,0 +1,22 @@
+# copy and compare work on 8 bytes at a time: every length and start offset around that, a difference at every place
+fn main():
+    let abc = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var bad = 0
+    for start in 0..9:
+        for len in 0..41:
+            let s = abc.slice(start, start + len)
+            if s.len() != len:
+                bad += 1
+            var again = ""
+            for i in 0..len:
+                again = again + abc.slice(start + i, start + i + 1)
+            if s != again:
+                bad += 1
+            if ("<" + s + ">").slice(1, len + 1) != s:
+                bad += 1
+            for i in 0..len:
+                let other = s.slice(0, i) + "#" + s.slice(i + 1, len)
+                if other == s or other.len() != len:
+                    bad += 1
+    print(bad)
+    print(abc.slice(3, 20) + "|" + abc.slice(40, 52))
