@@ -1,0 +1,274 @@
+# Division and remainder by a constant do not divide; they must agree with a divisor the compiler cannot know.
+fn check(xs: list[int], k: int, div: fn(int) -> int, rem: fn(int) -> int):
+    for x in xs:
+        if div(x) != x / k or rem(x) != x % k:
+            print("wrong: " + x.to_str() + " by " + k.to_str())
+
+fn main():
+    let min = -9223372036854775807 - 1
+    let xs = [0, 1, -1, min, min + 1, 9223372036854775807, 9223372036854775806]
+    var seed = 1
+    for i in 0..300:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        xs.push(seed - 1073741824)
+        xs.push((seed - 1073741824) * 4294967291)
+        xs.push(seed % 2000 - 1000)
+    check(xs, 2, fn(x: int) -> int: return x / 2, fn(x: int) -> int: return x % 2)
+    for d in [2, 4, 2000006]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 2 * 2 + e % 2 != e: print("wrong")
+    check(xs, 3, fn(x: int) -> int: return x / 3, fn(x: int) -> int: return x % 3)
+    for d in [3, 6, 3000009]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 3 * 3 + e % 3 != e: print("wrong")
+    check(xs, 4, fn(x: int) -> int: return x / 4, fn(x: int) -> int: return x % 4)
+    for d in [4, 8, 4000012]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 4 * 4 + e % 4 != e: print("wrong")
+    check(xs, 5, fn(x: int) -> int: return x / 5, fn(x: int) -> int: return x % 5)
+    for d in [5, 10, 5000015]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 5 * 5 + e % 5 != e: print("wrong")
+    check(xs, 6, fn(x: int) -> int: return x / 6, fn(x: int) -> int: return x % 6)
+    for d in [6, 12, 6000018]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 6 * 6 + e % 6 != e: print("wrong")
+    check(xs, 7, fn(x: int) -> int: return x / 7, fn(x: int) -> int: return x % 7)
+    for d in [7, 14, 7000021]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 7 * 7 + e % 7 != e: print("wrong")
+    check(xs, 8, fn(x: int) -> int: return x / 8, fn(x: int) -> int: return x % 8)
+    for d in [8, 16, 8000024]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 8 * 8 + e % 8 != e: print("wrong")
+    check(xs, 9, fn(x: int) -> int: return x / 9, fn(x: int) -> int: return x % 9)
+    for d in [9, 18, 9000027]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 9 * 9 + e % 9 != e: print("wrong")
+    check(xs, 10, fn(x: int) -> int: return x / 10, fn(x: int) -> int: return x % 10)
+    for d in [10, 20, 10000030]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 10 * 10 + e % 10 != e: print("wrong")
+    check(xs, 11, fn(x: int) -> int: return x / 11, fn(x: int) -> int: return x % 11)
+    for d in [11, 22, 11000033]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 11 * 11 + e % 11 != e: print("wrong")
+    check(xs, 12, fn(x: int) -> int: return x / 12, fn(x: int) -> int: return x % 12)
+    for d in [12, 24, 12000036]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 12 * 12 + e % 12 != e: print("wrong")
+    check(xs, 13, fn(x: int) -> int: return x / 13, fn(x: int) -> int: return x % 13)
+    for d in [13, 26, 13000039]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 13 * 13 + e % 13 != e: print("wrong")
+    check(xs, 16, fn(x: int) -> int: return x / 16, fn(x: int) -> int: return x % 16)
+    for d in [16, 32, 16000048]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 16 * 16 + e % 16 != e: print("wrong")
+    check(xs, 24, fn(x: int) -> int: return x / 24, fn(x: int) -> int: return x % 24)
+    for d in [24, 48, 24000072]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 24 * 24 + e % 24 != e: print("wrong")
+    check(xs, 60, fn(x: int) -> int: return x / 60, fn(x: int) -> int: return x % 60)
+    for d in [60, 120, 60000180]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 60 * 60 + e % 60 != e: print("wrong")
+    check(xs, 64, fn(x: int) -> int: return x / 64, fn(x: int) -> int: return x % 64)
+    for d in [64, 128, 64000192]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 64 * 64 + e % 64 != e: print("wrong")
+    check(xs, 100, fn(x: int) -> int: return x / 100, fn(x: int) -> int: return x % 100)
+    for d in [100, 200, 100000300]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 100 * 100 + e % 100 != e: print("wrong")
+    check(xs, 125, fn(x: int) -> int: return x / 125, fn(x: int) -> int: return x % 125)
+    for d in [125, 250, 125000375]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 125 * 125 + e % 125 != e: print("wrong")
+    check(xs, 128, fn(x: int) -> int: return x / 128, fn(x: int) -> int: return x % 128)
+    for d in [128, 256, 128000384]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 128 * 128 + e % 128 != e: print("wrong")
+    check(xs, 255, fn(x: int) -> int: return x / 255, fn(x: int) -> int: return x % 255)
+    for d in [255, 510, 255000765]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 255 * 255 + e % 255 != e: print("wrong")
+    check(xs, 256, fn(x: int) -> int: return x / 256, fn(x: int) -> int: return x % 256)
+    for d in [256, 512, 256000768]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 256 * 256 + e % 256 != e: print("wrong")
+    check(xs, 365, fn(x: int) -> int: return x / 365, fn(x: int) -> int: return x % 365)
+    for d in [365, 730, 365001095]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 365 * 365 + e % 365 != e: print("wrong")
+    check(xs, 1000, fn(x: int) -> int: return x / 1000, fn(x: int) -> int: return x % 1000)
+    for d in [1000, 2000, 1000003000]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 1000 * 1000 + e % 1000 != e: print("wrong")
+    check(xs, 1024, fn(x: int) -> int: return x / 1024, fn(x: int) -> int: return x % 1024)
+    for d in [1024, 2048, 1024003072]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 1024 * 1024 + e % 1024 != e: print("wrong")
+    check(xs, 3600, fn(x: int) -> int: return x / 3600, fn(x: int) -> int: return x % 3600)
+    for d in [3600, 7200, 3600010800]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 3600 * 3600 + e % 3600 != e: print("wrong")
+    check(xs, 4096, fn(x: int) -> int: return x / 4096, fn(x: int) -> int: return x % 4096)
+    for d in [4096, 8192, 4096012288]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 4096 * 4096 + e % 4096 != e: print("wrong")
+    check(xs, 10000, fn(x: int) -> int: return x / 10000, fn(x: int) -> int: return x % 10000)
+    for d in [10000, 20000, 10000030000]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 10000 * 10000 + e % 10000 != e: print("wrong")
+    check(xs, 65536, fn(x: int) -> int: return x / 65536, fn(x: int) -> int: return x % 65536)
+    for d in [65536, 131072, 65536196608]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 65536 * 65536 + e % 65536 != e: print("wrong")
+    check(xs, 86400, fn(x: int) -> int: return x / 86400, fn(x: int) -> int: return x % 86400)
+    for d in [86400, 172800, 86400259200]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 86400 * 86400 + e % 86400 != e: print("wrong")
+    check(xs, 1000000, fn(x: int) -> int: return x / 1000000, fn(x: int) -> int: return x % 1000000)
+    for d in [1000000, 2000000, 1000003000000]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 1000000 * 1000000 + e % 1000000 != e: print("wrong")
+    check(xs, 2147483647, fn(x: int) -> int: return x / 2147483647, fn(x: int) -> int: return x % 2147483647)
+    for d in [2147483647, 4294967294, 2147490089450941]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / 2147483647 * 2147483647 + e % 2147483647 != e: print("wrong")
+    check(xs, -2, fn(x: int) -> int: return x / -2, fn(x: int) -> int: return x % -2)
+    for d in [-2, -4, -2000006]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -2 * -2 + e % -2 != e: print("wrong")
+    check(xs, -3, fn(x: int) -> int: return x / -3, fn(x: int) -> int: return x % -3)
+    for d in [-3, -6, -3000009]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -3 * -3 + e % -3 != e: print("wrong")
+    check(xs, -4, fn(x: int) -> int: return x / -4, fn(x: int) -> int: return x % -4)
+    for d in [-4, -8, -4000012]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -4 * -4 + e % -4 != e: print("wrong")
+    check(xs, -5, fn(x: int) -> int: return x / -5, fn(x: int) -> int: return x % -5)
+    for d in [-5, -10, -5000015]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -5 * -5 + e % -5 != e: print("wrong")
+    check(xs, -6, fn(x: int) -> int: return x / -6, fn(x: int) -> int: return x % -6)
+    for d in [-6, -12, -6000018]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -6 * -6 + e % -6 != e: print("wrong")
+    check(xs, -7, fn(x: int) -> int: return x / -7, fn(x: int) -> int: return x % -7)
+    for d in [-7, -14, -7000021]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -7 * -7 + e % -7 != e: print("wrong")
+    check(xs, -8, fn(x: int) -> int: return x / -8, fn(x: int) -> int: return x % -8)
+    for d in [-8, -16, -8000024]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -8 * -8 + e % -8 != e: print("wrong")
+    check(xs, -9, fn(x: int) -> int: return x / -9, fn(x: int) -> int: return x % -9)
+    for d in [-9, -18, -9000027]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -9 * -9 + e % -9 != e: print("wrong")
+    check(xs, -10, fn(x: int) -> int: return x / -10, fn(x: int) -> int: return x % -10)
+    for d in [-10, -20, -10000030]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -10 * -10 + e % -10 != e: print("wrong")
+    check(xs, -11, fn(x: int) -> int: return x / -11, fn(x: int) -> int: return x % -11)
+    for d in [-11, -22, -11000033]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -11 * -11 + e % -11 != e: print("wrong")
+    check(xs, -12, fn(x: int) -> int: return x / -12, fn(x: int) -> int: return x % -12)
+    for d in [-12, -24, -12000036]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -12 * -12 + e % -12 != e: print("wrong")
+    check(xs, -13, fn(x: int) -> int: return x / -13, fn(x: int) -> int: return x % -13)
+    for d in [-13, -26, -13000039]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -13 * -13 + e % -13 != e: print("wrong")
+    check(xs, -16, fn(x: int) -> int: return x / -16, fn(x: int) -> int: return x % -16)
+    for d in [-16, -32, -16000048]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -16 * -16 + e % -16 != e: print("wrong")
+    check(xs, -24, fn(x: int) -> int: return x / -24, fn(x: int) -> int: return x % -24)
+    for d in [-24, -48, -24000072]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -24 * -24 + e % -24 != e: print("wrong")
+    check(xs, -60, fn(x: int) -> int: return x / -60, fn(x: int) -> int: return x % -60)
+    for d in [-60, -120, -60000180]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -60 * -60 + e % -60 != e: print("wrong")
+    check(xs, -64, fn(x: int) -> int: return x / -64, fn(x: int) -> int: return x % -64)
+    for d in [-64, -128, -64000192]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -64 * -64 + e % -64 != e: print("wrong")
+    check(xs, -100, fn(x: int) -> int: return x / -100, fn(x: int) -> int: return x % -100)
+    for d in [-100, -200, -100000300]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -100 * -100 + e % -100 != e: print("wrong")
+    check(xs, -125, fn(x: int) -> int: return x / -125, fn(x: int) -> int: return x % -125)
+    for d in [-125, -250, -125000375]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -125 * -125 + e % -125 != e: print("wrong")
+    check(xs, -128, fn(x: int) -> int: return x / -128, fn(x: int) -> int: return x % -128)
+    for d in [-128, -256, -128000384]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -128 * -128 + e % -128 != e: print("wrong")
+    check(xs, -255, fn(x: int) -> int: return x / -255, fn(x: int) -> int: return x % -255)
+    for d in [-255, -510, -255000765]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -255 * -255 + e % -255 != e: print("wrong")
+    check(xs, -256, fn(x: int) -> int: return x / -256, fn(x: int) -> int: return x % -256)
+    for d in [-256, -512, -256000768]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -256 * -256 + e % -256 != e: print("wrong")
+    check(xs, -365, fn(x: int) -> int: return x / -365, fn(x: int) -> int: return x % -365)
+    for d in [-365, -730, -365001095]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -365 * -365 + e % -365 != e: print("wrong")
+    check(xs, -1000, fn(x: int) -> int: return x / -1000, fn(x: int) -> int: return x % -1000)
+    for d in [-1000, -2000, -1000003000]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -1000 * -1000 + e % -1000 != e: print("wrong")
+    check(xs, -1024, fn(x: int) -> int: return x / -1024, fn(x: int) -> int: return x % -1024)
+    for d in [-1024, -2048, -1024003072]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -1024 * -1024 + e % -1024 != e: print("wrong")
+    check(xs, -3600, fn(x: int) -> int: return x / -3600, fn(x: int) -> int: return x % -3600)
+    for d in [-3600, -7200, -3600010800]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -3600 * -3600 + e % -3600 != e: print("wrong")
+    check(xs, -4096, fn(x: int) -> int: return x / -4096, fn(x: int) -> int: return x % -4096)
+    for d in [-4096, -8192, -4096012288]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -4096 * -4096 + e % -4096 != e: print("wrong")
+    check(xs, -10000, fn(x: int) -> int: return x / -10000, fn(x: int) -> int: return x % -10000)
+    for d in [-10000, -20000, -10000030000]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -10000 * -10000 + e % -10000 != e: print("wrong")
+    check(xs, -65536, fn(x: int) -> int: return x / -65536, fn(x: int) -> int: return x % -65536)
+    for d in [-65536, -131072, -65536196608]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -65536 * -65536 + e % -65536 != e: print("wrong")
+    check(xs, -86400, fn(x: int) -> int: return x / -86400, fn(x: int) -> int: return x % -86400)
+    for d in [-86400, -172800, -86400259200]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -86400 * -86400 + e % -86400 != e: print("wrong")
+    check(xs, -1000000, fn(x: int) -> int: return x / -1000000, fn(x: int) -> int: return x % -1000000)
+    for d in [-1000000, -2000000, -1000003000000]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -1000000 * -1000000 + e % -1000000 != e: print("wrong")
+    check(xs, -2147483647, fn(x: int) -> int: return x / -2147483647, fn(x: int) -> int: return x % -2147483647)
+    for d in [-2147483647, -4294967294, -2147490089450941]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -2147483647 * -2147483647 + e % -2147483647 != e: print("wrong")
+    check(xs, -2147483648, fn(x: int) -> int: return x / -2147483648, fn(x: int) -> int: return x % -2147483648)
+    for d in [-2147483648, -4294967296, -2147490090450944]:
+        for e in [d - 1, d, d + 1, -d]:
+            if e / -2147483648 * -2147483648 + e % -2147483648 != e: print("wrong")
+    print(xs.len())
+    print(min / 2)
+    print(min % 10)
+    print(-7 / 2)
+    print(-7 % 2)
+    print(xs[3] / 1)
+    print(xs[3] % -1000)
