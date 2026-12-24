@@ -1,0 +1,79 @@
+use ui
+use fs
+
+# Every window part on one window: tasks on the left, dots to draw with the mouse on the right, notes below.
+fn main():
+    let win = ui.window("Ruster widgets", 640, 480)
+    let file = win.menu("File")
+    let top = win.row()
+    top.label("New task")
+    let input = top.input()
+    let add = top.button("Add")
+    let middle = win.row()
+    let left = middle.column()
+    left.label("Tasks (double click: done)")
+    let list = left.listbox()
+    let right = middle.column()
+    let options = right.row()
+    options.label("Dots")
+    let colour = options.dropdown(["Red", "Green", "Blue"])
+    let filled = options.checkbox("Filled")
+    let canvas = right.canvas()
+    let notes = win.textbox()
+    let status = win.label("Ready")
+
+    var tasks = ["Buy bread", "Call the garage", "Water the plants"]
+    var xs = [60, 100, 140]
+    var ys = [40, 60, 40]
+    var seconds = 0
+    list.set_items(tasks)
+    filled.set_checked(true)
+    add.set_enabled(false)
+    let add_task = fn():
+        if input.text() != "":
+            tasks.push(input.text())
+            list.set_items(tasks)
+            input.set_text("")
+            add.set_enabled(false)
+    add.on_click(add_task)
+    input.on_enter(add_task)
+    input.on_change(fn(): add.set_enabled(input.text() != ""))
+    list.on_select(fn(): status.set_text("Selected: " + tasks[list.selected().unwrap()]))
+    list.on_open(fn():
+        let i = list.selected().unwrap()
+        if ui.ask("Is this done: " + tasks[i] + "?"):
+            tasks.remove(i)
+            list.set_items(tasks)
+    )
+    canvas.on_draw(fn():
+        let c = colour.selected().unwrap()
+        let on = [[200, 40, 40], [30, 140, 60], [40, 80, 200]][c]
+        canvas.color(on[0], on[1], on[2])
+        for i in 0..xs.len():
+            if filled.checked():
+                canvas.fill_circle(xs[i], ys[i], 8)
+            else:
+                canvas.circle(xs[i], ys[i], 8)
+    )
+    let dot = fn(x: int, y: int):
+        xs.push(x)
+        ys.push(y)
+        canvas.redraw()
+    canvas.on_click(dot)
+    canvas.on_drag(dot)
+    colour.on_select(fn(): canvas.redraw())
+    filled.on_change(fn(): canvas.redraw())
+    file.item("Save notes...", fn():
+        if let path = ui.save_file("notes.txt"):
+            match fs.write(path, notes.text()):
+                ok: status.set_text("Saved " + path)
+                err e: status.set_text("Could not save " + path)
+    )
+    file.separator()
+    file.item("Quit", fn(): win.close())
+    win.on_key(fn(key: str): status.set_text("Key: " + key))
+    win.every(1000, fn():
+        seconds += 1
+        win.set_title("Ruster widgets, open for " + seconds.to_str() + " s")
+    )
+    win.run()

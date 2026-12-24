@@ -1,0 +1,10 @@
+use ui
+
+# GUI self-test, built with --leak-check: win.every(0, ..) panics (exit code 101).
+# panic: timer needs at least 1 ms
+fn main():
+    let win = ui.window("ui_panic_timer", 400, 300)
+    win.every(0, fn():
+        win.close()
+    )
+    win.run()

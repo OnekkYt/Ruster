@@ -1,0 +1,108 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check: the layout rules of rows, columns, labels and empty boxes, measured with
+# canvases (sizes are checked in on_draw, two units of rounding are allowed). Then a label grows and a handler adds
+# widgets: the canvases must shrink. Result in ui_layout.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_layout.txt", msg):
+        ok: return
+        err e: return
+
+fn near(what: str, got: int, want: int) -> str:
+    if got >= want - 2 and got <= want + 2:
+        return ""
+    return what + " is " + got.to_str() + ", not " + want.to_str() + "; "
+
+fn between(what: str, got: int, lo: int, hi: int) -> str:
+    if got >= lo and got <= hi:
+        return ""
+    return what + " is " + got.to_str() + ", not " + lo.to_str() + " to " + hi.to_str() + "; "
+
+fn main():
+    let win = ui.window("ui_layout", 600, 500)
+    # three equal shares: canvas, canvas, column of two canvases
+    let top = win.row()
+    let a = top.canvas()
+    let b = top.canvas()
+    let col = top.column()
+    let c = col.canvas()
+    let d = col.canvas()
+    # shares the free height with the row above
+    let wide = win.canvas()
+    # a button and a label keep their width, the input shares the rest with a column; no share: left-aligned
+    let line = win.row()
+    let button = line.button("A")
+    let word = line.label("word")
+    let input = line.input()
+    let left = win.row()
+    let check = left.checkbox("check")
+    # empty boxes take no space; a label is as high as its lines
+    let cells = win.row()
+    let c1 = cells.column()
+    let p = c1.canvas()
+    let c2 = cells.column()
+    let none1 = c2.row()
+    let q = c2.canvas()
+    let none2 = c2.column()
+    let none3 = none2.row()
+    let c3 = cells.column()
+    let one = c3.label("one")
+    let r = c3.canvas()
+    let c4 = cells.column()
+    let three = c4.label("one\ntwo\nthree")
+    let s = c4.canvas()
+    # a button beside a canvas; the button stays at the top at its own height
+    let tall = win.row()
+    let small = tall.button("B")
+    let t = tall.canvas()
+    let last = win.canvas()
+
+    var step = 0
+    var bad = ""
+    var before = 0
+    last.on_draw(fn():
+        step += 1
+        if step == 1:
+            bad = bad + near("width of a canvas in a column", wide.width(), 584)
+            bad = bad + near("width of a", a.width(), (584 - 16) / 3)
+            bad = bad + near("width of b", b.width(), a.width())
+            bad = bad + near("width of c", c.width(), a.width())
+            bad = bad + near("width of d", d.width(), a.width())
+            bad = bad + near("height of b", b.height(), a.height())
+            bad = bad + near("height of d", d.height(), c.height())
+            bad = bad + near("two canvases in a column", c.height() + d.height() + 8, a.height())
+            bad = bad + near("height of a row beside a canvas", a.height(), wide.height())
+            bad = bad + near("height of the third row", p.height(), wide.height())
+            bad = bad + near("height of the fourth row", t.height(), wide.height())
+            bad = bad + near("height of the last canvas", last.height(), wide.height())
+            # 6 gaps and 2 margins of 8, one line with an input, one with a checkbox
+            bad = bad + between("height of the one-line rows", 500 - 16 - 48 - 5 * wide.height(), 25, 90)
+            bad = bad + near("canvas beside empty boxes", q.height(), p.height())
+            bad = bad + near("width beside empty boxes", q.width(), p.width())
+            bad = bad + near("four columns", p.width(), (584 - 24) / 4)
+            bad = bad + between("one line", p.height() - r.height() - 8, 10, 40)
+            bad = bad + between("two more lines", r.height() - s.height(), 20, 60)
+            bad = bad + between("a canvas beside a short button", t.width(), 584 - 8 - 110, 584 - 8 - 75)
+            one.set_text("1\n2\n3")
+            last.redraw()
+        elif step == 2:
+            bad = bad + near("after the label grew", r.height(), s.height())
+            before = wide.height()
+            let more = win.row()
+            let k1 = more.button("new")
+            let k2 = more.input()
+            let k3 = none1.label("not empty now")
+            last.redraw()
+        elif step == 3:
+            bad = bad + between("after a new row", before - wide.height(), 4, 20)
+            bad = bad + between("a box that got a label", p.height() - q.height() - 8, 10, 40)
+            win.close()
+    )
+    win.run()
+    if step < 3:
+        bad = bad + "only " + step.to_str() + " paints; "
+    if bad == "":
+        report("ok")
+    else:
+        report(bad)

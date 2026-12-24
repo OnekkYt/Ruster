@@ -2621,14 +2621,17 @@ mod linux_ui_tests {
         bin
     }
 
-    fn run_xvfb(bin: &[u8], dir: &Path) -> Output {
+    fn run_xvfb(bin: &[u8], dir: &Path) -> Output { run_xvfb_with(bin, dir, "") }
+
+    /// Runs the program under xvfb while the shell script `input` uses it.
+    fn run_xvfb_with(bin: &[u8], dir: &Path, input: &str) -> Output {
         let app = dir.join("app");
         let err_path = dir.join("__stderr.txt");
         std::fs::write(&app, bin).unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _guard = XVFB_LOCK.lock().unwrap();
         let mut out = Command::new("xvfb-run")
-            .args(["-a", "sh", "-c", "./app 2>__stderr.txt; echo $? >__code.txt"])
+            .args(["-a", "sh", "-c", &format!("(:; {input}) & timeout 60 ./app 2>__stderr.txt; echo $? >__code.txt")])
             .current_dir(dir)
             .stdin(Stdio::null())
             .output()
@@ -2692,6 +2695,66 @@ mod linux_ui_tests {
         let (out, _) = run_winpack_self_test("ui_panic_in_click");
         assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+    }
+
+    /// The self-tests of the milestone 9 widgets, layout and timers.
+    #[test]
+    fn linux_ui_widget_self_tests() {
+        for name in ["ui_layout", "ui_widgets", "ui_timer"] {
+            let (out, txt) = run_winpack_self_test(name);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!((out.status.code(), &*err, &*txt), (Some(0), "", "ok"), "{name}");
+        }
+        for (name, want) in [
+            ("ui_closed_row", "the window is closed"),
+            ("ui_panic_select", "index out of bounds"),
+            ("ui_panic_timer", "timer needs at least 1 ms"),
+        ] {
+            let (out, _) = run_winpack_self_test(name);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(101), "{name}: {err}");
+            assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
+    /// Real mouse and key events: clicks and drags on a canvas, typing, on_key beside text, a list, a checkbox and a
+    /// button, Tab between them. Needs xdotool.
+    #[test]
+    fn linux_ui_real_input() {
+        if Command::new("xdotool").arg("version").output().is_err() {
+            eprintln!("skipped: no xdotool");
+            return;
+        }
+        let bin = build_linux_ui(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/input.rus"), true);
+        let dir = temp_dir("input");
+        // The canvas starts 8 px from the corner of the window. No window manager runs here to give the window the focus.
+        let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_input$' | tail -1)
+            sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3
+            xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
+            xdotool key --delay 80 a Return F5 ctrl+s ctrl+c ctrl+Left Tab Down Return x Tab space Tab space Return Left Tab y Tab space Escape");
+        let txt = std::fs::read_to_string(dir.join("ui_input.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let want = "click 20 20; drag 30 40; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
+            key  ; check true; button; button; key Left; beside; key Escape; ";
+        assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
+    }
+
+    /// A timer closes the window while a dialog waits: the dialog goes away and gives the answer of a closed one.
+    #[test]
+    fn linux_ui_dialogs_end_with_the_window() {
+        for ask in ["ui.ask(\"?\").to_str()", "show(ui.open_file())", "show(ui.save_file(\"x\"))"] {
+            let dir = temp_dir("dialog_closed");
+            let src = dir.join("dialog.rus");
+            std::fs::write(&src, format!("use ui\n\nfn show(p: str?) -> str:\n    if let s = p:\n        return s\n    return \"false\"\n\n\
+                fn main():\n    let win = ui.window(\"a\", 300, 200)\n    let b = win.button(\"b\")\n    var n = 0\n    \
+                win.every(1000, fn(): win.close())\n    b.on_click(fn():\n        n += 1\n        print({ask})\n    )\n    \
+                win.every(50, fn():\n        if n == 0:\n            b.click()\n    )\n    win.run()\n    print(\"end\")\n")).unwrap();
+            let bin = build_linux_ui(&src, true);
+            let out = run_xvfb(&bin, &dir); // stderr: the file dialogs may complain that no settings service runs
+            let _ = std::fs::remove_dir_all(&dir);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stdout)), (Some(0), "false\nend\n"), "{ask}: {err}");
+        }
     }
 
     #[test]

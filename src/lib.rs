@@ -23,5 +23,6 @@ pub mod thread;
 pub mod types;
 pub mod ui;
 pub mod ui_linux;
+pub mod ui_linux_widgets;
 pub mod ui_windows;
 pub mod x86;
