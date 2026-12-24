@@ -280,6 +280,15 @@ function Test-ruster-module-in-subfolder {
     Check (Run ([IO.Path]::Combine($sub, "tour2$exe")) '' $d) 0 "hello from sub folder`n" ''
 }
 
+# os.args, os.env, os.exit
+function Test-ruster-run-with-arguments {
+    $d = Fresh 'args' 'args.rus'
+    $env:RUSTER_TEST = "x=1 $polish"
+    try { $r = Run $ruster "run args.rus --leak-check -- a `"b c`" `"`" --leak-check `"q\`"`" `"$polish`"" $d }
+    finally { $env:RUSTER_TEST = $null }
+    Check $r 7 (Bytes "[a]`n[b c]`n[]`n[--leak-check]`n[q`"]`n[$polish]`nRUSTER_TEST=x=1 $polish`nRUSTER_EMPTY is not set`n") ''
+}
+
 function Test-ruster-run-panic {
     Check (Run $ruster 'run panic.rus' (Fresh 'panic' 'panic.rus')) 101 '' "panic at panic.rus:3: index out of bounds`n"
 }
@@ -408,7 +417,7 @@ try {
     $rows = @(Import-Csv -LiteralPath ([IO.Path]::Combine($files, 'tests.csv')))
     foreach ($row in $rows) { $plan += & $add $row.Name "Test-$($row.Kind)" ([int]$row.Times) $row }
     foreach ($n in 'big-output-to-pipe', 'big-output-to-slow-reader', 'big-output-to-file', 'big-output-to-program', 'big-input-from-file',
-        'ruster-run', 'ruster-build', 'ruster-run-with-output-name', 'ruster-module-in-subfolder', 'ruster-run-panic', 'ruster-error-message',
+        'ruster-run', 'ruster-build', 'ruster-run-with-output-name', 'ruster-module-in-subfolder', 'ruster-run-with-arguments', 'ruster-run-panic', 'ruster-error-message',
         'ruster-polish-path', 'autofix', 'autofix-CRLF-source', 'autofix-polish-path') { $plan += & $add $n.Replace('-', ' ') "Test-$n" 1 $null }
     foreach ($row in $rows) { $plan += & $add "ruster.exe builds $($row.Name)" 'Test-build' 1 $row }
 
