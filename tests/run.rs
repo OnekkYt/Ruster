@@ -2663,40 +2663,25 @@ fn rec_then_panic(n: int) -> int:
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The stack runs out inside the panic itself, on the thread that already owns the panic lock: still reported, no hang.
+/// The stack runs out inside a panic, on the thread that already owns the panic lock: still reported, no hang.
 #[test]
 fn stack_overflow_inside_a_panic_does_not_hang() {
-    let src = r#"use io
-
-fn rec(n: int) -> int:
-    if n == 0:
-        return 1 / n
-    return rec(n - 1) + 1
-
-fn main():
-    let n = io.read_line().unwrap().to_int().unwrap()
-    spawn(fn():
-        print(rec(n))
-    ).join()
-"#;
-    let dir = temp_project("overflow_in_panic", &[("main.rus", src)]);
+    use ruster::{codegen, ir::{FnBuilder, Inst::*, Module}, runtime};
+    let mut rec = FnBuilder::new("rec", 0);
+    rec.push(Call(None, "rec".into(), vec![]));
+    rec.push(Ret(None));
+    let mut main = FnBuilder::new("u_main", 0);
+    main.push(Call(None, "rt_panic_enter".into(), vec![])); // as rt_panic and rt_oom start
+    main.push(Call(None, "rt_panic_enter".into(), vec![])); // out of memory inside the panic
+    main.push(Call(None, "rec".into(), vec![]));
+    main.push(Ret(None));
+    let mut m = Module { funcs: vec![rec.finish(), main.finish()], rodata: vec![("file_names".into(), runtime::lp(b"t.rus"))], rodata_funcs: vec![], data: vec![] };
+    runtime::add_runtime(&mut m, false, codegen::Target::Linux, false, true);
+    let dir = temp_project("overflow_in_panic", &[]);
     let bin = dir.join("main.bin");
-    let b = ruster(&["build", dir.join("main.rus").to_str().unwrap(), "-o", bin.to_str().unwrap()]);
-    assert_eq!(b.status.code(), Some(0), "{}", String::from_utf8_lossy(&b.stderr));
-    let run = |n: i32| {
-        let r = Command::new("sh").args(["-c", "echo $1 | timeout 20 \"$0\""]).arg(&bin).arg(n.to_string()).output().unwrap();
-        let err = String::from_utf8_lossy(&r.stderr).into_owned();
-        assert_eq!(r.status.code(), Some(101), "depth {n}: {err}");
-        err
-    };
-    // The first depths that overflow run out of stack in one of the panic's own steps, the later ones before it.
-    let (mut lo, mut hi) = (1000, 1_000_000);
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        if run(mid).contains("stack overflow") { hi = mid } else { lo = mid }
-    }
-    let errs: Vec<String> = (hi..hi + 8).map(run).collect();
+    std::fs::write(&bin, codegen::compile(&m, "_start", codegen::Target::Linux)).unwrap();
+    // `sh` reads the file, so a copy made by `cat` has no writer left over from this process
+    let r = Command::new("sh").args(["-c", "cat \"$0\" > \"$0.x\" && chmod +x \"$0.x\" && exec timeout 20 \"$0.x\""]).arg(&bin).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(errs.iter().all(|e| e.ends_with("panic: stack overflow\n")), "{errs:?}");
-    assert!(errs.iter().any(|e| e.starts_with("panic at ")), "no overflow hit the panic itself: {errs:?}");
+    assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(101), "panic: stack overflow\n"));
 }
