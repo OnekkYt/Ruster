@@ -1,0 +1,5 @@
+# error: :3:5: error: match is missing '_' (add `_:` for all other values)
+fn main():
+    match 3:
+        1: print("a")
+        2: print("b")

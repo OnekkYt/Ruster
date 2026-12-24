@@ -1,0 +1,5 @@
+# error: :4:9: error: expected a str literal, found 'none'
+fn main():
+    match "":
+        none: print("a")
+        _: print("c")

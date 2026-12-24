@@ -1,0 +1,5 @@
+# error: :4:9: error: expected `true` or `false`, found an int
+fn main():
+    match 1 < 2:
+        1: print("a")
+        _: print("c")

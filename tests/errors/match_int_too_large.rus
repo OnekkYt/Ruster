@@ -1,0 +1,5 @@
+# error: :4:9: error: integer literal too large
+fn main():
+    match 1:
+        9223372036854775808: print("b")
+        _: print("c")

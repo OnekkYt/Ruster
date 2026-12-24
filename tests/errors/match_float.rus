@@ -1,0 +1,5 @@
+# error: :3:11: error: cannot match on float
+fn main():
+    match 1.5:
+        1.5: print("b")
+        _: print("c")

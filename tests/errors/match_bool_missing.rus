@@ -1,0 +1,4 @@
+# error: :3:5: error: match is missing 'false'
+fn main():
+    match 1 < 2:
+        true: print("a")

@@ -651,6 +651,8 @@ impl<'a> P<'a> {
                         Pattern::Ok(if self.is_op(":") { None } else { Some(self.ident()?) })
                     } else if self.eat_kw("err") {
                         Pattern::Err(self.ident()?)
+                    } else if matches!(self.peek(), Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Kw("true" | "false") | Tok::Op("-")) {
+                        Pattern::Lit(self.literal()?)
                     } else {
                         let name = self.ident()?;
                         self.variant_pattern(name)?
@@ -707,6 +709,22 @@ impl<'a> P<'a> {
             }
         };
         Ok(Stmt { kind, line, col })
+    }
+
+    /// The literal of a match arm.
+    fn literal(&mut self) -> R<Expr> {
+        let (line, col) = self.pos();
+        if !self.eat_op("-") {
+            return self.primary();
+        }
+        let kind = match *self.peek() {
+            Tok::Int(n) if n <= 1 << 63 => ExprKind::Int((n as i64).wrapping_neg()),
+            Tok::Int(_) => return err(line, col, "integer literal too large"),
+            Tok::Float(x) => ExprKind::Float(-x),
+            _ => return self.unexpected("a number"),
+        };
+        self.i += 1;
+        Ok(mk(kind, line, col))
     }
 
     /// `_` or `Variant` / `Variant(a, b)` after the arm's leading name.

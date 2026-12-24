@@ -49,6 +49,8 @@ pub enum Pattern {
     /// `ok v` / `ok` (for `!`) and `err e` on a `T!`.
     Ok(Option<String>),
     Err(String),
+    /// An `Int`, `Float`, `Str` or `Bool` literal; a negative number is a single literal.
+    Lit(Expr),
     Wildcard,
 }
 

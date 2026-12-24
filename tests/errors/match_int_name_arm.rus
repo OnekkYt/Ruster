@@ -1,0 +1,8 @@
+# error: :7:9: error: expected an int literal, found 'Red'
+enum C:
+    Red
+fn main():
+    let n = 1
+    match n:
+        Red: print("a")
+        _: print("c")

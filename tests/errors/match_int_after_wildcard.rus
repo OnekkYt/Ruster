@@ -1,0 +1,5 @@
+# error: :5:9: error: '_' must be the last arm
+fn main():
+    match 3:
+        _: print("a")
+        1: print("b")

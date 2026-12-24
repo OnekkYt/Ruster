@@ -1,0 +1,6 @@
+# error: :6:9: error: duplicate arm for 'true'
+fn main():
+    match 1 < 2:
+        true: print("a")
+        false: print("a")
+        true: print("b")

@@ -1,0 +1,6 @@
+# error: :5:9: error: expected a variant of int?, found an int
+fn main():
+    let o: int? = 1
+    match o:
+        1: print("b")
+        _: print("c")

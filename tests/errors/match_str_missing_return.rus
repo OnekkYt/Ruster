@@ -1,0 +1,7 @@
+# error: missing return
+fn f(s: str) -> int:
+    match s:
+        "a": return 1
+        _: print(s)
+fn main():
+    print(f("a"))

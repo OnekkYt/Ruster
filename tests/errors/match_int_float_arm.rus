@@ -1,0 +1,5 @@
+# error: :4:9: error: expected an int literal, found a float
+fn main():
+    match 3:
+        1.5: print("a")
+        _: print("c")

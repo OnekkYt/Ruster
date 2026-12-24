@@ -1,0 +1,7 @@
+# error: :6:9: error: duplicate arm for '0'
+fn main():
+    match 3:
+        0: print("a")
+        1: print("b")
+        -0: print("c")
+        _: print("d")

@@ -1,0 +1,126 @@
+# `match` on int, str and bool values with literal arms
+struct U:
+    name: str
+    age: int
+
+fn kind(n: int) -> str:
+    match n:
+        1: return "one"
+        -5: return "minus five"
+        0: return "zero"
+        9223372036854775807: return "max"
+        -9223372036854775808: return "min"
+        _: return "other"
+
+fn who(name: str) -> int:
+    match name:
+        "Ada":
+            print("hi Ada")
+            return 1
+        "":
+            print("nobody")
+            return 2
+        "żółw": return 3
+        "a\nb \"q\"": return 4
+        _:
+            print("who is " + name)
+    return 0
+
+fn yes(b: bool) -> str:
+    match b:
+        true: return "yes"
+        false: return "no"
+
+fn only_true(b: bool):
+    match b:
+        true: print("T")
+        _: print("rest")
+
+fn next(count: list[int]) -> int:
+    count[0] += 1
+    return count[0]
+
+fn first(o: int?) -> str!:
+    match o:
+        some n:
+            match n:
+                1: return "one" + "!"
+                _: return error("bad " + n.to_str())
+        none: return "none"
+
+fn wrapped(o: str?) -> int:
+    match o.unwrap():
+        "x": return 1
+        _: return 2
+
+fn main():
+    for n in [1, -5, 0, 9223372036854775807, -9223372036854775807 - 1, 5, 2]:
+        print(kind(n))
+    for s in ["Ada", "", "żół" + "w", "a\nb " + "\"q\"", "Bob", "Ad"]:
+        print(who(s))
+    print(yes(1 < 2))
+    print(yes(1 > 2))
+    only_true(true)
+    only_true(false)
+    # the subject is evaluated once
+    let count = [0]
+    match next(count):
+        5: print("5")
+        3: print("3")
+        1: print("1")
+        _: print("_")
+    print(count[0])
+    # an arm may change what was matched
+    var n = 1
+    match n:
+        1:
+            n = 2
+        2: print("no")
+        _: print("no")
+    print(n)
+    var s = "a" + "b"
+    match s:
+        "ab":
+            s = "cd"
+            print(s)
+        "cd": print("no")
+        _: print("no")
+    let u = U(name: "Ad" + "a", age: 36)
+    match u.name:
+        "Ada": u.name = "x" + "y"
+        _: print("no")
+    match u.age % 10:
+        6: print(u.name)
+        _: print("no")
+    # leaving a loop from inside an arm releases the matched string
+    for w in ["a", "skip", "b", "stop", "c"]:
+        let t = w + "!"
+        match t:
+            "skip!": continue
+            "stop!": break
+            _: print(t)
+    # closures in arms, and a closure that captures the matched variable
+    var hits = 0
+    let hit = fn(k: str):
+        match k:
+            "up": hits += 1
+            "down": hits -= 1
+            _: hits = 100
+    hit("up")
+    hit("up")
+    hit("down")
+    print(hits)
+    match hits:
+        1: hits = 7
+        _: print("no")
+    print(hits)
+    match first(1):
+        ok v: print(v)
+        err e: print(e.message)
+    match first(3):
+        ok v: print(v)
+        err e: print(e.message)
+    print(wrapped("x" + ""))
+    print(wrapped("y" + "x"))
+    match "z":
+        _: print("only _")

@@ -962,19 +962,34 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Works on any object with a tag at `[16]` and payload slots at `[24 + 8i]`: enums, optionals and results.
+    /// Works on ints, strings and bools (literal arms) and on any object with a tag at `[16]` and payload slots at
+    /// `[24 + 8i]`: enums, optionals and results.
     fn match_stmt(&mut self, subject: &Expr, arms: &[(&Pattern, &[Stmt])]) {
         let st = ty(subject);
         let s = self.val(subject); // evaluated once; the hidden scope owns it until the match ends
-        self.scopes.push(Scope { owned: vec![s], ..Scope::default() });
-        let tag = self.f.vreg();
-        self.push(Load(tag, s, 16));
+        self.scopes.push(Scope { owned: if st.is_ref() { vec![s] } else { vec![] }, ..Scope::default() });
+        let tag = if matches!(st, Type::Int | Type::Str | Type::Bool) {
+            s
+        } else {
+            let tag = self.f.vreg();
+            self.push(Load(tag, s, 16));
+            tag
+        };
         let end = self.f.block();
         for (pat, body) in arms {
             if let Pattern::Wildcard = pat {
                 self.arm_body(s, &[], body);
                 self.push(Jump(end));
                 self.dead_block();
+            } else if let Pattern::Lit(e) = pat {
+                let k = self.val(e);
+                let c = if st == Type::Str { self.call("rt_str_eq", vec![s, k]) } else { self.cmp(Cond::E, s, k) };
+                let (hit, next) = (self.f.block(), self.f.block());
+                self.push(Branch(c, hit, next));
+                self.goto(hit);
+                self.arm_body(s, &[], body);
+                self.push(Jump(end));
+                self.goto(next);
             } else {
                 let (name, names) = crate::types::pattern_parts(pat);
                 // Variant index and payload field types.
@@ -991,7 +1006,7 @@ impl<'a> Cx<'a> {
                     Type::Option(_) => (0, vec![]),
                     Type::Result(t) if name == "ok" => (0, if **t == Type::Void { vec![] } else { vec![(**t).clone()] }),
                     Type::Result(_) => (1, vec![Type::Error]),
-                    t => unreachable!("checker allows matching only enums, optionals and results, found {t:?}"),
+                    t => unreachable!("only enums, optionals and results have variants, found {t:?}"),
                 };
                 let k = self.konst(vi as i64);
                 let c = self.cmp(Cond::E, tag, k);

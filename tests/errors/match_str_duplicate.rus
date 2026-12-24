@@ -1,0 +1,6 @@
+# error: :5:9: error: duplicate arm for 'x'
+fn main():
+    match "x":
+        "x": print("a")
+        "x": print("b")
+        _: print("d")

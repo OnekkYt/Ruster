@@ -188,7 +188,12 @@ impl Apply {
                 for a in arms {
                     if addr(&a.pat) == self.e.key {
                         let binds = pattern_parts(&a.pat).1.to_vec();
-                        a.pat = Pattern::Variant { name: self.e.to.clone(), binds };
+                        a.pat = match self.e.to.as_str() {
+                            b @ ("true" | "false") if binds.is_empty() => Pattern::Lit(Expr { // keywords, so no enum has them
+                                kind: ExprKind::Bool(b == "true"), line: a.line, col: a.col, ty: RefCell::new(None), wrap: RefCell::new(None),
+                            }),
+                            name => Pattern::Variant { name: name.into(), binds },
+                        };
                         self.hit = true;
                     }
                     self.block(&mut a.body);
@@ -468,7 +473,7 @@ fn methods(t: &Type) -> Vec<&'static str> {
 }
 
 /// Variant name and binds of a non-wildcard pattern; `some x` / `none` name the optional's variants,
-/// `ok v` / `err e` the result's.
+/// `ok v` / `err e` the result's. `true` and `false` are named like variants, other literals have no name.
 pub fn pattern_parts(p: &Pattern) -> (&str, &[String]) {
     match p {
         Pattern::Variant { name, binds } => (name, binds),
@@ -476,6 +481,7 @@ pub fn pattern_parts(p: &Pattern) -> (&str, &[String]) {
         Pattern::None => ("none", &[]),
         Pattern::Ok(b) => ("ok", b.as_slice()),
         Pattern::Err(b) => ("err", std::slice::from_ref(b)),
+        Pattern::Lit(e) => (match e.kind { ExprKind::Bool(true) => "true", ExprKind::Bool(false) => "false", _ => "" }, &[]),
         Pattern::Wildcard => unreachable!("wildcard has no variant"),
     }
 }
@@ -865,9 +871,14 @@ impl<'a> C<'a> {
                 let ok = if **t == Type::Void { vec![] } else { vec![("value".into(), (**t).clone())] };
                 (self.show(&st), vec![("ok".into(), ok), ("err".into(), vec![("error".into(), Type::Error)])])
             }
+            // Literal arms: only for a bool can they cover everything.
+            Type::Bool => ("`true` or `false`".into(), vec![("true".into(), vec![]), ("false".into(), vec![])]),
+            Type::Int => ("an int literal".into(), vec![]),
+            Type::Str => ("a str literal".into(), vec![]),
             _ => return err(subject.line, subject.col, format!("cannot match on {}", self.show(&st))),
         };
-        let mut covered: Vec<&str> = vec![];
+        let literals = matches!(st, Type::Int | Type::Str | Type::Bool);
+        let mut covered: Vec<String> = vec![];
         let mut wild = false;
         for a in arms {
             if wild {
@@ -878,18 +889,32 @@ impl<'a> C<'a> {
                     wild = true;
                     vec![]
                 }
+                Pattern::Lit(e) => {
+                    let t = self.expr(e, None)?;
+                    if t != st {
+                        let what = if literals { what } else { format!("a variant of {what}") };
+                        let a_or_an = if t == Type::Int { "an" } else { "a" };
+                        return err(a.line, a.col, format!("expected {what}, found {a_or_an} {}", self.show(&t)));
+                    }
+                    let value = match &e.kind { ExprKind::Int(n) => n.to_string(), ExprKind::Str(s) => s.clone(), _ => pattern_parts(&a.pat).0.into() };
+                    if covered.contains(&value) {
+                        return err(a.line, a.col, format!("duplicate arm for '{}'", value));
+                    }
+                    covered.push(value);
+                    vec![]
+                }
                 pat => {
                     let (name, binds) = pattern_parts(pat);
                     let Some((_, fields)) = variants.iter().find(|(v, _)| v == name) else {
                         let used = |v: &str| arms.iter().any(|a| !matches!(a.pat, Pattern::Wildcard) && pattern_parts(&a.pat).0 == v);
                         let pool = plain(variants.iter().map(|(v, _)| v.as_str()).filter(|v| !used(v)));
-                        let msg = format!("{} has no variant '{}'", what, name);
+                        let msg = if literals { format!("expected {what}, found '{name}'") } else { format!("{what} has no variant '{name}'") };
                         return self.unknown(addr(pat), name, pool, autofix::EXPR_ALIASES, (a.line, a.col, Place::Here), msg);
                     };
-                    if covered.contains(&name) {
+                    if covered.iter().any(|v| v == name) {
                         return err(a.line, a.col, format!("duplicate arm for '{}'", name));
                     }
-                    covered.push(name);
+                    covered.push(name.into());
                     if binds.len() != fields.len() {
                         return err(a.line, a.col, format!("variant '{}' has {} fields", name, fields.len()));
                     }
@@ -903,8 +928,11 @@ impl<'a> C<'a> {
             r?;
         }
         if !wild {
-            if let Some((v, _)) = variants.iter().find(|(v, _)| !covered.contains(&v.as_str())) {
+            if let Some((v, _)) = variants.iter().find(|(v, _)| !covered.contains(v)) {
                 return err(s.line, s.col, format!("match is missing '{}'", v));
+            }
+            if matches!(st, Type::Int | Type::Str) {
+                return err(s.line, s.col, "match is missing '_' (add `_:` for all other values)");
             }
         }
         Ok(())
