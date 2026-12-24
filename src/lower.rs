@@ -1183,10 +1183,12 @@ impl<'a> Cx<'a> {
     fn expr(&mut self, e: &Expr) -> Option<V> {
         let v = self.expr_unwrapped(e);
         let Some((kind, _)) = *e.wrap.borrow() else { return v };
-        let v = v.expect("only values are wrapped");
+        let mut v = v.expect("only values are wrapped");
+        if kind == WrapKind::OkSome { v = self.wrapper(1, v, ty(e).is_ref()); }
         let (tag, payload_ref) = match kind {
             WrapKind::Some => (1, ty(e).is_ref()),
             WrapKind::Ok => (0, ty(e).is_ref()),
+            WrapKind::OkSome => (0, true),
             WrapKind::Err => (1, true), // the payload is the error
         };
         Some(self.wrapper(tag, v, payload_ref))

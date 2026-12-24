@@ -703,7 +703,7 @@ impl<'a> C<'a> {
     }
 
     /// Check `e` where a `want` is expected; a `T` given for a wrapper of `T` (`T?`, `T!`) and an `error`
-    /// given for a `T!` (err) are marked for wrapping.
+    /// given for a `T!` (err) are marked for wrapping; a `T` given for `T?!` is wrapped twice.
     fn coerce(&self, want: &Type, e: &Expr) -> R<()> {
         let t = self.expr(e, Some(want))?;
         let kind = match want {
@@ -711,6 +711,7 @@ impl<'a> C<'a> {
             Type::Option(inner) if **inner == t => Some(WrapKind::Some),
             Type::Result(inner) if **inner == t => Some(WrapKind::Ok),
             Type::Result(_) if t == Type::Error => Some(WrapKind::Err),
+            Type::Result(inner) if matches!(&**inner, Type::Option(i) if **i == t) => Some(WrapKind::OkSome),
             _ => None,
         };
         *e.wrap.borrow_mut() = kind.map(|k| (k, want.clone()));
