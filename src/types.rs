@@ -1075,6 +1075,9 @@ impl<'a> C<'a> {
                     };
                     return err(l, c, format!("cannot {} {} and {}", verb, self.show(&ta), self.show(&tb)));
                 }
+                if (op, &ta) == (&BinOp::Add, &Type::Str) && matches!(tb, Type::Int | Type::Float | Type::Bool) {
+                    return err(b.line, b.col, format!("expected str, found {} (use '.to_str()' to make it text)", self.show(&tb)));
+                }
                 self.want(&ta, &tb, b.line, b.col)?;
                 match op {
                     BinOp::Add if matches!(ta, Type::Int | Type::Float | Type::Str) => ta,
@@ -1189,7 +1192,9 @@ impl<'a> C<'a> {
                             pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
-                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name));
+                        let hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));
+                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name))
+                            .map_err(|e| CompileError { msg: e.msg + &hint, ..e });
                     };
                     self.args(ps, args, l, c)?;
                     ret.clone()

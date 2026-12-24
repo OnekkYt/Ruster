@@ -3236,3 +3236,35 @@ fn too_deep_nesting_is_an_error() {
         }
     }
 }
+
+/// Calls of other languages' built-ins, and `+` of text and another type, name the Ruster way after the usual error.
+#[test]
+fn beginner_hints() {
+    for (body, want) in [
+        ("print(len([1]))", "3:11: error: unknown function 'len' (write 'x.len()')"),
+        ("print(str(1))", "3:11: error: unknown function 'str' (write 'x.to_str()')"),
+        ("print(int(\"1\"))", "3:11: error: unknown function 'int' (write 'x.to_int()')"),
+        ("let s = input()", "3:13: error: unknown function 'input' (write 'io.read_line()', with 'use io' at the top)"),
+        ("for i in range(3):\n        print(i)", "3:14: error: unknown function 'range' (write 'for i in 0..n')"),
+        ("for i in range(1, 3):\n        print(i)", "3:14: error: unknown function 'range' (write 'for i in 0..n')"),
+        ("print(\"n = \" + 5)", "3:20: error: expected str, found int (use '.to_str()' to make it text)"),
+        ("print(\"n = \" + 5.5 + \"!\")", "3:20: error: expected str, found float (use '.to_str()' to make it text)"),
+        ("print(\"n = \" + true)", "3:20: error: expected str, found bool (use '.to_str()' to make it text)"),
+        // no hint: nothing to convert, or another operator
+        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int]"),
+        ("print(\"5\" == 5)", "3:18: error: expected str, found int"),
+        ("print(5 + \"a\")", "3:15: error: expected int, found str"),
+        // the usual suggestion stays
+        ("let lens = fn(): print(1)\n    len()", "4:5: error: unknown function 'len' (did you mean 'lens'?) (write 'x.len()')"),
+    ] {
+        for head in ["use fs", "use autofix"] {
+            if want.contains("did you mean") && head == "use autofix" { continue } // fixed
+            let src = format!("{head}\nfn main():\n    {body}\n");
+            let (code, err, _) = build_files("hints", &[("main.rus", &src)]);
+            assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{src}");
+        }
+    }
+    // a declared `len` is just a function
+    let (code, err, _) = build_files("hints", &[("main.rus", "fn len(x: int) -> int:\n    return x\nfn main():\n    print(len(1))\n")]);
+    assert_eq!((code, err.as_str()), (0, ""));
+}

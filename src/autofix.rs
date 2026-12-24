@@ -65,6 +65,15 @@ pub const BUILTIN_FN_ALIASES: &[(&str, &str)] = &[
     ("echo", "print"),
 ];
 
+/// Built-in functions of other languages that are something else than a function here: (name, what to write).
+pub const CALL_HINTS: &[(&str, &str)] = &[
+    ("len", "'x.len()'"),
+    ("str", "'x.to_str()'"),
+    ("int", "'x.to_int()'"),
+    ("input", "'io.read_line()', with 'use io' at the top"),
+    ("range", "'for i in 0..n'"),
+];
+
 pub const TYPE_ALIASES: &[(&str, &str)] = &[
     ("string", "str"),
     ("String", "str"),
