@@ -13,3 +13,10 @@ fn main():
     match fs.read("ruster_missing.txt"):
         ok t: print(t)
         err e: print("error: " + e.message)
+    let polish = "ruster zażółć gęślą.txt"
+    match fs.write(polish, "jaźń"):
+        ok: print("written")
+        err e: print("error: " + e.message)
+    match fs.read(polish):
+        ok t: print(t)
+        err e: print("error: " + e.message)
