@@ -401,8 +401,11 @@ fn rt_ui_run() -> Func {
     f.switch_to(open);
     let gw = load(&mut f, win, GTK_WIDGET);
     sysv_void(&mut f, GTK, "gtk_widget_show", vec![gw]); // not show_all: empty boxes stay hidden
-    let ft = load(&mut f, win, FIRST_TEXT);
-    f.push(Branch(ft, focus, after_focus));
+    let (ft, no_text, none) = (load(&mut f, win, FIRST_TEXT), f.block(), k(&mut f, 0));
+    f.push(Branch(ft, focus, no_text));
+    f.switch_to(no_text); // GTK gave it to the first widget: a button would take Enter and Space from on_key, unlike on Windows
+    sysv_void(&mut f, GTK, "gtk_window_set_focus", vec![gw, none]);
+    f.push(Jump(after_focus));
     f.switch_to(focus);
     sysv_void(&mut f, GTK, "gtk_widget_grab_focus", vec![ft]);
     f.push(Jump(after_focus));

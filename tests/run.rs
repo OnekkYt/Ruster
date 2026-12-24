@@ -2756,6 +2756,26 @@ mod linux_ui_tests {
         assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
     }
 
+    /// Without a text box or input nothing has the focus at first, as on Windows: Space goes to on_key, not to the button.
+    #[test]
+    fn linux_ui_no_focus_at_first() {
+        if Command::new("xdotool").arg("version").output().is_err() {
+            eprintln!("skipped: no xdotool");
+            return;
+        }
+        let dir = temp_dir("no_focus");
+        let src = dir.join("no_focus.rus");
+        std::fs::write(&src, "use ui\n\nfn main():\n    let win = ui.window(\"no_focus\", 200, 100)\n    let b = win.button(\"b\")\n    var log = \"\"\n    \
+            b.on_click(fn(): log += \"button \")\n    win.on_key(fn(key: str):\n        log += \"<\" + key + \"> \"\n        \
+            if key == \"Escape\":\n            win.close()\n    )\n    win.run()\n    print(log)\n").unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^no_focus$' | tail -1)
+            sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3; xdotool key --delay 80 space Tab space Escape");
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = String::from_utf8_lossy(&out.stdout); // the end of the X server may add a line
+        assert_eq!((out.status.code(), text.lines().next()), (Some(0), Some("< > button <Escape> ")));
+    }
+
     /// A timer closes the window while a dialog waits: the dialog goes away and gives the answer of a closed one.
     #[test]
     fn linux_ui_dialogs_end_with_the_window() {

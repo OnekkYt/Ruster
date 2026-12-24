@@ -11,6 +11,7 @@ const EM_SETSEL: i64 = 0xb1;
 const BM_GETCHECK: i64 = 0xf0;
 const BM_SETCHECK: i64 = 0xf1;
 const CB_GETDROPPEDSTATE: i64 = 0x157;
+const CB_SETMINVISIBLE: i64 = 0x1701;
 const WM_CHAR: i64 = 0x102;
 const WM_SYSKEYDOWN: i64 = 0x104;
 const WM_MOUSEMOVE: i64 = 0x200;
@@ -40,6 +41,7 @@ const BUTTON_PADDING: i64 = 24; // left and right of the text together
 const CHECK_PADDING: i64 = 22; // the box and the gap before the text
 const EDIT_PADDING: i64 = 8; // above and below the text together, borders included
 const DROP_HEIGHT: i64 = 240; // room for the opened list
+const DROP_ITEMS: i64 = 15; // the most it shows with visual styles, which ignore that room; without this 30, too many for a small screen
 /// OPENFILENAMEW, checked against the C declaration in the tests.
 const OFN_SIZE: i64 = 152;
 const OFN_OWNER: i32 = 8;
@@ -642,6 +644,8 @@ fn rt_ui_dropdown() -> Func {
     let height = bin(&mut f, BinOp::Sub, bottom, top);
     let height = dword(&mut f, height);
     f.push(Store(w, NAT_H, height));
+    let items_shown = k(&mut f, DROP_ITEMS);
+    send(&mut f, h, CB_SETMINVISIBLE, items_shown, zero);
     f.push(Call(None, "rt_ui_drop_set_items".into(), vec![w, items, loc]));
     laid_out(f, w)
 }
@@ -1186,6 +1190,20 @@ fn ui_key() -> Func {
     f.push(Ret(Some(one)));
     f.switch_to(no_tab);
 
+    // Alt+F4, bit 29: Alt is down. What DefWindowProcW does; a drop-down may keep the key (Wine's does).
+    let (f4, alt) = (is(&mut f, Cond::E, wp, 0x73), k(&mut f, 1 << 29));
+    let alt = bin(&mut f, BinOp::And, lp, alt);
+    let alt = cmp(&mut f, Cond::Ne, alt, zero);
+    let shut = bin(&mut f, BinOp::And, f4, alt);
+    let shut = bin(&mut f, BinOp::And, shut, sys);
+    let (close, no_close) = (f.block(), f.block());
+    f.push(Branch(shut, close, no_close));
+    f.switch_to(close);
+    let (command, sc_close) = (k(&mut f, 0x112), k(&mut f, 0xf060)); // WM_SYSCOMMAND, SC_CLOSE
+    f.push(CallImport(None, USER32, "PostMessageW", vec![top, command, sc_close, zero]));
+    f.push(Ret(Some(one)));
+    f.switch_to(no_close);
+
     // an open drop-down list has the keyboard for itself (Enter and Escape close it)
     let drop = is(&mut f, Cond::E, kind, DROPDOWN);
     let open = f.vreg();
@@ -1212,7 +1230,9 @@ fn ui_key() -> Func {
     let c = bin(&mut f, BinOp::And, wp, low16);
     let (control, delete, space) = (is(&mut f, Cond::L, c, 0x20), is(&mut f, Cond::E, c, 0x7f), is(&mut f, Cond::E, c, 0x20));
     let press = bin(&mut f, BinOp::And, space, button); // Space presses the button when it goes up
-    let skip = [text, no_cb, control, delete].into_iter().fold(press, |a, b| bin(&mut f, BinOp::Or, a, b));
+    let (ctrl, alt) = (key_down(&mut f, 0x11), key_down(&mut f, 0x12)); // VK_CONTROL, VK_MENU
+    let again = cmp(&mut f, Cond::G, ctrl, alt); // Ctrl+Space came as a key already, but not AltGr (both)
+    let skip = [text, no_cb, control, delete, again].into_iter().fold(press, |a, b| bin(&mut f, BinOp::Or, a, b));
     ret_when(&mut f, skip, Some(zero));
     let (mask, high) = (k(&mut f, 0xfc00), data(&mut f, "ui_high_surrogate"));
     let half = bin(&mut f, BinOp::And, c, mask);
