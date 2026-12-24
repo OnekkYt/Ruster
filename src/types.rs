@@ -514,8 +514,10 @@ impl<'a> C<'a> {
     fn unknown<T>(&self, key: usize, word: &str, pool: Pool, aliases: &[(&str, &str)], (line, col): (u32, u32), msg: String) -> R<T> {
         let q = prefix_of(word);
         let shown: Vec<&str> = pool.iter().map(|(n, _)| n.as_str()).collect();
+        // A declared `println` is itself, not another word for `print`.
+        let aliases: Vec<_> = aliases.iter().copied().filter(|(a, _)| !shown.contains(a)).collect();
         // Only the part after `m.` can be wrong: the parser knows the module.
-        let m = match autofix::best_match(&word[q.len()..], &shown, aliases) {
+        let m = match autofix::best_match(&word[q.len()..], &shown, &aliases) {
             Match::Fix(n) => Match::Fix(format!("{q}{n}")),
             Match::Tie(v) => Match::Tie(v.iter().map(|n| format!("{q}{n}")).collect()),
             m => m,
@@ -567,7 +569,7 @@ impl<'a> C<'a> {
             let want = expect.map(payload).map(payload);
             let optional = matches!(expect, Some(Type::Option(_))) || matches!(expect, Some(Type::Result(t)) if matches!(**t, Type::Option(_)));
             pool.extend(plain(["true", "false", "none"].into_iter().filter(|k| {
-                let fits = if *k == "none" { optional } else { want.is_none_or(|t| *t == Type::Bool) };
+                let fits = if *k == "none" { optional } else { base.is_none() && want.is_none_or(|t| *t == Type::Bool) };
                 fits || autofix::EXPR_ALIASES.contains(&(n.as_str(), *k))
             })));
             if base.is_some() {

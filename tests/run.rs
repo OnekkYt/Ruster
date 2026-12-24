@@ -2637,6 +2637,8 @@ mod semantic_autofix {
             ("print({1: cuont}[1])", "17:15: unknown name 'cuont' (did you mean 'count'?)", "17:15: cuont -> count", "5\n"),
             // `nodes`, not a tie with `none`, where no optional is expected
             ("let nodes = 4\nprint(node)", "18:11: unknown name 'node' (did you mean 'nodes'?)", "18:11: node -> nodes", "4\n"),
+            // nor with `true` before a `.`
+            ("let trees = [1]\nprint(tree.len())", "18:11: unknown name 'tree' (did you mean 'trees'?)", "18:11: tree -> trees", "1\n"),
             // captured by a closure, also through a nested one
             ("let f = fn(): print(cuont)\nf()", "17:25: unknown name 'cuont' (did you mean 'count'?)", "17:25: cuont -> count", "5\n"),
             ("var total = 1\nlet f = fn():\n    let g = fn():\n        totla += 1\n    g()\nf()\nprint(total)", "20:13: unknown name 'totla' (did you mean 'total'?)", "20:13: totla -> total", "2\n"),
@@ -2674,6 +2676,12 @@ mod semantic_autofix {
         runs(
             "struct String:\n    v: int\n\nfn println(x: int):\n    print(x + 1)\n\nfn show(s: String):\n    print(s.v)\n\nfn main():\n    let True = 1\n    let nil = 2\n    print(True)\n    println(nil)\n    show(String(v: 9))\n",
             &[],
+            "1\n3\n9\n",
+        );
+        // a declared `println` is itself, not another word for `print`: a typo of it is no tie
+        runs(
+            "struct String:\n    v: int\n\nfn println(x: int):\n    print(x + 1)\n\nfn show(s: Strng):\n    print(s.v)\n\nfn main():\n    let True = 1\n    print(Treu)\n    prinln(2)\n    show(String(v: 9))\n",
+            &["0:7:1: Strng -> String", "0:12:11: Treu -> True", "0:13:5: prinln -> println"],
             "1\n3\n9\n",
         );
     }
