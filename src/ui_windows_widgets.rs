@@ -1230,7 +1230,9 @@ fn ui_key() -> Func {
     let c = bin(&mut f, BinOp::And, wp, low16);
     let (control, delete, space) = (is(&mut f, Cond::L, c, 0x20), is(&mut f, Cond::E, c, 0x7f), is(&mut f, Cond::E, c, 0x20));
     let press = bin(&mut f, BinOp::And, space, button); // Space presses the button when it goes up
-    let skip = [text, no_cb, control, delete].into_iter().fold(press, |a, b| bin(&mut f, BinOp::Or, a, b));
+    let (ctrl, alt) = (key_down(&mut f, 0x11), key_down(&mut f, 0x12)); // VK_CONTROL, VK_MENU
+    let again = cmp(&mut f, Cond::G, ctrl, alt); // Ctrl+Space came as a key already, but not AltGr (both)
+    let skip = [text, no_cb, control, delete, again].into_iter().fold(press, |a, b| bin(&mut f, BinOp::Or, a, b));
     ret_when(&mut f, skip, Some(zero));
     let (mask, high) = (k(&mut f, 0xfc00), data(&mut f, "ui_high_surrogate"));
     let half = bin(&mut f, BinOp::And, c, mask);
