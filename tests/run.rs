@@ -4698,3 +4698,33 @@ fn examples_build_and_run() {
     assert_eq!(run("none.txt"), (Some(1), "That did not work: none.txt: file not found\n".into(), String::new()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `f"..."`: typos inside the braces are found and fixed at their real place, and the parts are checked like any code.
+#[test]
+fn fstrings_and_typos() {
+    let main = "use autofix\nstruct P:\n    name: str\nfn greet(s: str) -> str: return s\nfn main():\n    let p = P(name: \"a\")\n    let count = 1\n";
+    let src = format!("{main}    print(f\"ż{{cuont}} {{p.nmae.len()}} {{greeet(p.nmae)}}{{f\"{{nto (1 == cuont)}}\"}}\")\n");
+    let (code, err, _) = build_files("fstr_fix", &[("main.rus", &src)]);
+    assert_eq!((code, err.as_str()), (0, "main.rus:8:15: fixed 'cuont' -> 'count'\nmain.rus:8:25: fixed 'nmae' -> 'name'\nmain.rus:8:38: fixed 'greeet' -> 'greet'\n\
+        main.rus:8:47: fixed 'nmae' -> 'name'\nmain.rus:8:57: fixed 'nto' -> 'not'\nmain.rus:8:67: fixed 'cuont' -> 'count'\n"));
+    // These are errors, never fixes: a plain string keeps its braces, and other prefixes are only hints.
+    for (line, want) in [
+        ("print(\"{count}\")", ""),
+        ("print(F\"{count}\")", "main.rus:8:11: error: unknown name 'F' (did you mean f\"...\"?)\n"),
+        ("print($\"{count}\")", "main.rus:8:11: error: unexpected character '$' (did you mean f\"...\"?)\n"),
+        ("print(f\"{p[\\\"a\\\"]}\")", "main.rus:8:16: error: unexpected character '\\' (quotes between { and } need no '\\')\n"),
+    ] {
+        let (code, err, _) = build_files("fstr_hint", &[("main.rus", &format!("{main}    {line}\n"))]);
+        assert_eq!((code, err.as_str()), (!want.is_empty() as i32, want), "{line}");
+    }
+}
+
+/// f-strings nest as deep as brackets do, and no deeper.
+#[test]
+fn deeply_nested_fstrings() {
+    for (n, want) in [(5900, 0), (6100, 1)] {
+        let src = format!("fn main():\n    print({}1{})\n", "f\"{".repeat(n), "}\"".repeat(n));
+        let (code, err, _) = build_files("fstr_deep", &[("main.rus", &src)]);
+        assert!(code == want && err.contains("nested too deeply") == (want == 1), "{n}: {code} {err}");
+    }
+}

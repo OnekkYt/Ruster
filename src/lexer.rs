@@ -6,6 +6,8 @@ pub enum Tok {
     Int(u64),
     Float(f64),
     Str(String),
+    /// A text piece of `f"..."`: the first one, or the one after a `}`. With `true` a `{`, an expression and a `}` follow.
+    FStr(String, bool),
     Ident(String),
     Kw(&'static str),
     Op(&'static str),
@@ -45,6 +47,8 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
     let mut indents = vec![0usize];
     // Saved (depth, indents) of the brackets around each open `fn(...):` block, innermost last.
     let mut outer: Vec<(u32, Vec<usize>)> = vec![];
+    let mut braces: Vec<Brace> = vec![]; // open `{` of f-strings, innermost last
+    let unclosed = |b: &Brace| err(b.line, b.col, "missing `}` (the part of an f-string from `{` to `}` stands on one line)");
     let mut bol = true;
     while i < c.len() {
         let col = (i - ls + 1) as u32;
@@ -91,6 +95,9 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
         let ch = c[i];
         match ch {
             '\n' => {
+                if let Some(b) = braces.last() {
+                    return unclosed(b);
+                }
                 if depth == 0 {
                     out.push(Token { tok: Tok::Newline, line, col });
                     bol = true;
@@ -142,32 +149,10 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
             }
             '"' => {
                 i += 1;
-                let mut s = String::new();
-                loop {
-                    if i >= c.len() || c[i] == '\n' {
-                        return err(line, col, "unterminated string");
-                    }
-                    match c[i] {
-                        '"' => break,
-                        '\\' => {
-                            i += 1;
-                            s.push(match c.get(i) {
-                                Some('n') => '\n',
-                                Some('r') => '\r',
-                                Some('t') => '\t',
-                                Some('\\') => '\\',
-                                Some('"') => '"',
-                                Some(&e) if e != '\n' => {
-                                    return err(line, (i - ls + 1) as u32, format!("unknown escape '\\{e}'"))
-                                }
-                                _ => return err(line, col, "unterminated string"),
-                            });
-                        }
-                        x => s.push(x),
-                    }
-                    i += 1;
-                }
-                i += 1;
+                let s = match text(&c, &mut i, (line, ls, col), false) {
+                    Err(e) if e.msg == UNTERMINATED && !braces.is_empty() => return unclosed(braces.last().unwrap()),
+                    s => s?.0,
+                };
                 out.push(Token { tok: Tok::Str(s), line, col });
             }
             _ if ch.is_ascii_alphabetic() || ch == '_' => {
@@ -176,6 +161,18 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
                     i += 1;
                 }
                 let w: String = c[st..i].iter().collect();
+                if c.get(i) == Some(&'"') && w == "F" {
+                    return err(line, col, "unknown name 'F' (did you mean f\"...\"?)");
+                }
+                if c.get(i) == Some(&'"') && w == "f" {
+                    i += 1;
+                    let (s, more) = text(&c, &mut i, (line, ls, col), true)?;
+                    out.push(Token { tok: Tok::FStr(s, more), line, col });
+                    if more {
+                        open_brace(&mut out, &mut braces, &mut depth, (line, (i - ls) as u32, col));
+                    }
+                    continue;
+                }
                 let tok = match KEYWORDS.iter().find(|k| **k == w) {
                     Some(k) => Tok::Kw(*k),
                     None => Tok::Ident(w),
@@ -186,15 +183,40 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
                 let op = OPS.iter()
                     .find(|o| o.chars().enumerate().all(|(k, oc)| c.get(i + k) == Some(&oc)));
                 let Some(op) = op else {
-                    return err(line, col, format!("unexpected character '{ch}'"));
+                    let hint = match ch {
+                        '$' if c.get(i + 1) == Some(&'"') => " (did you mean f\"...\"?)",
+                        '\\' if !braces.is_empty() => " (quotes between { and } need no '\\')",
+                        _ => "",
+                    };
+                    return err(line, col, format!("unexpected character '{ch}'{hint}"));
                 };
+                if let Some(Brace { inner, depth: before, start, .. }) = braces.last_mut() {
+                    match *op {
+                        "(" | "[" | "{" => inner.push(op),
+                        ")" | "]" if inner.last().is_some_and(|o| *o != "{") => { inner.pop(); }
+                        "}" if inner.last() == Some(&"{") => { inner.pop(); }
+                        "}" => { // ends the part of the f-string, also after an open `(`, which is the parser's error
+                            let start = *start;
+                            (depth, i) = (*before, i + 1);
+                            braces.pop();
+                            out.push(Token { tok: Tok::Op(op), line, col });
+                            let (s, more) = text(&c, &mut i, (line, ls, start), true)?;
+                            out.push(Token { tok: Tok::FStr(s, more), line, col: col + 1 });
+                            if more {
+                                open_brace(&mut out, &mut braces, &mut depth, (line, (i - ls) as u32, start));
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 match *op {
                     "(" | "[" | "{" => depth += 1,
                     ")" | "]" | "}" => depth = depth.saturating_sub(1),
                     _ => {}
                 }
                 i += op.len();
-                if *op == ":" && depth > 0 && rest_blank(&c, i) && ends_fn_header(&out, autofix) {
+                if *op == ":" && depth > 0 && braces.is_empty() && rest_blank(&c, i) && ends_fn_header(&out, autofix) {
                     // `fn(...):` ending a line inside brackets opens a block, indented from this line.
                     let base = c[ls..].iter().take_while(|&&ch| ch == ' ').count();
                     outer.push((depth, std::mem::replace(&mut indents, vec![base])));
@@ -203,6 +225,9 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
                 out.push(Token { tok: Tok::Op(op), line, col });
             }
         }
+    }
+    if let Some(b) = braces.last() {
+        return unclosed(b);
     }
     let col = (i.saturating_sub(ls) + 1) as u32;
     if !out.is_empty() && out.last().unwrap().tok != Tok::Newline {
@@ -213,6 +238,58 @@ pub fn lex_with(src: &str, autofix: bool) -> Result<Vec<Token>, CompileError> {
     }
     out.push(Token { tok: Tok::Eof, line, col });
     Ok(out)
+}
+
+const UNTERMINATED: &str = "unterminated string";
+
+/// The text of a string from `c[i]` on, up to its closing `"` or, in an f-string, up to a `{`, and whether that was a `{`;
+/// `i` is behind it afterwards. `ls`: index where the line starts; `line`, `col`: where the string starts.
+fn text(c: &[char], i: &mut usize, (line, ls, col): (u32, usize, u32), fstr: bool) -> Result<(String, bool), CompileError> {
+    let mut s = String::new();
+    loop {
+        let Some(&ch) = c.get(*i).filter(|ch| **ch != '\n') else { return err(line, col, UNTERMINATED) };
+        *i += 1;
+        match ch {
+            '"' => return Ok((s, false)),
+            '{' | '}' if fstr && c.get(*i) == Some(&ch) => {
+                *i += 1;
+                s.push(ch);
+            }
+            '{' if fstr => return Ok((s, true)),
+            '}' if fstr => return err(line, (*i - ls) as u32, "a single `}` in an f-string (write `}}` for a brace)"),
+            '\\' => {
+                s.push(match c.get(*i) {
+                    Some('n') => '\n',
+                    Some('r') => '\r',
+                    Some('t') => '\t',
+                    Some('\\') => '\\',
+                    Some('"') => '"',
+                    Some(&e) if e != '\n' => return err(line, (*i - ls + 1) as u32, format!("unknown escape '\\{e}'")),
+                    _ => return err(line, col, UNTERMINATED),
+                });
+                *i += 1;
+            }
+            x => s.push(x),
+        }
+    }
+}
+
+/// An open `{` of an f-string.
+struct Brace {
+    /// The brackets open inside it.
+    inner: Vec<&'static str>,
+    /// The bracket depth around it.
+    depth: u32,
+    line: u32,
+    col: u32,
+    /// The column of the f-string.
+    start: u32,
+}
+
+fn open_brace(out: &mut Vec<Token>, braces: &mut Vec<Brace>, depth: &mut u32, (line, col, start): (u32, u32, u32)) {
+    out.push(Token { tok: Tok::Op("{"), line, col });
+    braces.push(Brace { inner: vec![], depth: *depth, line, col, start });
+    *depth += 1;
 }
 
 /// Only spaces or a comment follow `c[i..]` on its line.
@@ -340,6 +417,32 @@ mod tests {
         assert_eq!(toks("# c\n\nx\n"), vec![Ident("x".into()), Newline, Eof]);
         assert!(lex("\"a\\q\"").is_err());
         assert_eq!(lex("\"abc").unwrap_err().msg, "unterminated string");
+    }
+
+    #[test]
+    fn fstrings() {
+        use Tok::*;
+        let id = |s: &str| Ident(s.into());
+        let all = lex("a = f\"ż{x}{{{m[\"}\"]}\"\n").unwrap();
+        let at: Vec<_> = all.iter().map(|t| (t.tok.clone(), t.col)).collect();
+        assert_eq!(at, vec![
+            (id("a"), 1), (Op("="), 3), (FStr("ż".into(), true), 5), (Op("{"), 8), (id("x"), 9), (Op("}"), 10), (FStr("{".into(), true), 11),
+            (Op("{"), 13), (id("m"), 14), (Op("["), 15), (Str("}".into()), 16), (Op("]"), 19), (Op("}"), 20), (FStr("".into(), false), 21),
+            (Newline, 22), (Eof, 1),
+        ]);
+        assert_eq!(toks("f\"a\""), vec![FStr("a".into(), false), Newline, Eof]);
+        // only right before the quote, and only a small f
+        assert_eq!(toks("f \"a\""), vec![id("f"), Str("a".into()), Newline, Eof]);
+        assert_eq!(toks("ff\"a\""), vec![id("ff"), Str("a".into()), Newline, Eof]);
+        // the braces count as brackets, and those inside close first
+        assert_eq!(toks("(f\"{ {1: 2} }{ f\"{y}\" }\"\n)").iter().filter(|t| **t == Newline).count(), 1);
+        for (src, col, msg) in [
+            ("f\"{x", 3, "missing `}`"), ("f\"{x\"", 3, "missing `}`"), ("f\"{x\n}\"", 3, "missing `}`"), ("f\"{x}a", 1, "unterminated"),
+            ("f\"a}\"", 4, "a single `}`"), ("f\"{x}}\"", 6, "a single `}`"), ("f\"{x}\\q\"", 7, "unknown escape"), ("F\"a\"", 1, "did you mean f"),
+        ] {
+            let e = lex(src).unwrap_err();
+            assert!(e.msg.contains(msg) && e.col == col, "{src}: {e:?}");
+        }
     }
 
     #[test]

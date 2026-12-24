@@ -702,6 +702,9 @@ impl<'a> P<'a> {
                         Pattern::Err(self.ident()?)
                     } else if matches!(self.peek(), Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Kw("true" | "false") | Tok::Op("-")) {
                         Pattern::Lit(self.literal()?)
+                    } else if matches!(self.peek(), Tok::FStr(..)) {
+                        let (l, c) = self.pos();
+                        return err(l, c, "an f-string cannot be a match arm (write a plain string, or use `if`)");
                     } else if self.is_kw("else") {
                         let (l, c) = self.pos();
                         return err(l, c, "expected a name, found `else` (write '_:' for all other values)");
@@ -968,6 +971,23 @@ impl<'a> P<'a> {
             }
             Tok::Float(x) => { self.i += 1; Ok(mk(ExprKind::Float(x), line, col)) }
             Tok::Str(s) => { self.i += 1; Ok(mk(ExprKind::Str(s), line, col)) }
+            Tok::FStr(s, false) => { self.i += 1; Ok(mk(ExprKind::Str(s), line, col)) }
+            Tok::FStr(..) => {
+                let mut v = vec![];
+                loop {
+                    let (l, c) = self.pos();
+                    let Tok::FStr(s, more) = self.next() else { unreachable!("the lexer puts a text after each part") };
+                    if !s.is_empty() {
+                        v.push(mk(ExprKind::Str(s), l, c));
+                    }
+                    if !more {
+                        return Ok(mk(ExprKind::FStr(v), line, col));
+                    }
+                    self.i += 1; // the `{`
+                    v.push(self.expr()?);
+                    self.expect_op("}")?;
+                }
+            }
             Tok::Kw("true") => { self.i += 1; Ok(mk(ExprKind::Bool(true), line, col)) }
             Tok::Kw("false") => { self.i += 1; Ok(mk(ExprKind::Bool(false), line, col)) }
             Tok::Kw("none") => { self.i += 1; Ok(mk(ExprKind::None, line, col)) }
@@ -1075,6 +1095,7 @@ fn show(t: &Tok) -> String {
         Tok::Int(n) => format!("`{}`", n),
         Tok::Float(x) => format!("`{}`", x),
         Tok::Str(_) => "a string".into(),
+        Tok::FStr(..) => "an f-string".into(),
         Tok::Ident(s) => format!("`{}`", s),
         Tok::Kw(k) | Tok::Op(k) => format!("`{}`", k),
         Tok::Newline => "end of line".into(),

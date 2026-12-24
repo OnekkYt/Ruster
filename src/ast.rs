@@ -135,6 +135,8 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     Str(String),
+    /// `f"..."` with at least one `{}`: its texts (`Str`) and the expressions between them.
+    FStr(Vec<Expr>),
     Bool(bool),
     None,
     Name(String),

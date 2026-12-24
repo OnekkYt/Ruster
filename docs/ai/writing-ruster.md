@@ -19,8 +19,8 @@ of a program that fails while running. A test of the compiler builds every one o
 4. `let` only protects the name. `let xs = [1]` may still do `xs.push(2)`, `xs[0] = 5`, `p.age = 3`.
 5. `int` and `float` never mix, not even in `==`: write `n.to_float() / 2.0`, `2.0 * x`, not `n / 2.0` or `2 * x`.
 6. `/` on two `int` gives an `int`, cut toward zero: `7 / 2` is `3`, `-7 / 2` is `-3`, `-7 % 2` is `-1`. There is no `//` or `**`.
-7. Text joins only with text: `"n = " + n.to_str()`. No f-strings, no `%` formatting, no `str(n)`: use `n.to_str()`, or
-   `print("n =", n)`, which puts one space between its values.
+7. Text joins only with text: `"n = " + n.to_str()`. Shorter: an f-string, `f"n = {n}, next {n + 1}"`, takes any expression between `{` and `}`, but no
+   format codes (`{x:.2f}`). No `%` formatting, no `str(n)`. `print("n =", n)` puts one space between its values.
 8. Strings use double quotes only. No `'x'`, no `"""`, no raw strings.
 9. `print` takes any values and always ends the line. Text inside a list or struct is shown in quotes: `print(["a"])` writes `["a"]`; for bare text
    use `xs.join(", ")`. `x.to_str()` gives the same text as a `str`.
@@ -66,7 +66,7 @@ struct User:
 
 fn describe(u: User) -> str:
     if u.age >= 18: return u.name + " is an adult"
-    return u.name + " is " + u.age.to_str()
+    return f"{u.name} is {u.age}"
 
 fn main():
     for u in [User(name: "Ada", age: 36), User(name: "Tom", age: 7)]:
@@ -380,6 +380,7 @@ fn main():
 | `for i in range(0, n, 2)` | `var i = 0`, `while i < n:`, and `i += 2` at the end of the body |
 | `for i, x in enumerate(xs)` | `for i in 0..xs.len():` and `let x = xs[i]` |
 | `for k, v in d.items()` | `for k in d:` and `let v = d[k]` |
+| `f"{x}: {p.name!r}"`, `"{} {}".format(a, b)` | `f"{x}: {[p.name]}"` (in a list a text has quotes), `f"{a} {b}"` |
 | `d.get(k, 0)` | `if let v = d.get(k): n = v` after `var n = 0` |
 | `d[k] = d.get(k, 0) + 1` | `if k in d: d[k] += 1` and `else: d[k] = 1` |
 | `k in d`, `x not in xs`, `"a" in s`, `p == q`, `print(p)` | the same |
@@ -550,7 +551,7 @@ fn run(args: list[str]) -> !:
         items.push(args.slice(1, args.len()).join(" "))
     elif args[0] == "done" and args.len() == 2:
         if let n = args[1].to_int():
-            if n < 1 or n > items.len(): return error("no item " + n.to_str())
+            if n < 1 or n > items.len(): return error(f"no item {n}")
             print("done:", items.remove(n - 1))
         else:
             return error("not a number: " + args[1])
@@ -599,7 +600,7 @@ fn number(p: Parser) -> Expr!:
         digits += p.chars[p.pos]
         p.pos += 1
     if let n = digits.to_int(): return Expr.Num(value: n)
-    return error("expected a number at " + p.pos.to_str())
+    return error(f"expected a number at {p.pos}")
 
 fn product(p: Parser) -> Expr!:
     var left = try number(p)
@@ -678,7 +679,7 @@ fn main():
         for line in box.text().split("\n"):
             for w in line.split(" "):
                 if w.trim() != "": n += 1
-        ui.alert(n.to_str() + " words")
+        ui.alert(f"{n} words")
     )
     win.run()
 ```
@@ -736,7 +737,7 @@ fn main():
     )
     win.every(1000, fn():
         g.seconds = max(0, g.seconds - 1)
-        info.set_text("Gold: " + g.found.to_str() + "   seconds left: " + g.seconds.to_str())
+        info.set_text(f"Gold: {g.found}   seconds left: {g.seconds}")
     )
     win.run()
 ```
@@ -848,6 +849,20 @@ Traps that follow from it: `-5.to_str()` means `-(5.to_str())`, write `(-5).to_s
   `and` `or` `not` `true` `false` `none` `some` `try` `ok` `err`. Everything else is free: `type`, `end`, `class` and `list` are normal names.
 - `int` literals: digits only (`1000`, no `1_000`, no `0xff`). `float` literals: `1.5`, `2.0`, `1e5`, `2.5e-3`; not `1.` or `.5`.
 - `str` literals: `"..."` on one line with the escapes `\n` `\t` `\r` `\\` `\"` and no others. Any Unicode text may stand in them.
+- f-strings: `f"..."`, with the `f` right before the quote, has the same escapes; `{expression}` puts in the text that `print` writes for the value, `{{` and `}}` are
+  braces. The expression may contain quotes, brackets and other f-strings, stands on one line and is worked out from left to right. The result is a `str`; an f-string cannot
+  be a `match` arm. A plain `"{x}"` stays as it is.
+
+<!-- check: values -->
+```ruster
+let n = 3
+let ages = {"Ada": 36}
+f"{n} items, {n * 2} parts"            # -> 3 items, 6 parts
+f"{ages["Ada"]} {ages.get("Tom")}"     # -> 36 none
+f"{{n}} is {n}, half is {n.to_float() / 2.0}"        # -> {n} is 3, half is 1.5
+f"{["a", "b"]} {"a"}"                  # -> ["a", "b"] a
+f"<{f"{n}".len()}>" + "{n}"            # -> <1>{n}
+```
 
 ## 12. Built-in functions and methods
 
@@ -1183,6 +1198,8 @@ let s = Shape.Empty
 count = 1  # error: unknown name 'count'  # fix: let count = 1
 xs = [3]  # error: cannot assign to let variable 'xs'
 print("n: " + 5)  # error: expected str, found int (use '.to_str()' to make it text)  # fix: print("n: " + 5.to_str())
+print(f"n: {5:.2f}")  # error: expected `}`, found `:`
+print(f"a } b")  # error: a single `}` in an f-string (write `}}` for a brace)  # fix: print(f"a }} b")
 print(p.x / 2.0)  # error: cannot divide int and float  # fix: print(p.x.to_float() / 2.0)
 let a: float = 1  # error: expected float, found int  # fix: let a: float = 1.0
 print(o + 1)  # error: cannot add int? and int  # fix: if let n = o: print(n + 1)

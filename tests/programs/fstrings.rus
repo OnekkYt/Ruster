@@ -1,0 +1,72 @@
+struct P:
+    name: str
+    xs: list[int]
+
+enum Shape:
+    Circle(r: float)
+    Empty
+
+fn f(s: str) -> str:
+    return "f(" + s + ")"
+
+fn add(xs: list[int], n: int) -> int:
+    xs.push(n)
+    return xs.len()
+
+fn fail(n: int) -> int!:
+    if n > 1: return error(f"too big: {n}")
+    return n
+
+# the texts and the list before the `try` are released when it returns
+fn early(n: int, s: str) -> str!:
+    let xs = [s, s]
+    return f"{s + "!"} {xs} {try fail(n)} {f"{s}{try fail(n)}"}"
+
+fn show(s: str?) -> str:
+    return f"{s}"
+
+fn main():
+    let score = 7
+    let p = P(name: "Ada", xs: [1, 2, 3])
+    print(f"Score: {score}, {p.name} has {p.xs.len() * 2}")
+    print(f"")
+    print(f"plain")
+    print(f"{{}} {{score}} {{{score}}} }}{{")
+    print(f"tab\tline\nquote\" back\\ ż🦀{score}ż")
+    # values as print shows them
+    print(f"{1.5} {true} {"text"} {["a"]} {p} {Shape.Circle(r: 2.0)} {Shape.Empty}")
+    print(f"{show(none)} {show("x")} {fail(1)} {fail(2)} {error("e")} { {"a": 1} } {f}")
+    # quotes, brackets and other f-strings inside the braces
+    let m = {"a": 1, "}": 2, "{": 3}
+    print(f"{m["a"]}{m["}"]}{m["{"]}{f("}")}{ ( [ 1 , 2 ] ) [ 1 ] }")
+    print(f"a{f"b{f"c{score}d"}e"}f{f"{f"{f""}"}"}")
+    print(f"{fn(a: int) -> int: return a}")
+    # left to right, each value as it is at that moment
+    let xs = [0]
+    print(f"{xs} {add(xs, 1)} {xs} {add(xs, 2)} {xs}")
+    var n = 0
+    let next = fn() -> int:
+        n += 1
+        return n
+    print(f"{n}{next()}{n}{next()}{n}{next()}")
+    match early(1, "s"):
+        ok s: print(s)
+        err e: print(e.message)
+    match early(2, "s"):
+        ok s: print(s)
+        err e: print(e.message)
+    # everywhere a str may stand
+    var t = f"{n}"
+    t += f"-{n}" + f("+") + f"*"
+    print(t.len(), f"{t}".upper(), f"a{n}" == "a3", "3" in f"{n}", [f"{n}", "b"], (f"x{n}").len())
+    for part in [
+        f"{n}#", # a comment
+        f"#{n}",
+    ]:
+        print(part)
+    match f"{n}":
+        "3": print("three")
+        _: print("other")
+    let f = "f"
+    print(f"{f}", f)
+    print(f"{1}{2}{3}{4}{5}{6}{7}{8}{9}{10}{11}{12}{13}{14}{15}{16}{17}{18}{19}{20}")

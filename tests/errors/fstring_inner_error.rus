@@ -1,0 +1,4 @@
+# error: 4:27: error: unknown name 'cuont' (did you mean 'count'?)
+fn main():
+    let count = 1
+    print(f"żółw {count} {cuont}")

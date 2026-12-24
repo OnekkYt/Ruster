@@ -23,6 +23,7 @@
       "comment": "The last word pattern takes every other name, so no pattern can start in the middle of a word.",
       "patterns": [
         { "name": "comment.line.number-sign.ruster", "match": "#.*$" },
+        { "include": "#fstring" },
         {
           "name": "string.quoted.double.ruster",
           "begin": "\"",
@@ -59,6 +60,30 @@
         { "include": "#names" },
         { "include": "#operators" }
       ]
+    },
+    "fstring": {
+      "name": "string.quoted.double.interpolated.ruster",
+      "begin": "f\"",
+      "end": "\"|$",
+      "patterns": [
+        { "name": "constant.character.escape.ruster", "match": "\\\\[nrt\\\\\"]|\\{\\{|\\}\\}" },
+        { "name": "invalid.illegal.escape.ruster", "match": "\\\\.|\\}" },
+        {
+          "comment": "meta.embedded gives the code its own colours instead of the string's",
+          "name": "meta.embedded.line.ruster",
+          "begin": "\\{",
+          "end": "\\}|$",
+          "captures": { "0": { "name": "punctuation.section.embedded.ruster" } },
+          "patterns": [{ "include": "#braces" }, { "include": "#code" }]
+        }
+      ]
+    },
+    "braces": {
+      "comment": "A map literal inside an f-string: its } does not end the code.",
+      "begin": "\\{",
+      "end": "\\}|$",
+      "captures": { "0": { "name": "punctuation.brackets.ruster" } },
+      "patterns": [{ "include": "#braces" }, { "include": "#code" }]
     },
     "keywords": {
       "patterns": [

@@ -297,7 +297,7 @@ impl Q<'_> {
                 if self.types.contains(name) { self.qualify(name); }
                 for (_, v) in fields { self.expr(v); }
             }
-            ExprKind::List(v) => for x in v { self.expr(x) },
+            ExprKind::List(v) | ExprKind::FStr(v) => for x in v { self.expr(x) },
             ExprKind::MapLit(v) => for (k, x) in v { self.expr(k); self.expr(x); },
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Try(x) => self.expr(x),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => { self.expr(a); self.expr(b); }

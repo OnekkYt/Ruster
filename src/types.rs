@@ -235,7 +235,7 @@ impl Apply {
                 self.name(variant);
                 for (f, v) in fields { self.name(f); self.expr(v); }
             }
-            ExprKind::List(v) => for x in v { self.expr(x) },
+            ExprKind::List(v) | ExprKind::FStr(v) => for x in v { self.expr(x) },
             ExprKind::MapLit(v) => for (k, x) in v { self.expr(k); self.expr(x); },
             ExprKind::Unary(_, x) | ExprKind::Try(x) => self.expr(x),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => { self.expr(a); self.expr(b); }
@@ -1077,6 +1077,14 @@ impl<'a> C<'a> {
             ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
+            ExprKind::FStr(parts) => {
+                for p in parts {
+                    if self.expr(p, None)? == Type::Void {
+                        return err(p.line, p.col, "cannot use a void value");
+                    }
+                }
+                Type::Str
+            }
             ExprKind::None => match expect {
                 Some(t @ Type::Option(_)) => t.clone(),
                 Some(Type::Result(t)) if matches!(**t, Type::Option(_)) => (**t).clone(),

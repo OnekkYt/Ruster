@@ -83,6 +83,16 @@ value, and `x.to_str()` gives the same text as a `str`:
         print(p, "4".to_int(), "four".to_int())          # Point(x: 1, y: 2) 4 none
         print("points: " + [p, p].to_str())              # points: [Point(x: 1, y: 2), Point(x: 1, y: 2)]
 
+`f"..."` puts values into a text. Between `{` and `}` stands any expression, and its value looks as `print` shows it:
+
+        let score = 12
+        print(f"Score: {score}, twice that is {score * 2}")   # Score: 12, twice that is 24
+        print(f"{p}: {[p.x, p.y].len()} numbers, {{braces}}") # Point(x: 1, y: 2): 2 numbers, {braces}
+
+- `{{` and `}}` are single braces; `\n`, `\"` and the other escapes work as in every text. Inside the braces quotes need no `\`: `f"{ages["Ada"]}"`.
+- The expressions are worked out from left to right. There are no format codes, no line breaks inside the braces, and an f-string cannot be a `match` arm.
+- `f` must stand right before the quote and be a small letter. A text without it stays as it is: `"{score}"` prints `{score}`.
+
 | Value | Text |
 |---|---|
 | list, map | `[1, 2, 3]`, `{"a": 1, "b": 2}`, `[]`, `{}` |
