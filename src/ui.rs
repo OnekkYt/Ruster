@@ -3,9 +3,9 @@
 use crate::types::{Type, UiKind};
 
 /// Every name `signature`, `type_of` and (for some widget) `method` know, for typo suggestions.
-pub const FNS: &[&str] = &["ui.window", "ui.alert", "ui.ask", "ui.open_file", "ui.save_file"];
+pub const FNS: &[&str] = &["ui.window", "ui.alert", "ui.ask", "ui.open_file", "ui.save_file", "ui.load_image", "ui.choose"];
 pub const TYPES: &[&str] = &[
-    "ui.Window", "ui.TextBox", "ui.Button", "ui.Canvas", "ui.Box", "ui.Label", "ui.Input", "ui.CheckBox", "ui.ListBox", "ui.DropDown", "ui.Menu",
+    "ui.Window", "ui.TextBox", "ui.Button", "ui.Canvas", "ui.Box", "ui.Label", "ui.Input", "ui.CheckBox", "ui.ListBox", "ui.DropDown", "ui.Menu", "ui.Timer", "ui.Image",
 ];
 pub const METHODS: &[&str] = &[
     "textbox", "button", "canvas", "run", "close", "set_title", "text", "set_text", "on_click", "click", "on_draw",
@@ -13,6 +13,7 @@ pub const METHODS: &[&str] = &[
     "label", "input", "checkbox", "listbox", "dropdown", "row", "column", "menu", "every", "on_key", "item", "separator",
     "on_change", "on_enter", "checked", "set_checked", "set_items", "selected", "select", "on_select", "on_open", "set_enabled",
     "on_drag", "circle", "fill_circle", "on_close", "focus",
+    "set_width", "stop", "set_ms", "text_size", "line_width", "text_width", "on_release", "image", "image_scaled", "set_color", "set_size",
 ];
 
 /// Parameter and result types of the `ui.*` functions.
@@ -22,6 +23,8 @@ pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
         "ui.alert" => (vec![Type::Str], Type::Void),
         "ui.ask" => (vec![Type::Str], Type::Bool),
         "ui.open_file" => (vec![], Type::Option(Box::new(Type::Str))),
+        "ui.load_image" => (vec![Type::Str], Type::Result(Box::new(Type::Ui(UiKind::Image)))),
+        "ui.choose" => (vec![Type::Str, Type::List(Box::new(Type::Str))], Type::Option(Box::new(Type::Int))),
         "ui.save_file" => (vec![Type::Str], Type::Option(Box::new(Type::Str))),
         _ => return None,
     })
@@ -40,6 +43,8 @@ pub fn type_of(name: &str) -> Option<Type> {
         "ui.ListBox" => UiKind::ListBox,
         "ui.DropDown" => UiKind::DropDown,
         "ui.Menu" => UiKind::Menu,
+        "ui.Timer" => UiKind::Timer,
+        "ui.Image" => UiKind::Image,
         _ => return None,
     }))
 }
@@ -57,6 +62,8 @@ pub fn type_name(k: UiKind) -> &'static str {
         UiKind::ListBox => "ui.ListBox",
         UiKind::DropDown => "ui.DropDown",
         UiKind::Menu => "ui.Menu",
+        UiKind::Timer => "ui.Timer",
+        UiKind::Image => "ui.Image",
     }
 }
 
@@ -97,8 +104,21 @@ pub fn method(k: UiKind, name: &str) -> Option<(Vec<Type>, Type, &'static str)> 
         (UiKind::Window | UiKind::Box, "row") => (vec![], ui(UiKind::Box), "rt_ui_row"),
         (UiKind::Window | UiKind::Box, "column") => (vec![], ui(UiKind::Box), "rt_ui_column"),
         (UiKind::Window, "menu") => (vec![Str], ui(UiKind::Menu), "rt_ui_menu"),
-        (UiKind::Window, "every") => (vec![Int, cb()], Void, "rt_ui_every"),
+        (UiKind::Window, "every") => (vec![Int, cb()], ui(UiKind::Timer), "rt_ui_every"),
         (UiKind::Window, "on_key") => (vec![with(vec![Str])], Void, "rt_ui_on_key"),
+        (UiKind::Button | UiKind::Input | UiKind::TextBox | UiKind::DropDown | UiKind::ListBox | UiKind::Canvas | UiKind::Box, "set_width") => (vec![Int], Void, "rt_ui_set_width"),
+        (UiKind::Timer, "stop") => (vec![], Void, "rt_ui_timer_stop"),
+        (UiKind::Timer, "set_ms") => (vec![Int], Void, "rt_ui_timer_set_ms"),
+        (UiKind::Canvas, "text_size") => (vec![Int], Void, "rt_ui_text_size"),
+        (UiKind::Canvas, "line_width") => (vec![Int], Void, "rt_ui_line_width"),
+        (UiKind::Canvas, "text_width") => (vec![Str], Int, "rt_ui_text_width"),
+        (UiKind::Canvas, "on_release") => (vec![with(vec![Int, Int])], Void, "rt_ui_on_release"),
+        (UiKind::Canvas, "image") => (vec![ui(UiKind::Image), Int, Int], Void, "rt_ui_image"),
+        (UiKind::Canvas, "image_scaled") => (vec![ui(UiKind::Image), Int, Int, Int, Int], Void, "rt_ui_image_scaled"),
+        (UiKind::Image, "width") => (vec![], Int, "rt_ui_image_width"),
+        (UiKind::Image, "height") => (vec![], Int, "rt_ui_image_height"),
+        (UiKind::Label, "set_color") => (ints(3), Void, "rt_ui_label_color"),
+        (UiKind::Label, "set_size") => (vec![Int], Void, "rt_ui_label_size"),
         (UiKind::Window, "on_close") => (vec![Type::Fn(vec![], Box::new(Bool))], Void, "rt_ui_on_close"),
         (UiKind::TextBox, "on_change") => (vec![cb()], Void, "rt_ui_textbox_on_change"),
         (UiKind::Button | UiKind::Input | UiKind::TextBox | UiKind::CheckBox | UiKind::ListBox | UiKind::DropDown, "focus") => (vec![], Void, "rt_ui_focus"),
@@ -142,7 +162,7 @@ pub const RT: &[(&str, u32, bool)] = &[
     ("rt_ui_alert", 2, false),
     ("rt_ui_ask", 2, true), ("rt_ui_open_file", 1, true), ("rt_ui_save_file", 2, true), ("rt_ui_label", 3, true),
     ("rt_ui_input", 2, true), ("rt_ui_checkbox", 3, true), ("rt_ui_listbox", 2, true), ("rt_ui_dropdown", 3, true),
-    ("rt_ui_row", 2, true), ("rt_ui_column", 2, true), ("rt_ui_menu", 3, true), ("rt_ui_every", 4, false),
+    ("rt_ui_row", 2, true), ("rt_ui_column", 2, true), ("rt_ui_menu", 3, true), ("rt_ui_every", 4, true),
     ("rt_ui_on_key", 3, false), ("rt_ui_menu_item", 4, false), ("rt_ui_menu_separator", 2, false),
     ("rt_ui_label_text", 2, true), ("rt_ui_label_set_text", 3, false), ("rt_ui_input_text", 2, true),
     ("rt_ui_input_set_text", 3, false), ("rt_ui_input_on_change", 3, false), ("rt_ui_input_on_enter", 3, false),
@@ -153,4 +173,8 @@ pub const RT: &[(&str, u32, bool)] = &[
     ("rt_ui_button_set_text", 3, false), ("rt_ui_set_enabled", 3, false), ("rt_ui_canvas_on_click", 3, false),
     ("rt_ui_on_drag", 3, false), ("rt_ui_circle", 5, false), ("rt_ui_fill_circle", 5, false),
     ("rt_ui_on_close", 3, false), ("rt_ui_textbox_on_change", 3, false), ("rt_ui_focus", 2, false),
+    ("rt_ui_load_image", 2, true), ("rt_ui_choose", 3, true), ("rt_ui_set_width", 3, false), ("rt_ui_timer_stop", 2, false),
+    ("rt_ui_timer_set_ms", 3, false), ("rt_ui_text_size", 3, false), ("rt_ui_line_width", 3, false), ("rt_ui_text_width", 3, true),
+    ("rt_ui_on_release", 3, false), ("rt_ui_image", 5, false), ("rt_ui_image_scaled", 7, false), ("rt_ui_image_width", 2, true),
+    ("rt_ui_image_height", 2, true), ("rt_ui_label_color", 5, false), ("rt_ui_label_size", 3, false),
 ];
