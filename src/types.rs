@@ -28,7 +28,7 @@ pub enum Type {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum UiKind { Window, TextBox, Button, Canvas }
+pub enum UiKind { Window, TextBox, Button, Canvas, Box, Label, Input, CheckBox, ListBox, DropDown, Menu }
 
 impl Type {
     /// Heap (reference-counted) types.
@@ -1426,6 +1426,8 @@ mod tests {
             Type::List(b(Type::Int)), Type::List(b(Type::Float)), Type::List(b(Type::Str)), Type::List(b(Type::Error)), Type::Option(b(Type::Int)), Type::Result(b(Type::Int)),
             Type::Map(b(Type::Str), b(Type::Int)), Type::Map(b(Type::Str), b(Type::Option(b(Type::Int)))),
             Type::Ui(UiKind::Window), Type::Ui(UiKind::TextBox), Type::Ui(UiKind::Button), Type::Ui(UiKind::Canvas),
+            Type::Ui(UiKind::Box), Type::Ui(UiKind::Label), Type::Ui(UiKind::Input), Type::Ui(UiKind::CheckBox), Type::Ui(UiKind::ListBox),
+            Type::Ui(UiKind::DropDown), Type::Ui(UiKind::Menu),
         ];
         let all: std::collections::BTreeSet<&str> = types.iter().flat_map(methods).collect();
         for k in crate::ui::METHODS { assert!(all.contains(k), "no widget has method {k}"); }
