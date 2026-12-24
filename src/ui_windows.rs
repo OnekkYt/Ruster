@@ -519,6 +519,7 @@ fn ui_panic_box(threaded: bool) -> Func {
     }
     let text = call(&mut f, "rt_utf8_to_utf16", vec![buf]); // 0 (no text) for invalid UTF-8
     f.push(Call(None, "ui_drop_quit".into(), vec![]));
+    f.push(CallImport(None, USER32, "ReleaseCapture", vec![])); // a canvas on_click may have failed: the box needs the mouse
     let (zero, title, icon) = (k(&mut f, 0), data(&mut f, "ui_panic_title"), k(&mut f, 0x2010)); // MB_OK | MB_ICONERROR | MB_TASKMODAL
     f.push(CallImport(None, USER32, "MessageBoxW", vec![zero, text, title, icon]));
     f.push(Ret(None));
@@ -535,6 +536,7 @@ fn ui_final_box() -> Func {
     f.push(Store(panicking, 0, one));
     let (buf, quit) = (data(&mut f, "ui_final_msg"), k(&mut f, WM_QUIT)); // written, never read
     f.push(CallImport(None, USER32, "PeekMessageW", vec![buf, zero, quit, quit, one])); // PM_REMOVE
+    f.push(CallImport(None, USER32, "ReleaseCapture", vec![]));
     f.push(CallImport(None, USER32, "MessageBoxW", vec![zero, text, title, flags]));
     f.push(Ret(None));
     f.finish()
@@ -1184,7 +1186,7 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
         rt_ui_set_text("rt_ui_set_text", 1), rt_ui_set_text("rt_ui_input_set_text", 0), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
         rt_ui_extent("rt_ui_width", 0), rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(),
         rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);
-    widgets::add_widgets(m, threaded);
+    widgets::add_widgets(m, leak_check, threaded);
     add_portable_helpers(m);
     for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"), ("msg_ui_create", "cannot create the window")] {
@@ -1370,6 +1372,9 @@ mod tests {
             let ins: Vec<&crate::ir::Inst> = cp.blocks.iter().flatten().collect();
             let at = |sym: &str| ins.iter().enumerate().filter(|(_, i)| matches!(i, CallImport(_, _, s, _) if *s == sym)).map(|(n, _)| n).collect::<Vec<_>>();
             let (count, begin, end) = (at("GetGuiResources"), at("BeginPaint"), at("EndPaint"));
+            // a paint in which widgets are made is not judged
+            let layout = m.funcs.iter().find(|f| f.name == "ui_layout").unwrap();
+            assert_eq!(layout.blocks.iter().flatten().any(|i| matches!(i, AddrData(_, n) if n == "ui_gdi_paints")), leak);
             if !leak {
                 assert!(count.is_empty());
                 assert!(!m.rodata.iter().any(|(n, _)| n == "leak_gdi"));

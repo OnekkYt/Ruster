@@ -268,9 +268,19 @@ fn begin_box(f: &mut FnBuilder, b: V, margin: V) {
 /// left after the fixed sizes is shared equally by the widgets with FLEX_H (FLEX_W in a row). In a row everything
 /// starts at the top, but the ONE_LINE widgets are centred on the highest of them, so that their texts line up. An empty box takes no space, not even a gap.
 /// Setting a position runs no Ruster code; only controls whose place changed are touched.
-pub(super) fn ui_layout() -> Func {
+/// With `leak_check`, a paint whose on_draw comes here (it made or changed widgets) is not judged by ui_canvas_proc:
+/// new controls and measuring fill caches of Windows that look like leaked GDI objects.
+pub(super) fn ui_layout(leak_check: bool) -> Func {
     let mut f = FnBuilder::new("ui_layout", 0);
     let win = window(&mut f);
+    if leak_check {
+        let painting = data(&mut f, "ui_painting");
+        let painting = load(&mut f, painting, 0);
+        when(&mut f, painting, |f| {
+            let (paints, zero) = (data(f, "ui_gdi_paints"), k(f, 0));
+            f.push(Store(paints, 0, zero));
+        });
+    }
     let (hwnd, size) = (load(&mut f, win, HWND), k(&mut f, RECT_SIZE));
     let r = call(&mut f, "rt_mem_alloc", vec![size]);
     f.push(CallImport(None, USER32, "GetClientRect", vec![hwnd, r]));
@@ -604,6 +614,8 @@ fn rt_ui_listbox() -> Func {
     let (parent, loc) = (f.param(0), f.param(1));
     let style = WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT;
     let w = widget(&mut f, parent, LISTBOX, "ui_listbox_class", style, WS_EX_CLIENTEDGE, (1, 1), loc);
+    let none = k(&mut f, NO_SELECTION);
+    f.push(Store(w, SEL, none));
     laid_out(f, w)
 }
 
@@ -1322,8 +1334,8 @@ fn rt_ui_circle(name: &str, fill: bool) -> Func {
     f.finish()
 }
 
-pub(super) fn add_widgets(m: &mut Module, threaded: bool) {
-    m.funcs.extend([ui_px(), ui_measure(), ui_add(), ui_layout(), ui_widget(), ui_set_label(), ui_selection(), ui_command(), ui_mouse_on_selection(), ui_notified(),
+pub(super) fn add_widgets(m: &mut Module, leak_check: bool, threaded: bool) {
+    m.funcs.extend([ui_px(), ui_measure(), ui_add(), ui_layout(leak_check), ui_widget(), ui_set_label(), ui_selection(), ui_command(), ui_mouse_on_selection(), ui_notified(),
         ui_call(), ui_dialog_owner(), ui_mouse(), ui_key(),
         rt_ui_box("rt_ui_row", ROW), rt_ui_box("rt_ui_column", COLUMN),
         rt_ui_labelled("rt_ui_label", LABEL, "ui_static_class", SS_LEFTNOWORDWRAP | SS_NOPREFIX),
