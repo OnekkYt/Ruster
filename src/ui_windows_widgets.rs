@@ -767,7 +767,7 @@ pub(super) fn ui_command() -> Func {
     });
     let chosen = test(&mut f, &[LISTBOX, DROPDOWN], 1); // LBN_SELCHANGE, CBN_SELCHANGE
     post(&mut f, chosen, CHANGED);
-    let shut = test(&mut f, &[DROPDOWN], 8); // CBN_CLOSEUP: Escape may have put the old item back without a word
+    let shut = test(&mut f, &[DROPDOWN], 8); // CBN_CLOSEUP, see ui_notified
     post(&mut f, shut, CHANGED);
     let opened = test(&mut f, &[LISTBOX], 2); // LBN_DBLCLK, also below the last item
     when(&mut f, opened, |f| {
@@ -826,6 +826,14 @@ pub(super) fn ui_notified() -> Func {
         fire(f, cb, &[]);
     });
     ret_when(&mut f, opened, None);
+    // The arrow keys walk through an open drop-down list: the choice is made when it closes (CBN_CLOSEUP), as on Linux.
+    let drop = is(&mut f, Cond::E, kind, DROPDOWN);
+    when(&mut f, drop, |f| {
+        let zero = k(f, 0);
+        let open = send(f, h, CB_GETDROPPEDSTATE, zero, zero);
+        let open = dword(f, open);
+        ret_when(f, open, None);
+    });
     let same = cmp(&mut f, Cond::E, sel, old);
     ret_when(&mut f, same, None);
     f.push(Store(w, SEL, sel));
