@@ -1,4 +1,0 @@
-# error: error: cannot compare list[int]
-fn main():
-    let a = [1]
-    print(a == a)

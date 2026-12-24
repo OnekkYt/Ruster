@@ -1,0 +1,3 @@
+Point(x: 1, near: weak Point, all: weak list[Point]) Point(y: 2)
+[Shape.Dot(at: Point(x: 1, near: weak Point, all: weak list[Point])), Shape.None_]
+Shape.Named(name: "n")

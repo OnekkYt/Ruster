@@ -1,0 +1,4 @@
+# error: 4:10: error: expected `:`, found `is`
+fn main():
+    let x = [1]
+    if x is x: print(1)

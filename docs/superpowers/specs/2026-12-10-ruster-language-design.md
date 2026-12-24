@@ -121,6 +121,10 @@ lexer pushes a new indentation context and pops it at the matching DEDENT before
 characters), `for i in 0..n`, `match` (enums, `T?`, `T!`, and `int`/`str`/`bool` with literal arms), `return`,
 `break`, `continue`.
 
+**Whole values**: `print` and `.to_str()` take every value (`...` where a value contains itself), `==` compares lists, maps,
+structs, enums and optionals by content, `x in xs` / `x not in xs` look in a list, a map's keys or a `str`. The rules are in
+README "Everyday library".
+
 **Errors at runtime ("panic")**: out-of-bounds index, integer overflow, division by zero,
 unwrapping a missing value, **stack overflow** → print message + location, exit code 101.
 Never undefined behaviour. Required to make that true:

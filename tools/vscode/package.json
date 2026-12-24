@@ -1,0 +1,66 @@
+{
+  "name": "ruster",
+  "displayName": "Ruster",
+  "description": "Colours, a Run button and error checking for the Ruster language (.rus files)",
+  "version": "0.1.0",
+  "publisher": "ruster",
+  "private": true,
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Snippets"],
+  "icon": "icons/ruster.png",
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Until you trust the folder, programs cannot be run or built, and a compiler inside the folder is not used.",
+      "restrictedConfigurations": ["ruster.path"]
+    },
+    "virtualWorkspaces": { "supported": "limited", "description": "Only colours and snippets work: the compiler needs files on this computer." }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "ruster",
+        "aliases": ["Ruster"],
+        "extensions": [".rus"],
+        "configuration": "./language-configuration.json",
+        "icon": { "light": "./icons/ruster.svg", "dark": "./icons/ruster.svg" }
+      }
+    ],
+    "grammars": [{ "language": "ruster", "scopeName": "source.ruster", "path": "./syntaxes/ruster.tmLanguage.json" }],
+    "snippets": [{ "language": "ruster", "path": "./snippets/ruster.json" }],
+    "configurationDefaults": {
+      "[ruster]": { "editor.insertSpaces": true, "editor.tabSize": 4, "editor.detectIndentation": false },
+      "terminal.integrated.commandsToSkipShell": ["ruster.run"]
+    },
+    "commands": [
+      { "command": "ruster.run", "category": "Ruster", "title": "Run", "icon": "$(play)" },
+      { "command": "ruster.build", "category": "Ruster", "title": "Build", "icon": "$(package)" }
+    ],
+    "keybindings": [{ "command": "ruster.run", "key": "ctrl+f5", "when": "resourceLangId == ruster && !inDebugMode" }],
+    "menus": {
+      "editor/title/run": [
+        { "command": "ruster.run", "when": "resourceLangId == ruster", "group": "navigation@1" },
+        { "command": "ruster.build", "when": "resourceLangId == ruster", "group": "navigation@2" }
+      ]
+    },
+    "taskDefinitions": [
+      {
+        "type": "ruster",
+        "required": ["file"],
+        "properties": { "file": { "type": "string", "description": "The .rus file to run" } }
+      }
+    ],
+    "configuration": {
+      "title": "Ruster",
+      "properties": {
+        "ruster.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Full path of the Ruster compiler, such as `C:\\Ruster\\ruster.exe`. When empty, it is looked for in the open folder, in `windows` and `linux` inside it, next to the program, and in the folders of `PATH`."
+        }
+      }
+    }
+  }
+}

@@ -50,10 +50,10 @@ fn main() {
 fn real_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: ruster build|run <file.rus> [-o <out>] [--leak-check] [--target windows|linux] [-- <arguments of the program>]");
+        eprintln!("usage: ruster build|run <file.rus> [-o <out>] [--leak-check] [--target windows|linux] [-- <arguments of the program>]\n       ruster check <file.rus>");
         exit(2)
     };
-    let Some(cmd) = args.first().map(|c| c.as_str()).filter(|c| *c == "build" || *c == "run") else { usage() };
+    let Some(cmd) = args.first().map(|c| c.as_str()).filter(|c| matches!(*c, "build" | "run" | "check")) else { usage() };
     let host = if cfg!(windows) { Target::Windows } else { Target::Linux };
     let (mut file, mut out, mut leak, mut target) = (None, None, false, host);
     let (mut it, mut rest) = (args[1..].iter(), vec![]);
@@ -73,6 +73,9 @@ fn real_main() {
         }
     }
     let Some(file) = file else { usage() };
+    if cmd == "check" && args.len() > 2 {
+        usage() // it has no options
+    }
     let run = cmd == "run";
     if run && target != host {
         eprintln!("cannot run a {} program here; use build", if target == Target::Windows { "Windows" } else { "Linux" });
@@ -85,6 +88,9 @@ fn real_main() {
         }
         exit(1)
     });
+    if cmd == "check" {
+        return;
+    }
     let bin = codegen::compile_image(&lower::lower(&prog, &files, leak, target), "_start", target, lower::uses_ui(&prog));
     let exe = if target == Target::Windows { ".exe" } else { "" };
     let keep = out.is_some();

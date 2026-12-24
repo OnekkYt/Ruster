@@ -1,0 +1,3 @@
+# error: 3:16: error: cannot search int
+fn main():
+    print(5 in 5)

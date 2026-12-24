@@ -1,0 +1,33 @@
+struct Node:
+    v: int
+    next: Node?
+
+struct Wide:
+    items: list[Wide]
+
+fn main():
+    # a list prints to its end, however long it is
+    var ints: list[int] = []
+    for i in 0..100000: ints.push(i)
+    let s = ints.to_str()
+    print(s.len(), s.slice(0, 12), s.slice(s.len() - 14, s.len()))
+    var texts: list[str] = []
+    for i in 0..20000: texts.push("\n\"" + i.to_str())
+    print(texts.to_str().len())
+
+    # 1000 values inside each other print, then `...` stands for the rest
+    var chain: Node? = none
+    for i in 0..1000: chain = Node(v: i, next: chain)
+    var t = chain.to_str()
+    print(t.find("..."), t.slice(t.len() - 1030, t.len() - 990))
+    for i in 1000..200000: chain = Node(v: i, next: chain)
+    t = chain.to_str()
+    print(t.len(), t.slice(0, 40), t.slice(t.len() - 1030, t.len() - 990))
+
+    # a value that is inside itself many times
+    let w = Wide(items: [])
+    for i in 0..500:
+        w.items.push(w)
+        w.items.push(Wide(items: []))
+    print(w.to_str().len())
+    w.items = []

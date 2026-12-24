@@ -1,0 +1,36 @@
+use ui
+use fs
+
+# Driven by xdotool (tests/run.rs, linux_ui_real_input): every event goes into ui_input.txt when Escape closes the window.
+fn main():
+    let win = ui.window("ui_input", 400, 400)
+    let canvas = win.canvas()
+    let input = win.input()
+    let list = win.listbox()
+    let check = win.checkbox("check")
+    let button = win.button("button")
+    let row = win.row()             # Tab goes to the text box first, though the button beside it is higher up
+    let text = row.textbox()
+    let beside = row.button("beside")
+    list.set_items(["a", "b", "c"])
+    var log = ""
+    let add = fn(s: str):
+        log = log + s + "; "
+    canvas.on_click(fn(x: int, y: int): add("click " + x.to_str() + " " + y.to_str()))
+    canvas.on_drag(fn(x: int, y: int): add("drag " + x.to_str() + " " + y.to_str()))
+    input.on_change(fn(): add("change " + input.text()))
+    input.on_enter(fn(): add("enter " + input.text()))
+    list.on_select(fn(): add("select " + list.selected().unwrap().to_str()))
+    list.on_open(fn(): add("open " + list.selected().unwrap().to_str()))
+    check.on_change(fn(): add("check " + check.checked().to_str()))
+    button.on_click(fn(): add("button"))
+    beside.on_click(fn(): add("beside"))
+    win.on_key(fn(key: str):
+        add("key " + key)
+        if key == "Escape":
+            win.close()
+    )
+    win.run()
+    match fs.write("ui_input.txt", log):
+        ok: return
+        err e: ui.alert("cannot write ui_input.txt")

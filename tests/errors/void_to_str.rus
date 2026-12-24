@@ -1,0 +1,5 @@
+# error: no method 'to_str' on void
+fn f():
+    return
+fn main():
+    print(f().to_str())

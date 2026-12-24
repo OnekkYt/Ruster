@@ -2638,14 +2638,17 @@ mod linux_ui_tests {
         bin
     }
 
-    fn run_xvfb(bin: &[u8], dir: &Path) -> Output {
+    fn run_xvfb(bin: &[u8], dir: &Path) -> Output { run_xvfb_with(bin, dir, "") }
+
+    /// Runs the program under xvfb while the shell script `input` uses it.
+    fn run_xvfb_with(bin: &[u8], dir: &Path, input: &str) -> Output {
         let app = dir.join("app");
         let err_path = dir.join("__stderr.txt");
         std::fs::write(&app, bin).unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _guard = XVFB_LOCK.lock().unwrap();
         let mut out = Command::new("xvfb-run")
-            .args(["-a", "sh", "-c", "./app 2>__stderr.txt; echo $? >__code.txt"])
+            .args(["-a", "sh", "-c", &format!("(:; {input}) & timeout 60 ./app 2>__stderr.txt; echo $? >__code.txt")])
             .current_dir(dir)
             .stdin(Stdio::null())
             .output()
@@ -2709,6 +2712,66 @@ mod linux_ui_tests {
         let (out, _) = run_winpack_self_test("ui_panic_in_click");
         assert_eq!(out.status.code(), Some(101), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+    }
+
+    /// The self-tests of the milestone 9 widgets, layout and timers.
+    #[test]
+    fn linux_ui_widget_self_tests() {
+        for name in ["ui_layout", "ui_widgets", "ui_timer"] {
+            let (out, txt) = run_winpack_self_test(name);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!((out.status.code(), &*err, &*txt), (Some(0), "", "ok"), "{name}");
+        }
+        for (name, want) in [
+            ("ui_closed_row", "the window is closed"),
+            ("ui_panic_select", "index out of bounds"),
+            ("ui_panic_timer", "timer needs at least 1 ms"),
+        ] {
+            let (out, _) = run_winpack_self_test(name);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(101), "{name}: {err}");
+            assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
+    /// Real mouse and key events: clicks and drags on a canvas, typing, on_key beside text, a list, a checkbox and a
+    /// button, Tab between them. Needs xdotool.
+    #[test]
+    fn linux_ui_real_input() {
+        if Command::new("xdotool").arg("version").output().is_err() {
+            eprintln!("skipped: no xdotool");
+            return;
+        }
+        let bin = build_linux_ui(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/input.rus"), true);
+        let dir = temp_dir("input");
+        // The canvas starts 8 px from the corner of the window. No window manager runs here to give the window the focus.
+        let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_input$' | tail -1)
+            sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3
+            xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
+            xdotool key --delay 80 a Return F5 ctrl+s ctrl+c ctrl+Left Tab Down Return x Tab space Tab space Return Left Tab y Tab space Escape");
+        let txt = std::fs::read_to_string(dir.join("ui_input.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let want = "click 20 20; drag 30 40; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
+            key  ; check true; button; button; key Left; beside; key Escape; ";
+        assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
+    }
+
+    /// A timer closes the window while a dialog waits: the dialog goes away and gives the answer of a closed one.
+    #[test]
+    fn linux_ui_dialogs_end_with_the_window() {
+        for ask in ["ui.ask(\"?\").to_str()", "show(ui.open_file())", "show(ui.save_file(\"x\"))"] {
+            let dir = temp_dir("dialog_closed");
+            let src = dir.join("dialog.rus");
+            std::fs::write(&src, format!("use ui\n\nfn show(p: str?) -> str:\n    if let s = p:\n        return s\n    return \"false\"\n\n\
+                fn main():\n    let win = ui.window(\"a\", 300, 200)\n    let b = win.button(\"b\")\n    var n = 0\n    \
+                win.every(1000, fn(): win.close())\n    b.on_click(fn():\n        n += 1\n        print({ask})\n    )\n    \
+                win.every(50, fn():\n        if n == 0:\n            b.click()\n    )\n    win.run()\n    print(\"end\")\n")).unwrap();
+            let bin = build_linux_ui(&src, true);
+            let out = run_xvfb(&bin, &dir); // stderr: the file dialogs may complain that no settings service runs
+            let _ = std::fs::remove_dir_all(&dir);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stdout)), (Some(0), "false\nend\n"), "{ask}: {err}");
+        }
     }
 
     #[test]
@@ -3944,7 +4007,7 @@ fn beginner_hints() {
         ("[\"b\"].sort_by(fn(a: str, b: str): return a < b)", "3:19: error: sort_by needs a function with a bool result (write 'fn(a: str, b: str) -> bool: ...')"),
         ("match 5:\n        1: print(1)\n        else: print(2)", "5:9: error: expected a name, found `else` (write '_:' for all other values)"),
         // no hint: nothing to convert, or another operator
-        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int]"),
+        ("print(\"n = \" + [5])", "3:20: error: expected str, found list[int] (use '.to_str()' to make it text)"),
         ("print(\"5\" == 5)", "3:18: error: expected str, found int"),
         ("print(5 + \"a\")", "3:15: error: expected int, found str"),
         // the usual suggestion stays
@@ -4231,4 +4294,333 @@ fn list_folders() {
         assert!(String::from_utf8_lossy(&r.stdout) == out, "{}", String::from_utf8_lossy(&r.stdout));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The guides in docs/ai: their code blocks are compiled and run, so that they cannot go stale unnoticed.
+///
+/// The comment `<!-- check: KIND -->` right before a `ruster` block says what it is:
+/// - without one: a whole program. An `input` block after it is its stdin, an `output` block what it prints; without one,
+///   it prints the texts of its comments `# -> text`, in this order.
+/// - `body`: like that, but the lines go into `main`; `use`, `struct`, `enum` and `fn` at the left edge stay outside.
+/// - `values`: like `body`, with lines `expression  # -> what print shows`, or `# -> panic: message`.
+/// - `errors`: like `body`; every line (with the indented ones below it) that has `# error: message` is compiled alone, after
+///   those without one. With `# fix: line` after the message it must compile with that line instead.
+/// - `wrong`: a whole program with one line that ends in `# error: message`, `# panic: message` or `# leak`.
+/// - `file NAME`: a file next to the program of the following block.
+/// - `window`: a program with `win.run()`; the test closes the window after its first paint.
+/// - `pending`: uses something this compiler does not have yet; not checked.
+///
+/// Messages must match exactly and at the right line. Other languages than those in `PLAIN` are an error.
+mod ai_guides {
+    use ruster::types::{Type, UiKind};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    const PLAIN: [&str; 6] = ["text", "sh", "python", "rust", "md", "asm"];
+
+    fn guide(name: &str) -> String {
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/ai").join(name)).unwrap()
+    }
+
+    struct Block { kind: String, line: usize, code: String, input: String, output: String }
+
+    fn blocks(text: &str) -> Vec<Block> {
+        let (mut v, mut kind): (Vec<Block>, _) = (vec![], None);
+        let mut lines = text.lines().enumerate();
+        while let Some((n, l)) = lines.next() {
+            if let Some(k) = l.strip_prefix("<!-- check: ") {
+                kind = Some(k.strip_suffix(" -->").unwrap_or_else(|| panic!("line {}: {l}", n + 1)).to_string());
+                continue;
+            }
+            let Some(lang) = l.strip_prefix("```") else {
+                assert!(kind.is_none(), "line {}: no block after the check comment", n + 1);
+                continue;
+            };
+            let code: String = lines.by_ref().map(|(_, l)| l).take_while(|l| *l != "```").map(|l| format!("{l}\n")).collect();
+            match lang {
+                "ruster" => v.push(Block { kind: kind.take().unwrap_or_default(), line: n + 1, code, input: String::new(), output: String::new() }),
+                "input" => v.last_mut().unwrap().input = code,
+                "output" => v.last_mut().unwrap().output = code,
+                _ => assert!(PLAIN.contains(&lang) && kind.is_none(), "line {}: ```{lang}", n + 1),
+            }
+        }
+        v
+    }
+
+    /// A program with the statements `lines` in `main`: its text, and per line where it went.
+    fn wrap(lines: &[&str]) -> (String, Vec<usize>) {
+        let item = |l: &str| ["use ", "struct ", "enum ", "fn "].iter().any(|k| l.starts_with(k));
+        let (mut top, mut outside) = (false, vec![]);
+        for l in lines {
+            if !l.starts_with(' ') && !l.is_empty() { top = item(l); }
+            outside.push(top);
+        }
+        let head = outside.iter().filter(|o| **o).count();
+        let (mut a, mut b, mut at) = (String::new(), "fn main():\n".to_string(), vec![]);
+        for (l, o) in lines.iter().zip(&outside) {
+            if *o { a += &format!("{l}\n"); at.push(a.lines().count()); } else { b += &format!("    {l}\n"); at.push(head + b.lines().count()); }
+        }
+        (a + &b, at)
+    }
+
+    /// (exit code, stdout, stderr) of `main.rus` with the content `src`, run with --leak-check in a folder with `files`.
+    fn run(src: &str, input: &str, files: &[(String, String)]) -> (i32, String, String) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (n.as_str(), t.as_str())).chain([("main.rus", src), ("__in", input)]).collect();
+        let dir = super::temp_project(&format!("guide{}", N.fetch_add(1, Ordering::SeqCst)), &files);
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "main.rus", "--leak-check"]).current_dir(&dir)
+            .stdin(std::fs::File::open(dir.join("__in")).unwrap()).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (r.status.code().unwrap_or(-1), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+    }
+
+    /// `src` must fail at line `line` as `comment` (`error: m`, `panic: m` or `leak`) says.
+    fn must_fail(src: &str, line: usize, comment: &str, files: &[(String, String)], at: &str) {
+        let (code, _, err) = run(src, "", files);
+        let first = err.lines().next().unwrap_or_default();
+        let ok = match comment.split_once(": ") {
+            Some(("error", m)) => code == 1 && first.starts_with(&format!("main.rus:{line}:")) && first.split_once(" error: ").is_some_and(|(_, e)| e == m),
+            Some(("panic", m)) => code == 101 && (first == format!("panic at main.rus:{line}: {m}") || first == format!("panic: {m}")),
+            _ => comment == "leak" && code == 102 && first.starts_with("leak: "),
+        };
+        assert!(ok, "{at}: line {line} should give `{comment}`, but exit code {code} and:\n{err}\n{src}");
+    }
+
+    fn check(b: &Block, files: &[(String, String)], at: &str) {
+        let same = |src: &str, want: &str| {
+            let (code, out, err) = run(src, &b.input, files);
+            assert_eq!((code, err.as_str()), (0, ""), "{at}\n{src}");
+            assert_eq!(out, want, "{at}\n{src}");
+        };
+        let lines: Vec<&str> = b.code.lines().collect();
+        match b.kind.as_str() {
+            "" | "body" => {
+                let said: String = lines.iter().filter_map(|l| l.split_once("# -> ")).map(|(_, r)| format!("{r}\n")).collect();
+                let src = if b.kind.is_empty() { b.code.clone() } else { wrap(&lines).0 };
+                same(&src, if b.output.is_empty() { &said } else { &b.output });
+            }
+            "values" => {
+                let (mut good, mut want): (Vec<String>, _) = (vec![], String::new());
+                for l in lines {
+                    let Some((e, r)) = l.split_once("  # -> ") else { good.push(l.into()); continue };
+                    let e = e.trim_end();
+                    if r.starts_with("panic: ") {
+                        let src: Vec<&str> = good.iter().map(String::as_str).filter(|l| !l.starts_with("print(")).chain([e]).collect();
+                        let (src, at_line) = wrap(&src);
+                        must_fail(&src, *at_line.last().unwrap(), r, files, at);
+                        continue;
+                    }
+                    want += &format!("{r}\n");
+                    good.push(format!("print({e})"));
+                }
+                same(&wrap(&good.iter().map(String::as_str).collect::<Vec<_>>()).0, &want);
+            }
+            "errors" => {
+                let mut good: Vec<&str> = vec![];
+                let starts: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].starts_with(' ')).chain([lines.len()]).collect();
+                for part in starts.windows(2).map(|w| &lines[w[0]..w[1]]) {
+                    let Some((k, l, m)) = part.iter().enumerate().find_map(|(k, l)| l.split_once("  # error: ").map(|(l, m)| (k, l, m))) else {
+                        good.extend(part);
+                        continue;
+                    };
+                    let (m, fix) = m.split_once("  # fix: ").map_or((m, None), |(m, f)| (m, Some(f)));
+                    let (src, at_line) = wrap(&[&good, part].concat());
+                    must_fail(&src, at_line[good.len() + k], &format!("error: {m}"), files, at);
+                    if let Some(f) = fix {
+                        let fixed = format!("{}{f}", &l[..l.len() - l.trim_start().len()]);
+                        let mut part = part.to_vec();
+                        part[k] = &fixed;
+                        let src = wrap(&[&good[..], &part].concat()).0;
+                        let (code, _, err) = run(&src, "", files);
+                        assert_eq!((code, err.as_str()), (0, ""), "{at}: the fix\n{src}");
+                    }
+                }
+            }
+            "wrong" => {
+                let (n, c) = lines.iter().enumerate()
+                    .find_map(|(n, l)| ["  # error: ", "  # panic: ", "  # leak"].iter().find_map(|c| l.find(c).map(|i| (n + 1, &l[i + 4..]))))
+                    .unwrap_or_else(|| panic!("{at}: no `# error:`, `# panic:` or `# leak`"));
+                must_fail(&b.code, n, c, files, at);
+            }
+            k => panic!("{at}: unknown kind `{k}`"),
+        }
+    }
+
+    #[test]
+    fn blocks_do_what_the_guide_says() {
+        let (mut jobs, mut windows, mut files) = (vec![], vec![], vec![]);
+        let blocks = blocks(&guide("writing-ruster.md"));
+        for b in &blocks {
+            let at = format!("docs/ai/writing-ruster.md:{}", b.line);
+            match (b.kind.strip_prefix("file "), b.kind.as_str()) {
+                (Some(n), _) => files.push((n.to_string(), b.code.clone())),
+                (_, "pending") => {}
+                (_, "window") => windows.push((at, &b.code)),
+                _ => jobs.push((b, std::mem::take(&mut files), at)),
+            }
+        }
+        // every wrong block is reported, not only the first
+        let bad: usize = std::thread::scope(|s| {
+            let part = |k| jobs.iter().skip(k).step_by(4).filter(|(b, files, at)| std::panic::catch_unwind(|| check(b, files, at)).is_err()).count();
+            let threads: Vec<_> = (0..4).map(|k| s.spawn(move || part(k))).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(bad, 0, "blocks that do not do what the guide says");
+        // All windows on one virtual screen, whose number no parallel `xvfb-run -a` takes.
+        let dir = super::temp_project("guide_windows", &[]);
+        for (i, (at, code)) in windows.iter().enumerate() {
+            let run = code.lines().find(|l| l.trim_end().ends_with(".run()") || l.contains(".run() ")).unwrap_or_else(|| panic!("{at}: no win.run()"));
+            let win = run.trim().split('.').next().unwrap();
+            let closing = format!("    let last_ = {win}.canvas()\n    last_.on_draw(fn(): {win}.close())\n{run}");
+            std::fs::write(dir.join("w.rus"), code.replace(run, &closing)).unwrap();
+            let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["build", "w.rus", "--leak-check", "-o", &format!("w{i}")]).current_dir(&dir).output().unwrap();
+            assert!(r.status.success(), "{at}: {}", String::from_utf8_lossy(&r.stderr));
+        }
+        let script = format!("for i in $(seq 0 {}); do timeout 20 ./w$i 2>&1 >/dev/null; echo \"$i $?\"; done >result.txt", windows.len() - 1);
+        Command::new("xvfb-run").args(["-n", &(10000 + std::process::id() % 40000).to_string(), "sh", "-c", &script])
+            .current_dir(&dir).stdin(Stdio::null()).output().unwrap();
+        let got = std::fs::read_to_string(dir.join("result.txt")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let want: String = (0..windows.len()).map(|i| format!("{i} 0\n")).collect();
+        assert_eq!(got, want, "window programs: {:?}", windows.iter().map(|w| &w.0).collect::<Vec<_>>());
+    }
+
+    fn show(t: &Type) -> String {
+        match t {
+            Type::List(e) => format!("list[{}]", show(e)),
+            Type::Option(e) => format!("{}?", show(e)),
+            Type::Result(e) if **e == Type::Void => "!".into(),
+            Type::Result(e) => format!("{}!", show(e)),
+            Type::Ui(k) => ruster::ui::type_name(*k).into(),
+            Type::Fn(ps, r) => format!("fn{}", signature(ps, r)),
+            Type::Int | Type::Float | Type::Bool | Type::Str => format!("{t:?}").to_lowercase(),
+            t => panic!("write how the guide shows {t:?}"),
+        }
+    }
+
+    fn signature(ps: &[Type], r: &Type) -> String {
+        let ps: Vec<String> = ps.iter().map(show).collect();
+        format!("({}){}", ps.join(", "), if *r == Type::Void { String::new() } else { format!(" -> {}", show(r)) })
+    }
+
+    /// Every keyword, built-in, method and module function is in the guide; those of modules with their exact signature.
+    #[test]
+    fn every_name_is_documented() {
+        let text = guide("writing-ruster.md");
+        // `fs.write(path: str, text: str) -> !` without the names of the parameters
+        let mut bare = String::new();
+        for l in text.lines() {
+            let mut parts = l.split(": ").peekable();
+            while let Some(p) = parts.next() {
+                let word = p.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                let param = parts.peek().is_some() && word.len() < p.len() && (word.ends_with('(') || word.ends_with(", "));
+                bare += if param { word } else { p };
+                if parts.peek().is_some() && !param { bare += ": " }
+            }
+            bare.push('\n');
+        }
+        // `f(int)` alone, not as the start of `f(int) -> str`
+        let has = |s: &str, sig: &str| s.match_indices(sig).any(|(i, _)| {
+            !s[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') && !s[i + sig.len()..].starts_with(" ->") && !s[i + sig.len()..].starts_with(['?', '!'])
+        });
+        for k in ruster::lexer::KEYWORDS { assert!(text.contains(&format!("`{k}`")), "keyword {k}"); }
+        for (n, _) in ruster::types::NUMBER_FNS { assert!(text.contains(&format!("`{n}(")), "{n}"); }
+        for f in ruster::fs::FNS.iter().chain(ruster::sys::FNS).chain(ruster::ui::FNS) {
+            let (ps, r) = ruster::fs::signature(f).or_else(|| ruster::sys::signature(f)).or_else(|| ruster::ui::signature(f)).unwrap();
+            let sig = format!("{f}{}", signature(&ps, &r));
+            assert!(has(&bare, &sig), "`{sig}` is not in the guide");
+        }
+        // The methods of the other types, from the list behind the "did you mean" texts
+        let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/types.rs")).unwrap();
+        let list = src.split_once("\nfn methods(").unwrap().1.split_once("\n}").unwrap().0;
+        for m in list.split('"').skip(1).step_by(2) { assert!(text.contains(&format!("`{m}(")), "method {m}"); }
+        use UiKind::*;
+        for k in [Window, TextBox, Button, Canvas, Box, Label, Input, CheckBox, ListBox, DropDown, Menu] {
+            let name = format!("`{}`", ruster::ui::type_name(k));
+            let rows: String = bare.lines().filter(|l| l.starts_with("| `ui.") && l[2..].split(" | ").next().unwrap().contains(&name)).collect();
+            for m in ruster::ui::METHODS {
+                let Some((ps, r, _)) = ruster::ui::method(k, m) else { continue };
+                let sig = format!("{m}{}", signature(&ps, &r));
+                assert!(has(&rows, &sig), "`{sig}` of {name} is not in the guide");
+            }
+        }
+    }
+
+    /// `file.rs::name` in the guides names something that is in that file.
+    #[test]
+    fn named_code_exists() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        for (n, l) in guide("working-on-ruster.md").lines().enumerate() {
+            for (i, _) in l.match_indices(".rs::") {
+                let file = l[..i].rsplit(|c| !word(c)).next().unwrap();
+                let name: String = l[i + 5..].chars().take_while(|c| word(*c)).collect();
+                let src = ["src", "tests"].iter().find_map(|d| std::fs::read_to_string(root.join(d).join(format!("{file}.rs"))).ok());
+                let src = src.unwrap_or_else(|| panic!("line {}: no file {file}.rs", n + 1));
+                assert!(!name.is_empty() && src.split(|c| !word(c)).any(|w| w == name), "line {}: no `{name}` in {file}.rs", n + 1);
+            }
+        }
+    }
+}
+
+/// `ruster check` says what `build` says, writes nothing and runs nothing.
+#[test]
+fn check_command() {
+    let files = [
+        ("good.rus", "use part\n\nfn main():\n    print(part.f(1))\n"),
+        ("part.rus", "fn f(n: int) -> int:\n    return n + 1\n"),
+        ("bad.rus", "fn main():\n    print(cuont)\n"),
+        ("fixed.rus", "use autofix\n\nfn main():\n    println(\"hi\")\n"),
+        ("fixed_bad.rus", "use autofix\n\nfn main():\n    println(\"hi\")\n    print(1 + \"a\")\n"),
+    ];
+    let dir = temp_project("check", &files);
+    let run = |args: &[&str]| {
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(args).current_dir(&dir).output().unwrap();
+        (r.status.code(), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+    };
+    let fixed = "fixed.rus:4:5: fixed 'println' -> 'print'\n";
+    assert_eq!(run(&["check", "good.rus"]), (Some(0), String::new(), String::new()));
+    assert_eq!(run(&["check", "fixed.rus"]), (Some(0), String::new(), fixed.into()));
+    for bad in ["bad.rus", "fixed_bad.rus", "none.rus"] {
+        let r = run(&["check", bad]);
+        assert_eq!((r.0, r.1.as_str()), (Some(1), ""), "{bad}");
+        assert_eq!(r, run(&["build", bad]), "{bad}");
+    }
+    assert!(run(&["check", "bad.rus"]).2.starts_with("bad.rus:2:11: error: unknown name 'cuont'"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len(), "check wrote a file");
+    for args in [&["check"][..], &["check", "good.rus", "-o", "x"], &["check", "good.rus", "--", "a"], &["check", "good.rus", "--leak-check"], &["check", "good.rus", "bad.rus"]] {
+        let r = run(args);
+        assert!(r.0 == Some(2) && r.2.starts_with("usage: "), "{args:?}: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `x is y` of other languages means `==`: `is` must never become the operator `in`, only the `in` of a loop.
+#[test]
+fn is_does_not_become_in() {
+    let src = "use autofix\nfn main():\n    let x = [1]\n    if 1 is x: print(1)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert_eq!((code, err.as_str()), (1, "main.rus:4:10: error: expected `:`, found `is`\n"));
+    let src = "use autofix\nfn main():\n    for i in [1]: print(i is 1)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert!(code == 1 && !err.contains("fixed"), "{err}");
+    let src = "use autofix\nfn main():\n    for i is [1]:\n        if i im [1]: print(i)\n";
+    let (code, err, _) = build_files("is_in", &[("main.rus", src)]);
+    assert_eq!((code, err.as_str()), (0, "main.rus:3:11: fixed 'is' -> 'in'\nmain.rus:4:14: fixed 'im' -> 'in'\n"));
+}
+
+/// `to_str` is on every value now: methods that make something else must not become it.
+#[test]
+fn other_conversions_do_not_become_to_str() {
+    for m in ["to_set", "to_seq", "to_arr", "to_iter", "to_a"] {
+        let src = format!("use autofix\nfn main():\n    print([1].{m}())\n");
+        let (code, err, _) = build_files("to_str", &[("main.rus", &src)]);
+        assert_eq!((code, err), (1, format!("main.rus:3:11: error: no method '{m}' on list[int] (did you mean 'to_str'?)\n")));
+    }
+    for m in ["to_s", "str", "to_srt", "tostr", "to_string", "toString", "to_strign"] {
+        let src = format!("use autofix\nfn main():\n    print([1].{m}())\n");
+        let (code, err, _) = build_files("to_str", &[("main.rus", &src)]);
+        assert_eq!((code, err), (0, format!("main.rus:3:15: fixed '{m}' -> 'to_str'\n")));
+    }
 }

@@ -85,7 +85,7 @@ pub enum TypeExpr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or }
+pub enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, In, And, Or }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UnOp { Neg, Not }
