@@ -81,37 +81,41 @@ pub enum Inst {
     Trap,
 }
 
+/// The bodies of `uses`/`uses_mut` and `def`/`def_mut`: `$iter` is `iter` or `iter_mut`.
+macro_rules! visit_uses { ($inst:expr, $f:expr, $iter:ident) => {
+    match $inst {
+        Const(..) | TlsFs0(_) | AddrFunc(..) | AddrData(..) | Jump(_) | Ret(None) | Trap => {}
+        Copy(_, x) | NegO(_, x, _) | IntToF(_, x) | FToInt(_, x, _) | FNeg(_, x) | Branch(x, ..) | Ret(Some(x)) => $f(x),
+        Load(_, b, _) | Load32(_, b, _) | Load8(_, b, _) => $f(b),
+        Bin(_, _, x, y) | AddO(_, x, y, _) | SubO(_, x, y, _) | MulO(_, x, y, _) | Div(_, x, y) | Rem(_, x, y)
+        | Cmp(_, _, x, y) | FBin(_, _, x, y) | FCmp(_, _, x, y) | Store(x, _, y) | Store32(x, _, y) | Store8(x, _, y)
+        | AtomicAdd64(_, x, y) | AtomicAdd32(_, x, y) | AtomicXchg32(_, x, y) => { $f(x); $f(y) }
+        AtomicCas32(_, x, y, z) => { $f(x); $f(y); $f(z) }
+        LinuxClone(_, a, b, c, d, e, g) => for v in [a, b, c, d, e, g] { $f(v) },
+        Call(_, _, args) | Syscall(_, args) | CallImport(_, _, _, args) => args.$iter().for_each($f),
+        CallInd(_, t, args) => { $f(t); args.$iter().for_each($f) }
+        CallSysV(_, _, _, args, fargs) => args.$iter().chain(fargs).for_each($f),
+    }
+} }
+macro_rules! visit_def { ($inst:expr) => {
+    match $inst {
+        Const(d, _) | Copy(d, _) | Bin(_, d, ..) | AddO(d, ..) | SubO(d, ..) | MulO(d, ..) | NegO(d, ..) | Div(d, ..)
+        | Rem(d, ..) | Cmp(_, d, ..) | FBin(_, d, ..) | FCmp(_, d, ..) | IntToF(d, _) | FToInt(d, ..) | FNeg(d, _)
+        | Load(d, ..) | Load32(d, ..) | Load8(d, ..) | AtomicAdd64(d, ..) | AtomicAdd32(d, ..) | AtomicCas32(d, ..)
+        | AtomicXchg32(d, ..) | TlsFs0(d) | LinuxClone(d, ..) | AddrFunc(d, _) | Syscall(d, _) | AddrData(d, _) => Some(d),
+        Call(d, ..) | CallInd(d, ..) | CallImport(d, ..) | CallSysV(d, ..) => d.into(),
+        Store(..) | Store32(..) | Store8(..) | Jump(_) | Branch(..) | Ret(_) | Trap => None,
+    }
+} }
+
 impl Inst {
     /// Calls `f` with every vreg the instruction reads.
-    pub fn uses(&self, mut f: impl FnMut(V)) {
-        use Inst::*;
-        match self {
-            Const(..) | TlsFs0(_) | AddrFunc(..) | AddrData(..) | Jump(_) | Ret(None) | Trap => {}
-            Copy(_, x) | NegO(_, x, _) | IntToF(_, x) | FToInt(_, x, _) | FNeg(_, x) | Branch(x, ..) | Ret(Some(x)) => f(*x),
-            Load(_, b, _) | Load32(_, b, _) | Load8(_, b, _) => f(*b),
-            Bin(_, _, x, y) | AddO(_, x, y, _) | SubO(_, x, y, _) | MulO(_, x, y, _) | Div(_, x, y) | Rem(_, x, y)
-            | Cmp(_, _, x, y) | FBin(_, _, x, y) | FCmp(_, _, x, y) | Store(x, _, y) | Store32(x, _, y) | Store8(x, _, y)
-            | AtomicAdd64(_, x, y) | AtomicAdd32(_, x, y) | AtomicXchg32(_, x, y) => { f(*x); f(*y) }
-            AtomicCas32(_, x, y, z) => { f(*x); f(*y); f(*z) }
-            LinuxClone(_, a, b, c, d, e, g) => for v in [a, b, c, d, e, g] { f(*v) },
-            Call(_, _, args) | Syscall(_, args) | CallImport(_, _, _, args) => args.iter().for_each(|v| f(*v)),
-            CallInd(_, t, args) => { f(*t); args.iter().for_each(|v| f(*v)) }
-            CallSysV(_, _, _, args, fargs) => args.iter().chain(fargs).for_each(|v| f(*v)),
-        }
-    }
+    pub fn uses(&self, mut f: impl FnMut(V)) { use Inst::*; let mut f = |v: &V| f(*v); visit_uses!(self, &mut f, iter) }
+    pub fn uses_mut(&mut self, mut f: impl FnMut(&mut V)) { use Inst::*; visit_uses!(self, &mut f, iter_mut) }
 
     /// The vreg the instruction writes.
-    pub fn def(&self) -> Option<V> {
-        use Inst::*;
-        match self {
-            Const(d, _) | Copy(d, _) | Bin(_, d, ..) | AddO(d, ..) | SubO(d, ..) | MulO(d, ..) | NegO(d, ..) | Div(d, ..)
-            | Rem(d, ..) | Cmp(_, d, ..) | FBin(_, d, ..) | FCmp(_, d, ..) | IntToF(d, _) | FToInt(d, ..) | FNeg(d, _)
-            | Load(d, ..) | Load32(d, ..) | Load8(d, ..) | AtomicAdd64(d, ..) | AtomicAdd32(d, ..) | AtomicCas32(d, ..)
-            | AtomicXchg32(d, ..) | TlsFs0(d) | LinuxClone(d, ..) | AddrFunc(d, _) | Syscall(d, _) | AddrData(d, _) => Some(*d),
-            Call(d, ..) | CallInd(d, ..) | CallImport(d, ..) | CallSysV(d, ..) => *d,
-            Store(..) | Store32(..) | Store8(..) | Jump(_) | Branch(..) | Ret(_) | Trap => None,
-        }
-    }
+    pub fn def(&self) -> Option<V> { use Inst::*; let d: Option<&V> = visit_def!(self); d.copied() }
+    pub fn def_mut(&mut self) -> Option<&mut V> { use Inst::*; visit_def!(self) }
 
     /// The blocks it can jump to. Not only terminators: the checked operations leave from the middle of a block.
     pub fn targets(&mut self) -> Vec<&mut BlockId> {

@@ -237,6 +237,7 @@ impl Emit<'_> {
         match l {
             Loc::Slot(n) => self.a.load(r, Rbp, n),
             Loc::Reg(s) => if s != r { self.a.mov_rr(r, s) },
+            Loc::Xmm(x) => self.a.movq_rx(r, x),
             Loc::Imm(k) => self.a.mov_ri(r, k),
             Loc::None => unreachable!("a vreg is read but has no place (compiler bug)"),
         }
@@ -246,6 +247,7 @@ impl Emit<'_> {
         match self.loc(v) {
             Loc::Slot(n) => self.a.store(Rbp, n, r),
             Loc::Reg(d) => if d != r { self.a.mov_rr(d, r) },
+            Loc::Xmm(x) => self.a.movq_xr(x, r),
             Loc::None => {}
             Loc::Imm(_) => unreachable!("v{v} is a constant but is written (compiler bug)"),
         }
@@ -345,15 +347,30 @@ impl Emit<'_> {
     /// ucomisd sets ZF=PF=CF=1 when unordered, which makes `A`/`Ae` false.
     fn fcmp(&mut self, c: FCond, x: V, y: V) {
         let (l, r) = if matches!(c, FCond::Lt | FCond::Le) { (y, x) } else { (x, y) };
-        self.ldf(0, l);
-        self.ldf(1, r);
-        self.a.ucomisd(0, 1);
+        let (l, r) = (self.xmm(l, 0), self.xmm(r, 1));
+        self.a.ucomisd(l, r);
     }
 
-    /// d = xmm0
-    fn stf(&mut self, d: V) { let r = self.dst(d); self.a.movq_rx(r, 0); self.st(d, r); }
+    /// The xmm register that holds float `v`: its own, or `scratch` (0 or 1) after loading it there.
+    fn xmm(&mut self, v: V, scratch: u8) -> u8 {
+        match self.loc(v) {
+            Loc::Xmm(x) => return x,
+            Loc::Slot(n) if self.mode != Mode::Slots => self.a.load_x(scratch, Rbp, n),
+            _ => { let r = self.reg(v, Rax); self.a.movq_xr(scratch, r) }
+        }
+        scratch
+    }
 
-    fn ldf(&mut self, x: u8, v: V) { let r = self.reg(v, Rax); self.a.movq_xr(x, r); }
+    /// Like `dst`, for a float: its own register or xmm0, for `stf` to store.
+    fn dstf(&self, d: V) -> u8 { match self.loc(d) { Loc::Xmm(x) => x, _ => 0 } }
+
+    fn stf(&mut self, d: V, x: u8) {
+        match self.loc(d) {
+            Loc::Xmm(y) => if x != y { self.a.movaps(y, x) },
+            Loc::Slot(n) if self.mode != Mode::Slots => self.a.store_x(Rbp, n, x),
+            _ => { let r = self.dst(d); self.a.movq_rx(r, x); self.st(d, r) }
+        }
+    }
 
     /// `inst` (a comparison) and a branch on its result; false if `inst` is something else.
     fn compare_branch(&mut self, inst: &Inst, t: BlockId, e: BlockId) -> bool {
@@ -451,6 +468,7 @@ impl Emit<'_> {
     fn inst(&mut self, inst: &Inst) {
         match inst {
             Inst::Const(d, k) => { let r = self.dst(*d); self.a.mov_ri(r, *k); self.st(*d, r) }
+            Inst::Copy(d, s) if matches!(self.loc(*d), Loc::Xmm(_)) => { let x = self.xmm(*s, 0); self.stf(*d, x) }
             Inst::Copy(d, s) => { let r = self.dst(*d); self.ld(r, *s); self.st(*d, r) }
             Inst::Bin(op, d, x, y) => self.alu(*op, *d, *x, *y, None),
             Inst::AddO(d, x, y, o) => self.alu(BinOp::Add, *d, *x, *y, Some(*o)),
@@ -480,15 +498,18 @@ impl Emit<'_> {
                 self.st(*d, r);
             }
             Inst::FBin(op, d, x, y) => {
-                self.ldf(0, *x);
-                self.ldf(1, *y);
+                let mut r = self.dstf(*d);
+                if self.loc(*y) == Loc::Xmm(r) && x != y { r = 0 } // loading x into r first would lose y
+                let x = self.xmm(*x, r);
+                if x != r { self.a.movaps(r, x); }
+                let y = self.xmm(*y, 1);
                 match op {
-                    FOp::Add => self.a.addsd(0, 1),
-                    FOp::Sub => self.a.subsd(0, 1),
-                    FOp::Mul => self.a.mulsd(0, 1),
-                    FOp::Div => self.a.divsd(0, 1),
+                    FOp::Add => self.a.addsd(r, y),
+                    FOp::Sub => self.a.subsd(r, y),
+                    FOp::Mul => self.a.mulsd(r, y),
+                    FOp::Div => self.a.divsd(r, y),
                 }
-                self.stf(*d);
+                self.stf(*d, r);
             }
             Inst::FCmp(c, d, x, y) => {
                 self.fcmp(*c, *x, *y);
@@ -503,8 +524,10 @@ impl Emit<'_> {
             }
             Inst::IntToF(d, x) => {
                 let x = self.reg(*x, Rax);
-                self.a.cvtsi2sd(0, x);
-                self.stf(*d);
+                let r = self.dstf(*d);
+                if self.mode != Mode::Slots { self.a.xorps(r, r); } // cvtsi2sd keeps the upper half: do not wait for its last writer
+                self.a.cvtsi2sd(r, x);
+                self.stf(*d, r);
             }
             Inst::FToInt(d, x, bad) => {
                 self.ld(Rax, *x);
@@ -527,13 +550,15 @@ impl Emit<'_> {
                 self.a.xor_rr(Rax, Rcx);
                 self.st(*d, Rax);
             }
+            Inst::Load(d, b, off) if matches!(self.loc(*d), Loc::Xmm(_)) => { let (b, x) = (self.reg(*b, Rcx), self.dstf(*d)); self.a.load_x(x, b, *off) }
             Inst::Load(d, b, off) => { let (b, r) = (self.reg(*b, Rcx), self.dst(*d)); self.a.load(r, b, *off); self.st(*d, r) }
             Inst::Load8(d, b, off) => { let (b, r) = (self.reg(*b, Rcx), self.dst(*d)); self.a.load8(r, b, *off); self.st(*d, r) }
             Inst::Store(b, off, s) => {
                 let b = self.reg(*b, Rcx);
-                match self.imm32(*s) {
-                    Some(k) => self.a.store_i32(b, *off, k),
-                    None => { let s = self.reg(*s, Rax); self.a.store(b, *off, s) }
+                match (self.imm32(*s), self.loc(*s)) {
+                    (Some(k), _) => self.a.store_i32(b, *off, k),
+                    (_, Loc::Xmm(x)) => self.a.store_x(b, *off, x),
+                    _ => { let s = self.reg(*s, Rax); self.a.store(b, *off, s) }
                 }
             }
             Inst::Store8(b, off, s) => {
@@ -559,7 +584,7 @@ impl Emit<'_> {
                     Loc::Slot(n) => self.a.load32(Rax, Rbp, n),
                     Loc::Reg(r) => self.a.mov32_rr(Rax, r),
                     Loc::Imm(k) => self.a.mov_ri(Rax, k as u32 as i64),
-                    Loc::None => unreachable!(),
+                    Loc::Xmm(_) | Loc::None => unreachable!("not a float, and read"),
                 }
                 let des = self.reg(*des, Rdx);
                 self.a.lock_cmpxchg32(p, 0, des);
@@ -672,6 +697,7 @@ impl Emit<'_> {
     fn called(&mut self, d: Option<V>) {
         if self.mode == Mode::Poison {
             for r in opt::CALLER_SAVED.into_iter().chain([Rcx, Rdx]) { self.a.mov_ri(r, 0x0bad_0bad_0bad_0bad); }
+            for x in [0, 1].into_iter().chain(opt::XMM) { self.a.movq_xr(x, Rcx); }
         }
         if let Some(d) = d { self.st(d, Rax); }
     }

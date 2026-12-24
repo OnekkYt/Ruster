@@ -153,6 +153,10 @@ impl Asm {
     fn sse(&mut self, prefix: u8, op: u8, dst: u8, src: u8) {
         self.b(&[prefix, 0x0F, op, 0xC0 | dst << 3 | src]);
     }
+    pub fn movaps(&mut self, d: u8, s: u8) { self.b(&[0x0F, 0x28, 0xC0 | d << 3 | s]) }
+    pub fn xorps(&mut self, d: u8, s: u8) { self.b(&[0x0F, 0x57, 0xC0 | d << 3 | s]) }
+    pub fn load_x(&mut self, x: u8, base: Reg, disp: i32) { self.code.push(0xF2); self.mem32(&[0x0F, 0x10], x, base, disp) }
+    pub fn store_x(&mut self, base: Reg, disp: i32, x: u8) { self.code.push(0xF2); self.mem32(&[0x0F, 0x11], x, base, disp) }
     pub fn movq_xr(&mut self, x: u8, r: Reg) { self.code.push(0x66); self.rr(&[0x0F, 0x6E], x, r as u8) }
     pub fn movq_rx(&mut self, r: Reg, x: u8) { self.code.push(0x66); self.rr(&[0x0F, 0x7E], x, r as u8) }
     pub fn addsd(&mut self, d: u8, s: u8) { self.sse(0xF2, 0x58, d, s) }
@@ -266,6 +270,18 @@ mod tests {
         assert_eq!(enc(|a| a.store32_i32(Rcx, 0, -1)), h(&[0xc7,0x01,0xff,0xff,0xff,0xff])); // mov DWORD PTR [rcx],0xffffffff
         assert_eq!(enc(|a| a.store8_i8(R15, 0, 200)), h(&[0x49,0xc6,0x07,0xc8])); // rex.WB mov BYTE PTR [r15],0xc8
         assert_eq!(enc(|a| a.store8_i8(Rcx, 5, 10)), h(&[0x48,0xc6,0x41,0x05,0x0a])); // rex.W mov BYTE PTR [rcx+0x5],0xa
+        assert_eq!(enc(|a| a.movaps(2, 5)), h(&[0x0f,0x28,0xd5])); // movaps xmm2,xmm5
+        assert_eq!(enc(|a| a.movaps(0, 3)), h(&[0x0f,0x28,0xc3])); // movaps xmm0,xmm3
+        assert_eq!(enc(|a| a.xorps(4, 4)), h(&[0x0f,0x57,0xe4])); // xorps xmm4,xmm4
+        assert_eq!(enc(|a| a.load_x(2, Rbp, -8)), h(&[0xf2,0x0f,0x10,0x55,0xf8])); // movsd xmm2,QWORD PTR [rbp-0x8]
+        assert_eq!(enc(|a| a.load_x(5, R12, 0)), h(&[0xf2,0x41,0x0f,0x10,0x2c,0x24])); // movsd xmm5,QWORD PTR [r12]
+        assert_eq!(enc(|a| a.load_x(1, R13, 1000)), h(&[0xf2,0x41,0x0f,0x10,0x8d,0xe8,0x03,0x00,0x00])); // movsd xmm1,QWORD PTR [r13+0x3e8]
+        assert_eq!(enc(|a| a.store_x(Rbx, 16, 3)), h(&[0xf2,0x0f,0x11,0x5b,0x10])); // movsd QWORD PTR [rbx+0x10],xmm3
+        assert_eq!(enc(|a| a.store_x(R9, 0, 0)), h(&[0xf2,0x41,0x0f,0x11,0x01])); // movsd QWORD PTR [r9],xmm0
+        assert_eq!(enc(|a| a.movq_xr(5, R13)), h(&[0x66,0x49,0x0f,0x6e,0xed])); // movq xmm5,r13
+        assert_eq!(enc(|a| a.movq_rx(R9, 4)), h(&[0x66,0x49,0x0f,0x7e,0xe1])); // movq r9,xmm4
+        assert_eq!(enc(|a| a.divsd(5, 2)), h(&[0xf2,0x0f,0x5e,0xea])); // divsd xmm5,xmm2
+        assert_eq!(enc(|a| a.ucomisd(3, 5)), h(&[0x66,0x0f,0x2e,0xdd])); // ucomisd xmm3,xmm5
         assert_eq!(enc(|a| a.mov32_rr(Rax, R12)), h(&[0x44,0x89,0xe0])); // mov eax,r12d
         assert_eq!(enc(|a| a.mov32_rr(R9, Rbx)), h(&[0x41,0x89,0xd9])); // mov r9d,ebx
         assert_eq!(enc(|a| a.mov_rr(R15, Rbx)), h(&[0x49,0x89,0xdf])); // mov r15,rbx

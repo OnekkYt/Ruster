@@ -12,6 +12,8 @@ pub enum Loc {
     Slot(i32),
     /// its own register for as long as it is live; never rax, rcx or rdx, codegen's scratch registers
     Reg(Reg),
+    /// an xmm register for as long as it is live; never xmm0 or xmm1, codegen's scratch registers
+    Xmm(u8),
     /// never in memory: the instruction that defines the vreg is dropped and each use gets the constant
     Imm(i64),
     /// nothing reads it
@@ -55,7 +57,9 @@ pub fn plan(f: &Func) -> Plan {
     let mut f = f.clone();
     thread_jumps(&mut f);
     drop_rc_pairs(&mut f);
+    skip_copies(&mut f);
     let (mut loc, uses) = fold(&mut f);
+    write_directly(&mut f, &uses);
     let order = order(&mut f);
     let live = Liveness::of(&mut f, &order, &uses);
     let mut saved = if f.abi == Abi::Win64 { vec![Rsi, Rdi] } else { vec![] }; // any internal callee may write these two
@@ -77,6 +81,8 @@ pub fn plan(f: &Func) -> Plan {
 pub const CALLER_SAVED: [Reg; 6] = [Rsi, Rdi, R8, R9, R10, R11];
 /// Where the first arguments of internal calls go.
 pub const ARGS: [Reg; 6] = CALLER_SAVED;
+/// For floats, and changed by calls. Microsoft x64 wants xmm6 and up preserved, so nothing ever writes those.
+pub const XMM: [u8; 4] = [2, 3, 4, 5];
 /// Registers every function gives back as it got them, in all three conventions.
 pub const CALLEE_SAVED: [Reg; 5] = [Rbx, R12, R13, R14, R15];
 
@@ -210,6 +216,8 @@ fn assign(f: &Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: 
     let n = f.nvregs as usize;
     // Registers that would save a move: that of another vreg, or the one an argument travels in.
     let (mut weight, mut hint, mut arg) = (vec![0f32; n], vec![V::MAX; n], vec![None; n]);
+    let mut float = vec![false; n]; // is computed or used as a float, and never as anything else
+    let mut int = vec![false; n];
     let (mut calls, mut at) = (vec![], 1u32);
     if f.abi == Abi::Internal { for (&p, r) in f.params.iter().zip(ARGS) { arg[p as usize] = Some(r) } }
     for &b in order {
@@ -217,9 +225,17 @@ fn assign(f: &Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: 
         for i in &f.blocks[b as usize] {
             i.uses(|v| weight[v as usize] += w);
             if let Some(d) = i.def() { weight[d as usize] += w; }
+            match i {
+                Inst::FBin(..) | Inst::FCmp(..) | Inst::IntToF(..) => {
+                    if !matches!(i, Inst::IntToF(..)) { i.uses(|v| float[v as usize] = true); }
+                    if !matches!(i, Inst::FCmp(..)) { float[i.def().unwrap() as usize] = true; }
+                }
+                Inst::Const(..) | Inst::Copy(..) | Inst::Load(..) | Inst::Store(..) => {} // work with either; an address is no float
+                _ => { i.uses(|v| int[v as usize] = true); if let Some(d) = i.def() { int[d as usize] = true } }
+            }
             match *i {
                 Inst::Copy(d, s) => { hint[d as usize] = s; hint[s as usize] = d; }
-                Inst::Bin(_, d, x, _) | Inst::AddO(d, x, ..) | Inst::SubO(d, x, ..) | Inst::MulO(d, x, ..) =>
+                Inst::Bin(_, d, x, _) | Inst::FBin(_, d, x, _) | Inst::AddO(d, x, ..) | Inst::SubO(d, x, ..) | Inst::MulO(d, x, ..) =>
                     if hint[d as usize] == V::MAX { hint[d as usize] = x; },
                 Inst::Call(_, _, ref args) | Inst::CallInd(_, _, ref args) => for (&v, r) in args.iter().zip(ARGS) { arg[v as usize] = Some(r) },
                 _ => {}
@@ -235,10 +251,21 @@ fn assign(f: &Func, order: &[BlockId], live: &Liveness, loc: &mut [Loc], saved: 
     }).collect();
     by_weight.sort_by(|&a, &b| weight[b as usize].total_cmp(&weight[a as usize]));
     let mut taken: Vec<BTreeMap<u32, u32>> = vec![BTreeMap::new(); 16]; // per register: start -> end of the ranges that have it
+    let mut floats = taken.clone();
     for v in by_weight {
         let (s, e) = live.range[v as usize];
         // the first call whose result is written after `s`
         let across = calls.get(calls.partition_point(|&i| 2 * i + 1 <= s)).is_some_and(|&i| 2 * i + 1 < e);
+        if float[v as usize] && !int[v as usize] && !across {
+            let own = |l: &Loc| match l { Loc::Xmm(x) => Some(*x), _ => None };
+            let hinted = loc.get(hint[v as usize] as usize).and_then(own);
+            let free = |x: &u8| floats[*x as usize].range(..=e).next_back().is_none_or(|(_, &end)| end < s);
+            if let Some(x) = hinted.into_iter().chain(XMM).find(free) {
+                loc[v as usize] = Loc::Xmm(x);
+                floats[x as usize].insert(s, e);
+                continue;
+            }
+        }
         let free = |r: Reg| taken[r as usize].range(..=e).next_back().is_none_or(|(_, &end)| end < s);
         let usable = |r: &Reg| {
             // Another callee-saved register costs a store and a load.
@@ -339,6 +366,35 @@ fn drop_rc_pairs(f: &mut Func) {
         }
         let mut k = 0;
         b.retain(|_| { k += 1; !drop[k - 1] });
+    }
+}
+
+/// Within a block, read the original instead of a copy for as long as neither changes.
+fn skip_copies(f: &mut Func) {
+    for b in &mut f.blocks {
+        let mut copies: Vec<(V, V)> = vec![];
+        for i in b {
+            i.uses_mut(|v| if let Some(c) = copies.iter().find(|c| c.0 == *v) { *v = c.1 });
+            if let Some(d) = i.def() { copies.retain(|c| c.0 != d && c.1 != d) }
+            if let Inst::Copy(d, s) = *i {
+                if copies.len() == 16 { copies.remove(0); } // keeps long blocks linear
+                if d != s { copies.push((d, s)) }
+            }
+        }
+    }
+}
+
+/// `t = x op y; d = t`, with no other reader of `t`, becomes `d = x op y`.
+fn write_directly(f: &mut Func, uses: &[u32]) {
+    for b in &mut f.blocks {
+        for k in 1..b.len() {
+            let Inst::Copy(d, t) = b[k] else { continue };
+            if uses[t as usize] == 1 && b[k - 1].def() == Some(t) {
+                *b[k - 1].def_mut().unwrap() = d;
+                b[k] = Inst::Copy(d, d); // nothing
+            }
+        }
+        b.retain(|i| !matches!(i, Inst::Copy(d, s) if d == s));
     }
 }
 
@@ -457,11 +513,12 @@ mod tests {
     /// Follow every path through the plan's blocks, tracking which vreg's value each register holds, and complain when
     /// an instruction reads a vreg whose register holds something else. Shares nothing with `Liveness` and `assign`.
     fn check(p: &Plan) {
-        type State = [Option<V>; 16];
+        type State = [Option<V>; 24]; // xmm registers from 16 on
         let name = &p.f.name;
-        let reg = |v: V| match p.loc[v as usize] { Loc::Reg(r) => Some(r), _ => None };
+        let reg = |v: V| match p.loc[v as usize] { Loc::Reg(r) => Some(r as usize), Loc::Xmm(x) => Some(16 + x as usize), _ => None };
         for v in 0..p.f.nvregs {
-            let Some(r) = reg(v) else { continue };
+            if let Loc::Xmm(x) = p.loc[v as usize] { assert!(XMM.contains(&x)); }
+            let Loc::Reg(r) = p.loc[v as usize] else { continue };
             assert!(CALLER_SAVED.contains(&r) || p.saved.iter().any(|(s, _)| *s == r), "{name}: v{v} in unsaved {r:?}");
         }
         let mut slots: Vec<i32> = p.loc.iter().filter_map(|l| match l { Loc::Slot(n) => Some(*n), _ => None }).chain(p.saved.iter().map(|s| s.1)).collect();
@@ -469,10 +526,10 @@ mod tests {
         assert!(slots.windows(2).all(|w| w[0] != w[1]), "{name}: two values share a slot");
         assert!(slots.first().is_none_or(|&n| n >= -p.frame), "{name}: a slot below the frame");
 
-        let mut entry: State = [None; 16];
+        let mut entry: State = [None; 24];
         for &v in &p.f.params {
             let Some(r) = reg(v) else { continue };
-            assert!(entry[r as usize].replace(v).is_none(), "{name}: two params in {r:?}");
+            assert!(entry[r].replace(v).is_none(), "{name}: two params in register {r}");
         }
         let mut at: Vec<Option<State>> = vec![None; p.f.blocks.len()];
         at[0] = Some(entry);
@@ -481,13 +538,13 @@ mod tests {
             let mut s = at[b as usize].unwrap();
             for i in &p.f.blocks[b as usize] {
                 i.uses(|v| if let Some(r) = reg(v) {
-                    assert_eq!(s[r as usize], Some(v), "{name}: block {b}: {i:?} reads v{v} from {r:?}");
+                    assert_eq!(s[r], Some(v), "{name}: block {b}: {i:?} reads v{v} from register {r}");
                 });
-                if clobbers(i) { for r in CALLER_SAVED { s[r as usize] = None } }
+                if clobbers(i) { for r in CALLER_SAVED.map(|r| r as usize).into_iter().chain(18..24) { s[r] = None } }
                 let (d, mut left) = (i.def(), s);
                 if let Some(d) = d {
                     // A checked operation may work in its result's register before it jumps.
-                    if let Some(r) = reg(d) { s[r as usize] = Some(d); if !p.keep_old[d as usize] { left[r as usize] = None } }
+                    if let Some(r) = reg(d) { s[r] = Some(d); if !p.keep_old[d as usize] { left[r] = None } }
                 }
                 for t in i.clone().targets() {
                     let old = at[*t as usize];
@@ -517,7 +574,7 @@ mod tests {
                     let p = plan(f);
                     check(&p);
                     funcs += 1;
-                    in_regs += p.loc.iter().filter(|l| matches!(l, Loc::Reg(_))).count();
+                    in_regs += p.loc.iter().filter(|l| matches!(l, Loc::Reg(_) | Loc::Xmm(_))).count();
                 }
             }
         }
