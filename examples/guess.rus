@@ -1,0 +1,27 @@
+# Guess the number: the computer thinks of a number, you find it.
+use io
+use random
+
+fn main():
+    let biggest = 100
+    let secret = random.int(1, biggest)
+    var tries = 0
+    print("I am thinking of a number from 1 to " + biggest.to_str() + ". What is it?")
+    while true:
+        match io.read_line():
+            none:                        # the input has ended
+                print("Bye! It was", secret)
+                return
+            some line:
+                match line.trim().to_int():
+                    none: print("Please type a whole number, for example 50.")
+                    some guess:
+                        tries += 1
+                        if guess < secret: print("Too small. Try again:")
+                        elif guess > secret: print("Too big. Try again:")
+                        elif tries == 1:
+                            print("Yes! At the first try!")
+                            return
+                        else:
+                            print("Yes! You needed", tries, "tries.")
+                            return

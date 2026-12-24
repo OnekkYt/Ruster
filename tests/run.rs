@@ -4627,3 +4627,32 @@ fn other_conversions_do_not_become_to_str() {
         assert_eq!((code, err), (0, format!("main.rus:3:15: fixed '{m}' -> 'to_str'\n")));
     }
 }
+
+/// The programs of `examples/`, which the owner opens and changes, build for both targets; two of the console ones run.
+#[test]
+fn examples_build_and_run() {
+    let files = rus_files("../examples");
+    assert!(files.len() >= 9, "{files:?}");
+    for (p, target) in files.iter().flat_map(|p| ["linux", "windows"].map(|t| (p, t))) {
+        let out = unique_out(p);
+        let r = ruster(&["build", "--target", target, p.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&out);
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr)), (Some(0), "".into()), "{} {target}", p.display());
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (code, out, err) = run_program(&root.join("examples/guess.rus"), ""); // no input: it says good-bye
+    assert!(code == 0 && out.contains("Bye! It was") && err.is_empty(), "{code} {out} {err}");
+    let dir = temp_project("words", &[("text.txt", "One two, two\r\n(three) Three - THREE\n")]);
+    let run = |arg: &str| {
+        let out = unique_out(Path::new("word_count"));
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster"))
+            .args(["run", "--leak-check", root.join("examples/word_count.rus").to_str().unwrap(), "-o", out.to_str().unwrap(), "--", arg])
+            .current_dir(&dir).output().unwrap();
+        let _ = std::fs::remove_file(&out);
+        (r.status.code(), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+    };
+    let want = "Lines:      2\nWords:      6\nCharacters: 35\n3 three\n2 two\n1 one\n";
+    assert_eq!(run("text.txt"), (Some(0), want.into(), String::new()));
+    assert_eq!(run("none.txt"), (Some(1), "That did not work: none.txt: file not found\n".into(), String::new()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

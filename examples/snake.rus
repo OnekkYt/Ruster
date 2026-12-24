@@ -1,0 +1,139 @@
+# Snake: steer with the arrow keys, eat the apples, do not hit the wall or yourself.
+use fs
+use random
+use ui
+
+struct Cell:
+    x: int
+    y: int
+
+enum State:
+    Ready                                # waits for the first arrow key
+    Playing
+    Over(why: str)
+
+struct Game:
+    state: State
+    snake: list[Cell]                    # the head is the first one
+    apple: Cell
+    direction: Cell                      # how far x and y go in one step, for example x: 1, y: 0
+    turns: list[Cell]                    # arrow keys that wait for the next steps
+    score: int
+    best: int
+
+# Change these to change the game.
+fn columns() -> int: return 20
+fn rows() -> int: return 15
+fn step_time() -> int: return 130        # milliseconds from one step to the next
+fn best_file() -> str: return "snake-best.txt"
+
+fn load_best() -> int:
+    match fs.read(best_file()):
+        ok text:
+            if let n = text.trim().to_int(): return n
+            return 0
+        err _: return 0                  # no file: nobody has played yet
+
+fn new_apple(snake: list[Cell]) -> Cell:
+    while true:                          # try places until one is free
+        let cell = Cell(x: random.int(0, columns() - 1), y: random.int(0, rows() - 1))
+        if cell not in snake: return cell
+
+fn new_game(best: int) -> Game:
+    let y = rows() / 2
+    let snake = [Cell(x: 5, y: y), Cell(x: 4, y: y), Cell(x: 3, y: y)]
+    return Game(state: State.Ready, snake: snake, apple: new_apple(snake), direction: Cell(x: 1, y: 0),
+        turns: [], score: 0, best: best)
+
+fn game_over(g: Game, why: str):
+    g.state = State.Over(why: why)
+    if g.score > g.best:
+        g.best = g.score
+        g.state = State.Over(why: why + " New best score!")
+        match fs.write(best_file(), g.best.to_str()):
+            ok: return
+            err e: g.state = State.Over(why: "Could not save the best score: " + e.message)
+
+# One step: the snake gets a new head, and loses its last cell unless it ate the apple.
+fn step(g: Game):
+    if g.turns.len() > 0:
+        let turn = g.turns.remove(0)
+        # The snake cannot turn back into itself: skip a turn against its direction.
+        if turn.x != -g.direction.x or turn.y != -g.direction.y: g.direction = turn
+    let head = Cell(x: g.snake[0].x + g.direction.x, y: g.snake[0].y + g.direction.y)
+    if head.x < 0 or head.y < 0 or head.x >= columns() or head.y >= rows():
+        game_over(g, "You hit the wall.")
+        return
+    let eats = head == g.apple
+    if not eats: g.snake.pop()
+    let bites = head in g.snake
+    g.snake.insert(0, head)
+    if bites:
+        game_over(g, "You bit yourself.")
+    elif eats:
+        g.score += 1
+        if g.snake.len() == columns() * rows(): game_over(g, "You filled the whole board. You win!")
+        else: g.apple = new_apple(g.snake)
+
+fn turn(g: Game, x: int, y: int):
+    match g.state:
+        Over(_): return
+        _:
+            g.state = State.Playing
+            if g.turns.len() < 3: g.turns.push(Cell(x: x, y: y))
+
+fn draw(cv: ui.Canvas, g: Game):
+    # The board: as big as the window allows, in the middle.
+    let size = max(4, min(cv.width() / columns(), cv.height() / rows()))
+    let left = (cv.width() - size * columns()) / 2
+    let top = (cv.height() - size * rows()) / 2
+    cv.color(232, 240, 226)
+    cv.fill_rect(left, top, size * columns(), size * rows())
+
+    cv.color(210, 40, 40)
+    cv.fill_circle(left + g.apple.x * size + size / 2, top + g.apple.y * size + size / 2, size / 2 - 2)
+
+    for k in 0..g.snake.len():
+        let i = g.snake.len() - 1 - k                                # from the tail to the head, so the head is on top
+        if i == 0: cv.color(20, 90, 40)
+        else: cv.color(60, 160, 80)
+        cv.fill_rect(left + g.snake[i].x * size + 1, top + g.snake[i].y * size + 1, size - 2, size - 2)
+
+# The line of text above the board.
+fn status(g: Game) -> str:
+    let score = "Score " + g.score.to_str() + "    Best " + g.best.to_str() + "    "
+    match g.state:
+        Ready: return score + "Press an arrow key to start"
+        Playing: return score
+        Over(why): return score + why + " Space: new game"
+
+fn main():
+    var g = new_game(load_best())
+    let win = ui.window("Snake", 520, 420)
+    let info = win.label(status(g))
+    let cv = win.canvas()
+    let show = fn():
+        info.set_text(status(g))
+        cv.redraw()
+    cv.on_draw(fn(): draw(cv, g))
+    win.on_key(fn(key: str):
+        match key:
+            "Up": turn(g, 0, -1)
+            "Down": turn(g, 0, 1)
+            "Left": turn(g, -1, 0)
+            "Right": turn(g, 1, 0)
+            " ":
+                match g.state:
+                    Over(_): g = new_game(g.best)
+                    _: return
+            _: return
+        show()
+    )
+    win.every(step_time(), fn():
+        match g.state:
+            Playing:
+                step(g)
+                show()
+            _: return
+    )
+    win.run()

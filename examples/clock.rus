@@ -1,0 +1,116 @@
+# Clock: a stopwatch on the left, a countdown on the right.
+use time
+use ui
+
+# Time that can be started and stopped. While it runs, `before` is what it had when it was last started.
+struct Watch:
+    running: bool
+    started: int
+    before: int
+
+fn passed(w: Watch) -> int:              # milliseconds
+    if w.running: return w.before + time.ticks() - w.started
+    return w.before
+
+fn start_stop(w: Watch):
+    w.before = passed(w)
+    w.started = time.ticks()
+    w.running = not w.running
+
+fn reset(w: Watch):
+    w.before = 0
+    w.running = false
+
+# 7 -> "07"
+fn two_digits(n: int) -> str:
+    if n < 10: return "0" + n.to_str()
+    return n.to_str()
+
+fn as_text(ms: int) -> str:              # minutes:seconds.tenths
+    return two_digits(ms / 60000) + ":" + two_digits(ms / 1000 % 60) + "." + (ms / 100 % 10).to_str()
+
+# Which of the 7 bars of a digit are on, like on an old alarm clock:
+# a top, b top right, c bottom right, d bottom, e bottom left, f top left, g middle.
+fn bars(digit: str) -> str:
+    match digit:
+        "0": return "abcdef"
+        "1": return "bc"
+        "2": return "abged"
+        "3": return "abgcd"
+        "4": return "fgbc"
+        "5": return "afgcd"
+        "6": return "afgedc"
+        "7": return "abc"
+        "8": return "abcdefg"
+        _: return "abcdfg"
+
+# Text on a canvas is always small, so the big digits are made of rectangles.
+fn draw_time(cv: ui.Canvas, text: str):
+    let t = max(1, cv.width() / 43)      # how thick a bar is; everything else follows from it
+    let w = 6 * t
+    var x = (cv.width() - 38 * t) / 2
+    let y = (cv.height() - 11 * t) / 2
+    for c in text:
+        if c == ":" or c == ".":
+            if c == ":": cv.fill_rect(x, y + 3 * t, t, t)
+            if c == ":": cv.fill_rect(x, y + 7 * t, t, t)
+            else: cv.fill_rect(x, y + 10 * t, t, t)
+            x += 2 * t
+        else:
+            for bar in bars(c):
+                match bar:
+                    "a": cv.fill_rect(x, y, w, t)
+                    "b": cv.fill_rect(x + w - t, y, t, 6 * t)
+                    "c": cv.fill_rect(x + w - t, y + 5 * t, t, 6 * t)
+                    "d": cv.fill_rect(x, y + 10 * t, w, t)
+                    "e": cv.fill_rect(x, y + 5 * t, t, 6 * t)
+                    "f": cv.fill_rect(x, y, t, 6 * t)
+                    _: cv.fill_rect(x, y + 5 * t, w, t)
+            x += w + t
+
+fn main():
+    let win = ui.window("Clock", 620, 240)
+    let sides = win.row()
+
+    let left = sides.column()
+    left.label("Stopwatch")
+    let watch = Watch(running: false, started: 0, before: 0)
+    let watch_face = left.canvas()
+    let watch_keys = left.row()
+    let watch_start = watch_keys.button("Start / stop")
+    let watch_reset = watch_keys.button("Reset")
+    watch_face.on_draw(fn(): draw_time(watch_face, as_text(passed(watch))))
+    watch_start.on_click(fn(): start_stop(watch))
+    watch_reset.on_click(fn(): reset(watch))
+
+    let right = sides.column()
+    right.label("Countdown")
+    let timer = Watch(running: false, started: 0, before: 0)
+    let timer_face = right.canvas()
+    let timer_keys = right.row()
+    let timer_start = timer_keys.button("Start / stop")
+    let timer_reset = timer_keys.button("Reset")
+    let minutes = [1, 3, 5, 10, 15, 30, 45, 60]
+    let names: list[str] = []
+    for m in minutes: names.push(m.to_str() + " min")
+    let length = timer_keys.dropdown(names)
+    let time_left = fn() -> int: return max(0, minutes[length.selected().unwrap()] * 60000 - passed(timer))
+    timer_face.on_draw(fn():
+        if time_left() < 10000: timer_face.color(200, 40, 40)        # red for the last ten seconds
+        draw_time(timer_face, as_text(time_left()))
+    )
+    timer_start.on_click(fn(): start_stop(timer))
+    timer_reset.on_click(fn(): reset(timer))
+    length.on_select(fn(): reset(timer))
+
+    win.every(50, fn():
+        watch_face.redraw()
+        timer_face.redraw()
+    )
+    # Its own `every`, so that the stopwatch goes on while the message is open.
+    win.every(50, fn():
+        if timer.running and time_left() == 0:
+            ui.alert("Time is up!")
+            reset(timer)
+    )
+    win.run()

@@ -1,0 +1,143 @@
+# Calculator: click the buttons or type. It knows + - * / and brackets, and * and / go before + and -.
+use ui
+
+# The text of a calculation and how far we have read it.
+struct Reader:
+    text: str
+    at: int
+
+# The next character without taking it, "" at the end.
+fn peek(r: Reader) -> str:
+    if r.at >= r.text.len(): return ""
+    return r.text.slice(r.at, r.at + 1)
+
+# Takes the next character if it is the wanted one.
+fn take(r: Reader, wanted: str) -> bool:
+    if peek(r) != wanted: return false
+    r.at += 1
+    return true
+
+# A sum is made of products: 2*3 + 4 - 5/6
+fn sum(r: Reader) -> float!:
+    var value = try product(r)
+    while true:
+        if take(r, "+"): value += try product(r)
+        elif take(r, "-"): value -= try product(r)
+        else: return value
+
+# A product is made of numbers: 2 * (3+4) / 5
+fn product(r: Reader) -> float!:
+    var value = try number(r)
+    while true:
+        if take(r, "*"): value *= try number(r)
+        elif take(r, "/"):
+            let divisor = try number(r)
+            if divisor == 0.0: return error("Cannot divide by zero")
+            value /= divisor
+        else: return value
+
+# A number is 12, 1.5, -3 or a whole sum in brackets.
+fn number(r: Reader) -> float!:
+    if take(r, "-"): return -(try number(r))
+    if take(r, "("):
+        let value = try sum(r)
+        if not take(r, ")"): return error("A closing bracket ) is missing")
+        return value
+    let start = r.at
+    while peek(r) != "" and peek(r) in "0123456789.e":
+        if take(r, "e"): take(r, "-")    # very big and very small results look like 1e20 and 1e-9
+        else: r.at += 1
+    let digits = r.text.slice(start, r.at)
+    if digits == "":
+        if peek(r) == "": return error("Something is missing at the end")
+        return error("Did not expect this here: " + r.text.slice(r.at, r.text.len()))
+    if let value = digits.to_float(): return value
+    return error("This is not a number: " + digits)
+
+fn calculate(text: str) -> float!:
+    let r = Reader(text: text.replace(" ", "").replace(",", "."), at: 0)
+    let value = try sum(r)
+    if peek(r) == ")": return error("There is a ) without a (")
+    if peek(r) != "": return error("Did not expect this here: " + r.text.slice(r.at, r.text.len()))
+    return value
+
+# Whole numbers without the ".0" at the end.
+fn show(value: float) -> str:
+    let text = value.to_str()
+    if text.ends_with(".0"): return text.slice(0, text.len() - 2)
+    return text
+
+# The text without its last character.
+fn shorter(text: str) -> str:
+    let letters: list[str] = []
+    for c in text: letters.push(c)
+    if letters.len() > 0: letters.pop()
+    return letters.join("")
+
+fn main():
+    let win = ui.window("Calculator", 320, 420)
+    let paper = win.canvas()             # what you calculated, the newest on top
+    let input = win.input()
+    let info = win.label("Type or click, then press Enter")
+    let done: list[str] = []
+    var last = "0"                       # the last result: "*2" goes on with it
+
+    let equals = fn():
+        var text = input.text().trim()
+        if text == "": return
+        if text.slice(0, 1) in "+-*/": text = last + text
+        match calculate(text):
+            ok value:
+                last = show(value)
+                done.insert(0, text + " = " + last)
+                paper.redraw()
+                input.set_text("")
+                info.set_text("= " + last)
+            err e: info.set_text(e.message)
+
+    let clear = fn():
+        input.set_text("")
+        last = "0"
+
+    # What a button or a key does.
+    let press = fn(key: str):
+        info.set_text("")
+        match key:
+            "=": equals()
+            "Enter": equals()
+            "C": clear()
+            "Escape": clear()
+            "Del": input.set_text(shorter(input.text()))
+            "Backspace": input.set_text(shorter(input.text()))
+            _:
+                if key.len() == 1 and key in "0123456789.,+-*/()": input.set_text(input.text() + key)
+
+    # Four columns of buttons next to each other. All columns get the same width.
+    let keys = win.row()
+    for names in [["C", "7", "4", "1", "0"], ["(", "8", "5", "2", "."], [")", "9", "6", "3", "Del"], ["/", "*", "-", "+", "="]]:
+        let column = keys.column()
+        for name in names:
+            let button = column.button(name)
+            button.on_click(fn():
+                press(name)
+                # A clicked button keeps the keyboard, and Enter would press it again. Off and on makes it let go.
+                button.set_enabled(false)
+                button.set_enabled(true)
+            )
+    let line = 20                        # the height of a line on the paper
+    paper.on_draw(fn():
+        for i in 0..done.len(): paper.text(6, 3 + i * line, done[i])
+        if done.len() == 0:
+            paper.color(150, 150, 150)
+            paper.text(6, 3, "Results stand here. Click one to go on with it.")
+    )
+    paper.on_click(fn(x: int, y: int):
+        if y / line < done.len():
+            last = done[y / line].split(" = ")[1]
+            input.set_text("")
+            info.set_text("= " + last)
+    )
+    input.on_enter(equals)               # when you type into the input
+    input.on_change(fn(): info.set_text(""))
+    win.on_key(press)                    # when the keyboard is not in the input
+    win.run()

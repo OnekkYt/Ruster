@@ -1,0 +1,152 @@
+# Paint: draw with the mouse. The drawing is a list of strokes, so undo just removes the last one,
+# and a saved drawing is a text file with one line for each stroke.
+use fs
+use ui
+
+struct Colour:
+    name: str
+    r: int
+    g: int
+    b: int
+
+struct Point:
+    x: int
+    y: int
+
+struct Stroke:                           # what you draw between pressing and releasing the mouse button
+    colour: int                          # a place in the list colours()
+    size: int
+    points: list[Point]
+
+struct Picture:
+    strokes: list[Stroke]
+    saved: bool
+
+fn colours() -> list[Colour]:
+    return [
+        Colour(name: "Black", r: 0, g: 0, b: 0),
+        Colour(name: "Red", r: 210, g: 40, b: 40),
+        Colour(name: "Orange", r: 240, g: 140, b: 20),
+        Colour(name: "Yellow", r: 245, g: 210, b: 40),
+        Colour(name: "Green", r: 40, g: 150, b: 70),
+        Colour(name: "Blue", r: 40, g: 90, b: 210),
+        Colour(name: "Brown", r: 130, g: 80, b: 40),
+        Colour(name: "White (eraser)", r: 255, g: 255, b: 255),
+    ]
+
+fn sizes() -> list[int]: return [2, 4, 8, 16, 32]
+
+# Lines are always thin, so a thick one is made of circles that are close together.
+fn draw_line(cv: ui.Canvas, a: Point, b: Point, size: int):
+    let steps = max(abs(b.x - a.x), abs(b.y - a.y)) / max(1, size / 4) + 1
+    for i in 1..steps + 1:
+        cv.fill_circle(a.x + (b.x - a.x) * i / steps, a.y + (b.y - a.y) * i / steps, size)
+
+fn draw(cv: ui.Canvas, picture: Picture):
+    let all = colours()
+    for stroke in picture.strokes:
+        let c = all[stroke.colour]
+        cv.color(c.r, c.g, c.b)
+        let first = stroke.points[0]
+        cv.fill_circle(first.x, first.y, stroke.size)
+        for i in 1..stroke.points.len():
+            draw_line(cv, stroke.points[i - 1], stroke.points[i], stroke.size)
+
+# A stroke as text: colour, size, then x and y of every point: "1 8 100 50 101 52"
+fn to_line(stroke: Stroke) -> str:
+    let parts = [stroke.colour.to_str(), stroke.size.to_str()]
+    for p in stroke.points:
+        parts.push(p.x.to_str())
+        parts.push(p.y.to_str())
+    return parts.join(" ")
+
+fn from_line(line: str) -> Stroke!:
+    let numbers: list[int] = []
+    for part in line.split(" "):
+        if let n = part.to_int(): numbers.push(max(-9999, min(9999, n)))       # nothing is that far away
+        else: return error("This is not a drawing: \"" + part + "\" is not a number.")
+    if numbers.len() < 4 or numbers.len() % 2 != 0: return error("This is not a drawing: a line has the wrong length.")
+    if numbers[0] < 0 or numbers[0] >= colours().len(): return error("This drawing has an unknown colour.")
+    if numbers[1] < 1 or numbers[1] > 100: return error("This drawing has an unknown brush size.")
+    let points: list[Point] = []
+    for i in 1..numbers.len() / 2:
+        points.push(Point(x: numbers[2 * i], y: numbers[2 * i + 1]))
+    return Stroke(colour: numbers[0], size: numbers[1], points: points)
+
+fn load(path: str) -> list[Stroke]!:
+    let strokes: list[Stroke] = []
+    for line in (try fs.read(path)).replace("\r\n", "\n").split("\n"):
+        if line != "": strokes.push(try from_line(line))
+    return strokes
+
+fn save(picture: Picture):
+    if let path = ui.save_file("drawing.txt"):
+        let lines: list[str] = []
+        for stroke in picture.strokes: lines.push(to_line(stroke) + "\n")
+        match fs.write(path, lines.join("")):
+            ok: picture.saved = true
+            err e: ui.alert("Could not save the drawing.\n" + e.message)
+
+fn main():
+    let picture = Picture(strokes: [], saved: true)
+    let win = ui.window("Paint", 720, 520)
+    let file = win.menu("File")
+    let bar = win.row()
+    bar.label("Colour")
+    let names: list[str] = []
+    for c in colours(): names.push(c.name)
+    let colour = bar.dropdown(names)
+    bar.label("Brush")
+    let size = bar.dropdown(["Tiny", "Small", "Medium", "Large", "Huge"])
+    size.select(1)
+    let undo_button = bar.button("Undo")
+    let clear_button = bar.button("Clear")
+    let cv = win.canvas()
+
+    let changed = fn():
+        picture.saved = false
+        cv.redraw()
+    cv.on_draw(fn(): draw(cv, picture))
+    cv.on_click(fn(x: int, y: int):      # the button goes down: a new stroke
+        let brush = sizes()[size.selected().unwrap()]
+        picture.strokes.push(Stroke(colour: colour.selected().unwrap(), size: brush, points: [Point(x: x, y: y)]))
+        changed()
+    )
+    cv.on_drag(fn(x: int, y: int):       # the mouse moves: the last stroke gets longer
+        if picture.strokes.len() == 0: return
+        picture.strokes[picture.strokes.len() - 1].points.push(Point(x: x, y: y))
+        changed()
+    )
+    let undo = fn():
+        if picture.strokes.len() > 0:
+            picture.strokes.pop()
+            changed()
+    undo_button.on_click(undo)
+    clear_button.on_click(fn():
+        if picture.strokes.len() > 0 and ui.ask("Clear the whole drawing?"):
+            picture.strokes = []
+            changed()
+    )
+    file.item("Open...", fn():
+        if not picture.saved and not ui.ask("The drawing is not saved. Open another one anyway?"): return
+        if let path = ui.open_file():
+            match load(path):
+                ok strokes:
+                    picture.strokes = strokes
+                    picture.saved = true
+                    cv.redraw()
+                err e: ui.alert(e.message)
+    )
+    file.item("Save as... (Ctrl+S)", fn(): save(picture))
+    file.separator()
+    file.item("Quit", fn(): win.close())
+    win.on_key(fn(key: str):
+        if key == "Ctrl+Z": undo()
+        if key == "Ctrl+S": save(picture)
+    )
+    win.run()
+
+    # Ask again if saving failed or was cancelled.
+    while not picture.saved and picture.strokes.len() > 0:
+        if not ui.ask("Save the drawing before you go?"): return
+        save(picture)
