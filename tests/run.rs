@@ -1697,6 +1697,14 @@ mod pe_tests {
             assert_eq!(with.difference(&plain).map(String::as_str).collect::<Vec<_>>(), want, "{call}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+        // all of them in a window program with a thread
+        let pe = parse(build_windows_with(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/std.rus"), &["--leak-check"]));
+        assert_eq!(pe.subsystem, 2);
+        for dll in ["bcrypt.dll", "shell32.dll"] { assert!(pe.imports.iter().any(|(d, _)| d == dll), "{dll}: {:?}", pe.imports); }
+        let path = tmp_exe("ui_std.exe", &pe.bin);
+        let d = objdump("-d", &path);
+        let _ = std::fs::remove_file(&path);
+        assert!(import_calls_aligned(&d) > 0);
     }
 
     #[test]
