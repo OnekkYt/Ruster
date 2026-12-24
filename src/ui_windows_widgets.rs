@@ -20,6 +20,10 @@ const BS_AUTOCHECKBOX: i64 = 0x3;
 const ES_AUTOHSCROLL: i64 = 0x80;
 const SS_LEFTNOWORDWRAP: i64 = 0xc;
 const SS_NOPREFIX: i64 = 0x80;
+const SS_ENDELLIPSIS: i64 = 0x4000;
+const GWL_STYLE: i64 = -16;
+/// SS_LEFTNOWORDWRAP: long lines are cut off, not wrapped.
+const LABEL_STYLE: i64 = WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP | SS_NOPREFIX;
 const LBS_NOTIFY: i64 = 0x1;
 const LBS_NOINTEGRALHEIGHT: i64 = 0x100;
 const CBS_DROPDOWNLIST: i64 = 0x3;
@@ -40,6 +44,7 @@ const OFN_SIZE: i64 = 152;
 const OFN_OWNER: i32 = 8;
 const OFN_FILE: i32 = 48;
 const OFN_MAX_FILE: i32 = 56;
+const OFN_INITIAL_DIR: i32 = 80;
 const OFN_FLAGS: i32 = 96;
 /// Room for a chosen path, in UTF-16 units.
 const PATH_UNITS: i64 = 32768;
@@ -503,6 +508,10 @@ fn ui_set_label() -> Func {
     for (off, v) in [(NAT_W, width), (NAT_H, height), (ONE_LINE, one_line)] {
         f.push(Store(w, off, v));
     }
+    // A line that does not fit ends in "...", which Windows only draws in labels of one line. Before the text: that repaints.
+    let (index, lines, single) = (k(&mut f, GWL_STYLE), k(&mut f, LABEL_STYLE), k(&mut f, LABEL_STYLE | SS_ENDELLIPSIS));
+    let style = pick(&mut f, one_line, single, lines);
+    f.push(CallImport(None, USER32, "SetWindowLongPtrW", vec![h, index, style]));
     f.push(CallImport(None, USER32, "SetWindowTextW", vec![h, plain]));
     f.push(Jump(done));
     f.switch_to(other);
@@ -984,6 +993,7 @@ fn rt_ui_file(name: &str, save: bool, threaded: bool) -> Func {
     f.push(Store(ofn, OFN_OWNER, owner));
     f.push(Store(ofn, OFN_FILE, path));
     f.push(Store32(ofn, OFN_MAX_FILE, units));
+    f.push(Store(ofn, OFN_INITIAL_DIR, dir)); // else Windows starts in the folder used last time
     // OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT or OFN_FILEMUSTEXIST
     let flags = k(&mut f, 0x8_080c | if save { 0x2 } else { 0x1000 });
     f.push(Store32(ofn, OFN_FLAGS, flags));
@@ -1112,8 +1122,8 @@ fn one_char(f: &mut FnBuilder, units: V) -> V {
 /// ui_key(win, msg) -> 1 when the message of the loop was a key that is used up here (Tab, Enter on a button or input,
 /// Ctrl+A in a text, and what on_key gets), 0 to go on with it.
 /// on_key: characters come from WM_CHAR, so the keyboard layout, dead keys and AltGr (Ctrl+Alt) are Windows' work; keys
-/// with a name from WM_KEYDOWN. Keys for a text go to it, except the ones of EVERYWHERE and Ctrl with a character it
-/// has no use for. A list and a drop-down also use the keys themselves.
+/// with a name from WM_KEYDOWN. Keys for a text go to it alone, except the ones of EVERYWHERE and everything with Ctrl
+/// but its own C, V, X, A and Z. A list and a drop-down also use the keys themselves, a text the named ones.
 fn ui_key() -> Func {
     let mut f = FnBuilder::new("ui_key", 2);
     let (win, msg) = (f.param(0), f.param(1));
@@ -1181,11 +1191,11 @@ fn ui_key() -> Func {
     ret_when(&mut f, open, Some(zero));
     let cb = load(&mut f, win, ON_KEY);
     let no_cb = is(&mut f, Cond::E, cb, 0);
-    // after a handler: used up, except in a list, which also wants it, unless the window is gone
-    let finish = |f: &mut FnBuilder| {
+    // after a handler: used up, except where the widget `also` wants it, unless the window is gone
+    let finish = |f: &mut FnBuilder, also: V| {
         let closed = load(f, win, CLOSED);
         ret_when(f, closed, Some(one));
-        let used = is(f, Cond::E, lists, 0);
+        let used = is(f, Cond::E, also, 0);
         f.push(Ret(Some(used)));
     };
 
@@ -1215,7 +1225,7 @@ fn ui_key() -> Func {
     });
     let s = one_char(&mut f, units);
     fire(&mut f, cb, &[s]);
-    finish(&mut f);
+    finish(&mut f, lists);
 
     f.switch_to(named);
     let (f10, c29) = (is(&mut f, Cond::E, wp, 0x79), k(&mut f, 29)); // F10 comes as a system key; bit 29: Alt is down
@@ -1225,9 +1235,13 @@ fn ui_key() -> Func {
     let with_alt = bin(&mut f, BinOp::Or, alt, not_f10);
     let system = bin(&mut f, BinOp::And, sys, with_alt);
     ret_when(&mut f, system, Some(zero));
+    let (ctrl, alt) = (key_down(&mut f, 0x11), key_down(&mut f, 0x12)); // VK_CONTROL, VK_MENU
+    let not_alt = bin(&mut f, BinOp::Xor, alt, one);
+    let ctrl = bin(&mut f, BinOp::And, ctrl, not_alt); // both: AltGr
     let enter = is(&mut f, Cond::E, wp, 0x0d);
     let (input, list) = (is(&mut f, Cond::E, kind, INPUT), is(&mut f, Cond::E, kind, LISTBOX));
     let [press, go, open] = [button, input, list].map(|focus| bin(&mut f, BinOp::And, enter, focus));
+    let go = cmp(&mut f, Cond::G, go, ctrl); // Ctrl+Enter is a key for on_key
     let (pressed, not_pressed) = (f.block(), f.block());
     f.push(Branch(press, pressed, not_pressed));
     f.switch_to(pressed);
@@ -1249,9 +1263,6 @@ fn ui_key() -> Func {
         let (app, opened) = (k(f, WM_APP), k(f, OPENED));
         f.push(CallImport(None, USER32, "PostMessageW", vec![top, app, opened, h]));
     });
-    let (ctrl, alt) = (key_down(&mut f, 0x11), key_down(&mut f, 0x12)); // VK_CONTROL, VK_MENU
-    let not_alt = bin(&mut f, BinOp::Xor, alt, one);
-    let ctrl = bin(&mut f, BinOp::And, ctrl, not_alt); // both: AltGr
     let own = one_of(&mut f, wp, &[b'C' as i64, b'V' as i64, b'X' as i64, b'A' as i64, b'Z' as i64]);
     let select_all = is(&mut f, Cond::E, wp, b'A' as i64);
     let select_all = bin(&mut f, BinOp::And, select_all, text);
@@ -1273,11 +1284,15 @@ fn ui_key() -> Func {
     f.push(Load8(i, at, 0));
     let anywhere = is(&mut f, Cond::B, i, EVERYWHERE.len() as i64 + 1);
     let (named, character, go) = (f.block(), f.block(), f.block());
-    let name = f.vreg();
+    let (name, also) = (f.vreg(), f.vreg());
+    f.push(Copy(also, zero));
     f.push(Branch(i, named, character));
     f.switch_to(named);
-    let texts_own = cmp(&mut f, Cond::G, text, anywhere);
+    let exempt = bin(&mut f, BinOp::Or, anywhere, ctrl);
+    let texts_own = cmp(&mut f, Cond::G, text, exempt);
     ret_when(&mut f, texts_own, Some(zero));
+    let moves = cmp(&mut f, Cond::G, text, anywhere); // Ctrl+Left: also to the text
+    f.push(Copy(also, moves));
     let (names, stride) = (data(&mut f, "ui_key_names"), k(&mut f, NAME_STRIDE));
     let i = bin(&mut f, BinOp::Sub, i, one);
     let off = bin(&mut f, BinOp::Mul, i, stride);
@@ -1304,19 +1319,20 @@ fn ui_key() -> Func {
         f.push(Call(None, "rt_dec".into(), vec![base]));
     });
     fire(&mut f, cb, &[name]);
-    finish(&mut f);
+    let also = bin(&mut f, BinOp::Or, also, lists);
+    finish(&mut f, also);
     f.finish()
 }
 
 // ---- circles ----
 
-/// rt_ui_circle / rt_ui_fill_circle(cv, x, y, r, loc): every point at most r from (x, y), nothing for a negative r.
+/// rt_ui_circle / rt_ui_fill_circle(cv, x, y, r, loc): every point at most r from (x, y), nothing for r < 1.
 /// Ellipse draws inside its box, whose right and bottom edges are excluded, like Rectangle's.
 fn rt_ui_circle(name: &str, fill: bool) -> Func {
     let mut f = FnBuilder::new(name, 5);
     let (cv, x, y, r, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
     let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
-    let none = is(&mut f, Cond::L, r, 0);
+    let none = is(&mut f, Cond::L, r, 1);
     ret_when(&mut f, none, None);
     let (left, top) = (bin(&mut f, BinOp::Sub, x, r), bin(&mut f, BinOp::Sub, y, r));
     let (right, bottom) = (bin(&mut f, BinOp::Add, x, r), bin(&mut f, BinOp::Add, y, r));
@@ -1338,7 +1354,7 @@ pub(super) fn add_widgets(m: &mut Module, leak_check: bool, threaded: bool) {
     m.funcs.extend([ui_px(), ui_measure(), ui_add(), ui_layout(leak_check), ui_widget(), ui_set_label(), ui_selection(), ui_command(), ui_mouse_on_selection(), ui_notified(),
         ui_call(), ui_dialog_owner(), ui_mouse(), ui_key(),
         rt_ui_box("rt_ui_row", ROW), rt_ui_box("rt_ui_column", COLUMN),
-        rt_ui_labelled("rt_ui_label", LABEL, "ui_static_class", SS_LEFTNOWORDWRAP | SS_NOPREFIX),
+        rt_ui_labelled("rt_ui_label", LABEL, "ui_static_class", LABEL_STYLE),
         rt_ui_labelled("rt_ui_button", BUTTON, "ui_button_class", WS_TABSTOP), // BS_PUSHBUTTON is 0
         rt_ui_labelled("rt_ui_checkbox", CHECKBOX, "ui_button_class", WS_TABSTOP | BS_AUTOCHECKBOX),
         rt_ui_relabel("rt_ui_label_set_text"), rt_ui_relabel("rt_ui_button_set_text"),
@@ -1378,11 +1394,11 @@ mod tests {
     #[test]
     fn openfilenamew_layout() {
         type O = OPENFILENAMEW;
-        let offs = [offset_of!(O, owner), offset_of!(O, file), offset_of!(O, max_file), offset_of!(O, file_title), offset_of!(O, flags),
+        let offs = [offset_of!(O, owner), offset_of!(O, file), offset_of!(O, max_file), offset_of!(O, initial_dir), offset_of!(O, flags),
             offset_of!(O, def_ext), offset_of!(O, flags_ex)];
-        assert_eq!((size_of::<O>(), offs), (152, [8, 48, 56, 64, 96, 104, 148]));
+        assert_eq!((size_of::<O>(), offs), (152, [8, 48, 56, 80, 96, 104, 148]));
         assert_eq!((OFN_SIZE as usize, offs[0], offs[1]), (size_of::<O>(), OFN_OWNER as usize, OFN_FILE as usize));
-        assert_eq!((offs[2], offs[4]), (OFN_MAX_FILE as usize, OFN_FLAGS as usize));
+        assert_eq!((offs[2], offs[3], offs[4]), (OFN_MAX_FILE as usize, OFN_INITIAL_DIR as usize, OFN_FLAGS as usize));
     }
 
     /// Every key code leads to its own name, a str object that is never freed.
