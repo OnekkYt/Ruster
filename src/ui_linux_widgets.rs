@@ -22,6 +22,7 @@ const GTK_RESPONSE_ACCEPT: i64 = -3;
 const GTK_RESPONSE_YES: i64 = -8;
 const GTK_FILE_CHOOSER_ACTION_OPEN: i64 = 0;
 const GTK_FILE_CHOOSER_ACTION_SAVE: i64 = 1;
+const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: i64 = 600;
 const PANGO_ELLIPSIZE_END: i64 = 3;
 const G_TYPE_STRING: i64 = 16 << 2;
 const G_PRIORITY_DEFAULT_IDLE: i64 = 200;
@@ -278,18 +279,27 @@ fn ui_list_changed_cb() -> Func {
     callback(f, None)
 }
 
-/// rt_ui_list_set_items(w, items, loc): fills a new GtkListStore, then shows it with nothing selected.
-fn rt_ui_list_set_items() -> Func {
-    let (mut f, p) = method("rt_ui_list_set_items", 3);
-    let (w, items) = (p[0], p[1]);
-    let (zero, one, text, append) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, G_TYPE_STRING), k(&mut f, -1));
-    let (tv, n) = (load(&mut f, w, GTK_WIDGET), load(&mut f, items, 16));
-    let store = sysv(&mut f, GTK, "gtk_list_store_new", vec![one, text]);
+/// ui_store(items) -> new GtkListStore with a text in column 0 of each row (GtkComboBoxText wants a second one). The
+/// widgets get a whole new store because they do much work for each change of the one they show.
+fn ui_store() -> Func {
+    let (mut f, p) = func("ui_store", 1);
+    let items = p[0];
+    let (zero, two, text, append) = (k(&mut f, 0), k(&mut f, 2), k(&mut f, G_TYPE_STRING), k(&mut f, -1));
+    let n = load(&mut f, items, 16);
+    let store = sysv(&mut f, GTK, "gtk_list_store_new", vec![two, text, text]);
     count_loop(&mut f, n, 1, |f, i| {
         let a = elem_at(f, items, i);
         let s = load(f, a, 0);
         with_cstr(f, s, |f, c| sysv_void(f, GTK, "gtk_list_store_insert_with_values", vec![store, zero, append, zero, c, append]));
     });
+    end(f, Some(store))
+}
+
+/// rt_ui_list_set_items(w, items, loc): the new rows, with nothing selected.
+fn rt_ui_list_set_items() -> Func {
+    let (mut f, p) = method("rt_ui_list_set_items", 3);
+    let (w, zero, none) = (p[0], k(&mut f, 0), k(&mut f, -1));
+    let (tv, store) = (load(&mut f, w, GTK_WIDGET), call(&mut f, "ui_store", vec![p[1]]));
     quietly(&mut f, |f| {
         sysv_void(f, GTK, "gtk_tree_view_set_model", vec![tv, store]);
         // With a cursor, though unselected, GTK does not select the first row when the list gets the focus.
@@ -300,7 +310,7 @@ fn rt_ui_list_set_items() -> Func {
         sysv_void(f, GTK, "gtk_tree_selection_unselect_all", vec![sel]);
     });
     sysv_void(&mut f, GOBJECT, "g_object_unref", vec![store]);
-    f.push(Store(w, LAST_INDEX, append));
+    f.push(Store(w, LAST_INDEX, none));
     end(f, None)
 }
 
@@ -347,6 +357,14 @@ fn rt_ui_list_select() -> Func {
 fn rt_ui_dropdown() -> Func {
     let (mut f, p) = method("rt_ui_dropdown", 3);
     let gw = sysv(&mut f, GTK, "gtk_combo_box_text_new", vec![]);
+    // Its items in a scrolling list instead of a menu, which needs seconds for thousands of them.
+    let (css, all, prio) = (data(&mut f, "ui_css_list"), k(&mut f, -1), k(&mut f, GTK_STYLE_PROVIDER_PRIORITY_APPLICATION));
+    let provider = sysv(&mut f, GTK, "gtk_css_provider_new", vec![]);
+    let none = k(&mut f, 0);
+    sysv_void(&mut f, GTK, "gtk_css_provider_load_from_data", vec![provider, css, all, none]);
+    let style = sysv(&mut f, GTK, "gtk_widget_get_style_context", vec![gw]);
+    sysv_void(&mut f, GTK, "gtk_style_context_add_provider", vec![style, provider, prio]);
+    sysv_void(&mut f, GOBJECT, "g_object_unref", vec![provider]);
     // Its text may be cut: else the longest item would set the width of the window.
     let (zero, dots, prop) = (k(&mut f, 0), k(&mut f, PANGO_ELLIPSIZE_END), data(&mut f, "ui_prop_ellipsize"));
     let cells = sysv(&mut f, GTK, "gtk_cell_layout_get_cells", vec![gw]);
@@ -361,17 +379,12 @@ fn rt_ui_dropdown() -> Func {
 
 fn rt_ui_drop_set_items() -> Func {
     let (mut f, p) = method("rt_ui_drop_set_items", 3);
-    let (items, zero) = (p[1], k(&mut f, 0));
-    let (gw, n) = (load(&mut f, p[0], GTK_WIDGET), load(&mut f, items, 16));
+    let (gw, store, zero) = (load(&mut f, p[0], GTK_WIDGET), call(&mut f, "ui_store", vec![p[1]]), k(&mut f, 0));
     quietly(&mut f, |f| {
-        sysv_void(f, GTK, "gtk_combo_box_text_remove_all", vec![gw]);
-        count_loop(f, n, 1, |f, i| {
-            let a = elem_at(f, items, i);
-            let s = load(f, a, 0);
-            with_cstr(f, s, |f, c| sysv_void(f, GTK, "gtk_combo_box_text_append_text", vec![gw, c]));
-        });
+        sysv_void(f, GTK, "gtk_combo_box_set_model", vec![gw, store]);
         sysv_void(f, GTK, "gtk_combo_box_set_active", vec![gw, zero]); // nothing when there are no items
     });
+    sysv_void(&mut f, GOBJECT, "g_object_unref", vec![store]);
     end(f, None)
 }
 
@@ -854,7 +867,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_checkbox(), rt_ui_checked(), bool_setter("rt_ui_set_checked", "gtk_toggle_button_set_active"),
         set_handler("rt_ui_check_on_change", HANDLER),
         text_setter("rt_ui_button_set_text", "gtk_button_set_label"), bool_setter("rt_ui_set_enabled", "gtk_widget_set_sensitive"),
-        rt_ui_listbox(), ui_list_index(), ui_list_changed_cb(), rt_ui_list_set_items(), rt_ui_list_selected(), rt_ui_list_select(),
+        rt_ui_listbox(), ui_list_index(), ui_list_changed_cb(), ui_store(), rt_ui_list_set_items(), rt_ui_list_selected(), rt_ui_list_select(),
         set_handler("rt_ui_list_on_select", HANDLER), set_handler("rt_ui_list_on_open", HANDLER2),
         rt_ui_dropdown(), rt_ui_drop_set_items(), rt_ui_drop_selected(), rt_ui_drop_select(),
         set_handler("rt_ui_drop_on_select", HANDLER),
@@ -872,7 +885,7 @@ pub(crate) fn add_widgets(m: &mut Module, threaded: bool) {
     m.rodata.push(("msg_ui_timer".into(), lp(b"timer needs at least 1 ms")));
     for (n, s) in [
         ("ui_dialog_title", &b"Ruster\0"[..]), ("ui_open_title", b"Open\0"), ("ui_save_title", b"Save\0"), ("ui_here", b".\0"),
-        ("ui_fmt_s", b"%s\0"), ("ui_empty", b"\0"), ("ui_prop_text", b"text\0"), ("ui_prop_ellipsize", b"ellipsize\0"),
+        ("ui_fmt_s", b"%s\0"), ("ui_empty", b"\0"), ("ui_css_list", b"* { -GtkComboBox-appears-as-list: 1; }\0"), ("ui_prop_text", b"text\0"), ("ui_prop_ellipsize", b"ellipsize\0"),
         ("ui_prop_one_line", b"truncate-multiline\0"), ("ui_sig_changed", b"changed\0"), ("ui_sig_activate", b"activate\0"),
         ("ui_sig_toggled", b"toggled\0"), ("ui_sig_row_activated", b"row-activated\0"), ("ui_sig_press", b"button-press-event\0"),
         ("ui_sig_motion", b"motion-notify-event\0"), ("ui_sig_key", b"key-press-event\0"),

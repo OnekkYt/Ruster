@@ -28,6 +28,7 @@ their own PC. Read this whole file before changing anything.
 | `src/os_linux.rs`, `src/os_windows.rs` | The `os_*` layer (write/read/exit/alloc/free/open/close/delete/exists/init). Errors are **negative Linux errno numbers on both targets**. |
 | `src/ui_windows.rs` | Win32 UI runtime: window, message loop, EDIT/BUTTON, canvas + GDI, window procedures (Win64-entered IR functions). |
 | `src/ui_linux.rs` | The same over GTK 3 (System V calls and callbacks). |
+| `src/ui_linux_widgets.rs` | Its second part: boxes, labels, inputs, checkboxes, lists, drop-downs, menus, timers, dialogs, mouse and keys. Object layout and box layout are described at the top of `ui_linux.rs`. |
 | `src/x86.rs`, `src/codegen.rs` | Own instruction encoder (every encoding has an objdump-verified byte test) and IR → machine code. |
 | `src/opt.rs` | Per function, before codegen: constant folding, dropping `rt_inc`/`rt_dec` pairs that cancel out, block order, liveness, and a register or stack slot for every vreg. The IR is not SSA and nothing can take a vreg's address; keep it that way. |
 | `src/elf.rs`, `src/pe.rs` | Executable writers. PE image base is **0x400000** (must stay below 4 GiB, see below). `.rsrc` manifest for GUI builds. |
