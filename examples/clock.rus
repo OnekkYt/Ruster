@@ -46,7 +46,7 @@ fn bars(digit: str) -> str:
 
 # Text on a canvas is always small, so the big digits are made of rectangles.
 fn draw_time(cv: ui.Canvas, text: str):
-    let t = max(1, cv.width() / 50)      # how thick a bar is; everything else follows from it
+    let t = max(1, cv.width() / 43)      # how thick a bar is; everything else follows from it
     let w = 6 * t
     var x = (cv.width() - 38 * t) / 2
     let y = (cv.height() - 11 * t) / 2
@@ -106,8 +106,11 @@ fn main():
     win.every(50, fn():
         watch_face.redraw()
         timer_face.redraw()
+    )
+    # Its own `every`, so that the stopwatch goes on while the message is open.
+    win.every(50, fn():
         if timer.running and time_left() == 0:
-            reset(timer)                 # before the message: this function also runs while the message is open
             ui.alert("Time is up!")
+            reset(timer)
     )
     win.run()

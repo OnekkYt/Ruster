@@ -108,7 +108,7 @@ fn status(g: Game) -> str:
 
 fn main():
     var g = new_game(load_best())
-    let win = ui.window("Snake", 520, 440)
+    let win = ui.window("Snake", 520, 420)
     let info = win.label(status(g))
     let cv = win.canvas()
     let show = fn():

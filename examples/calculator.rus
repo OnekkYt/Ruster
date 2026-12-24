@@ -74,19 +74,23 @@ fn shorter(text: str) -> str:
 
 fn main():
     let win = ui.window("Calculator", 320, 420)
-    let history = win.listbox()          # what you calculated; click a line to get it back
+    let paper = win.canvas()             # what you calculated, the newest on top
     let input = win.input()
     let info = win.label("Type or click, then press Enter")
     let done: list[str] = []
+    var last = "0"                       # the last result
 
     let equals = fn():
-        if input.text().trim() == "": return
-        match calculate(input.text()):
+        var text = input.text().trim()
+        if text == "": return
+        if text.slice(0, 1) in "+*/": text = last + text             # "*2" goes on with the last result
+        match calculate(text):
             ok value:
-                done.insert(0, input.text() + " = " + show(value))
-                history.set_items(done)
-                input.set_text(show(value))
-                info.set_text("")
+                last = show(value)
+                done.insert(0, text + " = " + last)
+                paper.redraw()
+                input.set_text("")
+                info.set_text("= " + last)
             err e: info.set_text(e.message)
 
     # What a button or a key does.
@@ -114,8 +118,18 @@ fn main():
                 button.set_enabled(false)
                 button.set_enabled(true)
             )
-    history.on_select(fn():
-        if let i = history.selected(): input.set_text(done[i].split(" = ")[0])
+    let line = 20                        # the height of a line on the paper
+    paper.on_draw(fn():
+        for i in 0..done.len(): paper.text(6, 3 + i * line, done[i])
+        if done.len() == 0:
+            paper.color(150, 150, 150)
+            paper.text(6, 3, "Results stand here. Click one to get it back.")
     )
-    win.on_key(press)                    # keys that are not typed into the input
+    paper.on_click(fn(x: int, y: int):
+        if y / line < done.len(): input.set_text(done[y / line].split(" = ")[0])
+        info.set_text("")
+    )
+    input.on_enter(equals)               # when you type into the input
+    input.on_change(fn(): info.set_text(""))
+    win.on_key(press)                    # when the keyboard is not in the input
     win.run()

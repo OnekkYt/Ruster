@@ -26,8 +26,8 @@ fn folder() -> str:
 fn file_of(note: Note) -> str:
     return folder() + "/note-" + note.number.to_str() + ".txt"
 
-fn title(note: Note) -> str:
-    for line in note.text.split("\n"):
+fn title(text: str) -> str:
+    for line in text.split("\n"):
         if line.trim() != "": return line.trim()
     return "(empty note)"
 
@@ -61,11 +61,12 @@ fn show_list(app: App):
     for note in app.notes:
         if note.text.lower().contains(wanted):
             app.shown.push(note)
-            titles.push(title(note))
+            titles.push(title(note.text))
     app.list.set_items(titles)
     for i in 0..app.shown.len():
         if app.shown[i].number == app.open.number: app.list.select(i)
-    app.status.set_text(app.shown.len().to_str() + " of " + app.notes.len().to_str() + " notes")
+    if wanted == "": app.status.set_text("Notes: " + app.notes.len().to_str())
+    else: app.status.set_text("Found: " + app.shown.len().to_str() + " of " + app.notes.len().to_str())
 
 fn show_note(app: App, note: Note):
     app.open = note
@@ -92,7 +93,7 @@ fn save_open(app: App):
 fn may_leave(app: App) -> bool:
     let text = app.box.text()
     if text == app.open.text: return true
-    if ui.ask("Save the changes in \"" + title(app.open) + "\"?"): return save(app.open, text)
+    if ui.ask("Save the changes in \"" + title(text) + "\"?"): return save(app.open, text)
     return ui.ask("Really throw the changes away?")
 
 fn new_note(app: App):
@@ -102,7 +103,7 @@ fn new_note(app: App):
         show_note(app, add_note(app.notes))
 
 fn delete_note(app: App):
-    if not ui.ask("Delete \"" + title(app.open) + "\"?"): return
+    if not ui.ask("Delete \"" + title(app.box.text()) + "\"?"): return
     let file = file_of(app.open)
     if fs.exists(file):
         match fs.delete(file):
@@ -163,8 +164,11 @@ fn main():
         if key == "Ctrl+N": new_note(app)
     )
     # When run() returns the window is gone, and the text box with it. So keep a copy of its text.
-    win.every(100, fn(): app.typed = app.box.text())
+    win.every(100, fn():
+        app.typed = app.box.text()
+        if app.typed != app.open.text: app.status.set_text("Changed, not saved yet")
+    )
     win.run()
 
     if app.typed != app.open.text:
-        if ui.ask("Save the changes in \"" + title(app.open) + "\"?"): save(app.open, app.typed)
+        if ui.ask("Save the changes in \"" + title(app.typed) + "\"?"): save(app.open, app.typed)
