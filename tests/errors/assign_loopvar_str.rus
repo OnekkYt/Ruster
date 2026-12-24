@@ -1,0 +1,4 @@
+# error: :4:9: error: cannot assign to 'c'
+fn main():
+    for c in "ab":
+        c = "x"

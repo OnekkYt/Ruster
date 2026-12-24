@@ -817,6 +817,7 @@ impl<'a> C<'a> {
             }
             StmtKind::ForIn { var, iter, body } => match self.expr(iter, None)? {
                 Type::List(e) | Type::Map(e, _) => self.loop_body(var, *e, body, s.line, s.col)?,
+                Type::Str => self.loop_body(var, Type::Str, body, s.line, s.col)?, // one character at a time
                 t => return err(iter.line, iter.col, format!("cannot iterate over {}", self.show(&t))),
             },
             StmtKind::ForRange { var, start, end, body } => {

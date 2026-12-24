@@ -1,0 +1,112 @@
+# `for c in text:` gives one-character strings
+fn show(s: str) -> int:
+    var n = 0
+    var line = "["
+    for c in s:
+        n += 1
+        line += c + "|"
+    print(line + "]")
+    return n
+
+# the length of each step, for text that is not valid UTF-8 and cannot be printed
+fn steps(s: str) -> str:
+    var out = ""
+    for c in s:
+        out += c.len().to_str()
+    return out
+
+fn find_b(s: str) -> str:
+    for c in s:
+        if c == "b":
+            return "found " + c
+    return "no b"
+
+fn check(s: str) -> str!:
+    for c in s:
+        if c == "!":
+            return error("bad " + c)
+        if let n = c.to_int():
+            print(n)
+    return "fine"
+
+struct Doc:
+    text: str
+
+fn main():
+    print(show("abc"))
+    print(show("żółw"))
+    print(show("a€😀\n"))
+    print(show(""))
+    print(show("x"))
+    print(steps("aż€😀z"))
+    # the text and its variable may change in the loop
+    var t = "a" + "bc"
+    for c in t:
+        t = c + t
+    print(t)
+    let d = Doc(text: "p" + "q")
+    for c in d.text:
+        d.text = d.text + c + c
+    print(d.text)
+    # break, continue, return, nesting
+    for c in "a-b-c.d":
+        if c == "-":
+            continue
+        if c == ".":
+            break
+        print(c)
+    print(find_b("aabb"))
+    print(find_b("ż"))
+    for a in "ab":
+        for b in "żó":
+            print(a + b)
+    for r in ["12", "3!4"]:
+        match check(r):
+            ok v: print(v)
+            err e: print(e.message)
+    # each closure keeps its own character
+    var fs: list[fn() -> str] = []
+    for c in "kló":
+        fs.push(fn() -> str: return c)
+    for f in fs:
+        print(f())
+    var m = {"a": 0}
+    for c in "abcab":
+        if not m.contains(c):
+            m[c] = 0
+        m[c] += 1
+    for k in m:
+        print(k + m[k].to_str())
+    # the loop variable is a normal string: kept in a list, matched
+    var vowels = 0
+    for c in "education":
+        match c:
+            "a": vowels += 1
+            "e": vowels += 1
+            "i": vowels += 1
+            "o": vowels += 1
+            "u": vowels += 1
+            _:
+                if vowels > 100: print("no")
+    print(vowels)
+    # bytes that are not part of a valid character come one at a time
+    let z = "ż"
+    let e = "€"
+    let g = "😀"
+    print(steps(z.slice(0, 1)))
+    print(steps(z.slice(1, 2)))
+    print(steps(z.slice(1, 2) + z))
+    print(steps(e.slice(0, 2)))
+    print(steps(e.slice(0, 2) + "ab"))
+    print(steps(e.slice(0, 2) + z))
+    print(steps(e.slice(1, 3) + "a"))
+    print(steps("a" + g.slice(0, 3)))
+    print(steps(g.slice(0, 3) + g))
+    print(steps(g.slice(0, 1) + g.slice(0, 1)))
+    # overlong, surrogate and too large forms: E0 82 AC, ED A0 80, F4 9F 98 80, F0 82 82 AC
+    print(steps("࠰".slice(0, 1) + e.slice(1, 3)))
+    print(steps("퀀".slice(0, 1) + "à".slice(1, 2) + "퀀".slice(2, 3)))
+    print(steps("􀀀".slice(0, 1) + g.slice(1, 4)))
+    print(steps(g.slice(0, 1) + e.slice(1, 2) + e.slice(1, 3)))
+    # and the first and last valid ones of each length
+    print(steps("߿ࠀ퟿￿𐀀􏿿"))

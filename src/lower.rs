@@ -1,7 +1,7 @@
 //! Typed AST -> IR. One IR function per user fn (`u_<name>`), one `Cx` per function being lowered.
 use crate::ast::{BinOp as B, Expr, ExprKind, Pattern, Program, Stmt, StmtKind, TypeExpr, UnOp, WrapKind};
 use crate::ir::{BinOp, BlockId, FCond, FOp, FnBuilder, Func, Inst::*, Module, V};
-use crate::runtime::{call, count_loop, elem_at, k, load, lp};
+use crate::runtime::{bin, call, cmp, count_loop, elem_at, k, load, lp};
 use crate::codegen::Target;
 use crate::types::Type;
 use crate::x86::Cond;
@@ -529,6 +529,62 @@ fn copy_fn(prog: &Program, out: &mut Out, t: &Type) -> String {
     name
 }
 
+const CHAR_END: &str = "str#char_end";
+
+/// `str#char_end(s, i)` -> index after the UTF-8 character that starts at byte `i` of `s`; `i + 1` for a byte that
+/// starts no valid character. Made only for programs that loop over a string, so others stay as they were.
+fn char_end() -> Func {
+    let mut f = FnBuilder::new(CHAR_END, 2);
+    let (s, i) = (f.param(0), f.param(1));
+    let (one, p) = (f.block(), bin(&mut f, BinOp::Add, s, i));
+    let go_on = |f: &mut FnBuilder, bad: V| { // to the block `one` if `bad`
+        let ok = f.block();
+        f.push(Branch(bad, one, ok));
+        f.switch_to(ok);
+    };
+    let (step, lead) = (k(&mut f, 1), f.vreg());
+    let next = bin(&mut f, BinOp::Add, i, step);
+    f.push(Load8(lead, p, 24));
+    // 0xC2.. leads 2 bytes, 0xE0.. 3 and 0xF0..=0xF4 4
+    let end = f.vreg();
+    f.push(Copy(end, next));
+    for from in [0xC2, 0xE0, 0xF0] {
+        let from = k(&mut f, from);
+        let more = cmp(&mut f, Cond::Ge, lead, from);
+        f.push(Bin(BinOp::Add, end, end, more));
+    }
+    let single = cmp(&mut f, Cond::E, end, next);
+    go_on(&mut f, single);
+    let (max, len) = (k(&mut f, 0xF4), load(&mut f, s, 16));
+    let (c1, c2) = (cmp(&mut f, Cond::G, lead, max), cmp(&mut f, Cond::G, end, len));
+    let bad = bin(&mut f, BinOp::Or, c1, c2);
+    go_on(&mut f, bad);
+    // too long, surrogate and too large forms, by the first two bytes
+    let (second, eight) = (f.vreg(), k(&mut f, 8));
+    f.push(Load8(second, p, 25));
+    let high = bin(&mut f, BinOp::Shl, lead, eight);
+    let two = bin(&mut f, BinOp::Or, high, second);
+    for (lo, hi) in [(0xE080, 0xE09F), (0xEDA0, 0xEDBF), (0xF080, 0xF08F), (0xF490, 0xF4BF)] {
+        let (lo, hi) = (k(&mut f, lo), k(&mut f, hi));
+        let (c1, c2) = (cmp(&mut f, Cond::Ge, two, lo), cmp(&mut f, Cond::Le, two, hi));
+        let bad = bin(&mut f, BinOp::And, c1, c2);
+        go_on(&mut f, bad);
+    }
+    // the other bytes are 10xxxxxx
+    let n = bin(&mut f, BinOp::Sub, end, next);
+    count_loop(&mut f, n, 1, |f, j| {
+        let (q, b, mask, cont) = (bin(f, BinOp::Add, p, j), f.vreg(), k(f, 0xC0), k(f, 0x80));
+        f.push(Load8(b, q, 25));
+        let top = bin(f, BinOp::And, b, mask);
+        let bad = cmp(f, Cond::Ne, top, cont);
+        go_on(f, bad);
+    });
+    f.push(Ret(Some(end)));
+    f.switch_to(one);
+    f.push(Ret(Some(next)));
+    f.finish()
+}
+
 fn struct_index(e: &Expr) -> usize {
     match ty(e) { Type::Struct(i) => i, t => unreachable!("struct expected, found {t:?}") }
 }
@@ -898,13 +954,15 @@ impl<'a> Cx<'a> {
                 self.goto(done);
             }
             StmtKind::ForIn { var, iter, body } => {
-                let (et, l) = match ty(iter) { // evaluated once; the hidden scope owns the list for the whole loop
+                let text = ty(iter) == Type::Str;
+                let (et, l) = match ty(iter) { // evaluated once; the hidden scope owns the list or string for the whole loop
                     Type::List(et) => (*et, self.val(iter)),
                     Type::Map(kt, _) => {
                         let m = self.val(iter);
                         (*kt, self.call_rt("rt_map_keys", vec![m])) // a snapshot: the body may change the map
                     }
-                    t => unreachable!("checker allows for-in only over lists and maps, found {t:?}"),
+                    Type::Str => (Type::Str, self.val(iter)),
+                    t => unreachable!("checker allows for-in only over lists, maps and strings, found {t:?}"),
                 };
                 let elem_ref = et.is_ref();
                 self.scopes.push(Scope { owned: vec![l], ..Scope::default() });
@@ -912,13 +970,20 @@ impl<'a> Cx<'a> {
                 let (head, bod, step, done) = (self.f.block(), self.f.block(), self.f.block(), self.f.block());
                 self.push(Jump(head));
                 self.goto(head);
-                let n = self.call("rt_list_len", vec![l]); // re-read: the body may shrink the list
+                let n = self.call(if text { "rt_str_len" } else { "rt_list_len" }, vec![l]); // re-read: the body may shrink the list
                 let c = self.cmp(Cond::L, i, n);
                 self.push(Branch(c, bod, done));
                 self.goto(bod);
                 let line = self.loc(s.line);
-                let x = self.call("rt_list_get", vec![l, i, line]);
-                if elem_ref { self.inc(x); }
+                let (x, next) = if text {
+                    if !self.out.funcs.iter().any(|f| f.name == CHAR_END) { self.out.funcs.push(char_end()); }
+                    let e = self.call(CHAR_END, vec![l, i]);
+                    (self.call("rt_str_slice", vec![l, i, e, line]), Some(e))
+                } else {
+                    let x = self.call("rt_list_get", vec![l, i, line]);
+                    if elem_ref { self.inc(x); }
+                    (x, None)
+                };
                 self.scopes.push(Scope::default());
                 self.declare(var, x, et); // a fresh binding per iteration (a fresh box if captured)
                 self.loops.push((step, done, self.scopes.len() - 1)); // break/continue also release x
@@ -928,8 +993,12 @@ impl<'a> Cx<'a> {
                 self.scopes.pop();
                 self.push(Jump(step));
                 self.goto(step);
-                let one = self.konst(1);
-                self.push(Bin(BinOp::Add, i, i, one)); // i < len, cannot overflow
+                if let Some(e) = next {
+                    self.push(Copy(i, e));
+                } else {
+                    let one = self.konst(1);
+                    self.push(Bin(BinOp::Add, i, i, one)); // i < len, cannot overflow
+                }
                 self.push(Jump(head));
                 self.goto(done);
                 self.release_scopes(self.scopes.len() - 1);

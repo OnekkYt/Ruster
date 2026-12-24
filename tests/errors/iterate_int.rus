@@ -1,0 +1,4 @@
+# error: :3:14: error: cannot iterate over int
+fn main():
+    for c in 5:
+        print(c)
