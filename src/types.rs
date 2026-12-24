@@ -397,7 +397,13 @@ fn decls<'a>(c: &mut C<'a>, prog: &'a Program, done: &mut usize) -> R<()> {
     }
     c.file = 0;
     match prog.fns.iter().find(|f| f.name == "main") {
-        None => return err(1, 1, "missing fn main"),
+        None => {
+            // Only suggested: which function starts the program is not for the compiler to guess.
+            let mut near = prog.fns.iter().filter(|f| f.file == 0 && f.params.is_empty() && f.ret.is_none())
+                .map(|f| (&f.name, autofix::best_match(&f.name, &["main"], &[]))).filter(|(_, m)| *m != Match::None);
+            let hint = match (near.next(), near.next()) { (Some((n, m)), None) => autofix::suggest_instead(&m, n), _ => String::new() };
+            return err(1, 1, format!("missing fn main{hint}"));
+        }
         Some(f) if !f.params.is_empty() || f.ret.is_some() => {
             return err(f.line, f.col, "main must take no parameters and return nothing")
         }
@@ -539,6 +545,7 @@ impl<'a> C<'a> {
         // Only the part after `m.` can be wrong: the parser knows the module.
         let m = match autofix::best_match(&word[q.len()..], &shown, &aliases) {
             Match::Fix(n) => Match::Fix(format!("{q}{n}")),
+            Match::Suggest(n) => Match::Suggest(format!("{q}{n}")),
             Match::Tie(v) => Match::Tie(v.iter().map(|n| format!("{q}{n}")).collect()),
             m => m,
         };
@@ -576,7 +583,8 @@ impl<'a> C<'a> {
     /// The functions `word` could mean whose signature `ok` accepts, except those hidden by a variable.
     fn fn_pool(&self, word: &str, ok: impl Fn(&(Vec<Type>, Type)) -> bool) -> Pool {
         let mut p = self.declared(word, self.fns.iter().filter(|(_, s)| ok(s)).map(|(n, _)| *n));
-        p.retain(|(w, _)| word.contains('.') || self.lookup(w).is_none());
+        // Nobody means `main`: `min()` would start the program again.
+        p.retain(|(w, _)| w != "main" && (word.contains('.') || self.lookup(w).is_none()));
         p
     }
 
@@ -806,8 +814,11 @@ impl<'a> C<'a> {
                         Some((_, false, true)) => return err(s.line, s.col, format!("cannot assign to let variable '{}'", n)),
                         Some((_, false, false)) => return err(s.line, s.col, format!("cannot assign to '{}'", n)),
                         None => {
-                            let (pool, at) = (self.locals(|_, mutable| mutable), (target.line, target.col, Place::Here));
-                            return self.unknown(addr(n), n, pool, &[], at, format!("unknown name '{}'", n));
+                            let (pool, at) = (self.locals(|_, _| true), (target.line, target.col, Place::Here));
+                            let r = self.unknown(addr(n), n, pool, &[], at, format!("unknown name '{}'", n));
+                            // Plain `=` may be a declaration without `let`, and a fix would overwrite another variable.
+                            if op.is_none() { *self.edit.borrow_mut() = None; }
+                            return r;
                         }
                         _ => {}
                     }

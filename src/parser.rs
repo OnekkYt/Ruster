@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::autofix::{best_match, distance, suggest_suffix, tie_error, Fix, Match, Place, GENERIC_TYPE_ALIASES, KW_ALIASES};
+use crate::autofix::{best_match, distance, suggest_instead, suggest_suffix, tie_error, Fix, Match, Place, GENERIC_TYPE_ALIASES, KW_ALIASES};
 use crate::error::{err, CompileError};
 use crate::lexer::{Tok, Token, KEYWORDS};
 use std::cell::RefCell;
@@ -32,7 +32,7 @@ struct P<'a> {
     /// How many levels enclose the current token, and the height of what the innermost one holds so far.
     depth: usize,
     height: usize,
-    /// Without autofix: the first word that parses as a name but looks like a keyword typo.
+    /// The first word that parses as a name but looks like a keyword typo, and was not fixed.
     hint: Option<CompileError>,
 }
 
@@ -81,10 +81,12 @@ pub fn fix_starters(tokens: &mut [Token]) -> Vec<Fix> {
 }
 
 /// Parse one file; `module_enums` are the qualified enum names (`m.Shape`) of the modules it uses.
-/// With `autofix`, typos of keywords are replaced in `tokens`; the fixes made are returned on errors too.
-pub fn parse(tokens: &mut [Token], module_enums: &[String], autofix: bool) -> (R<Program>, Vec<Fix>) {
+/// With `autofix`, typos of keywords are replaced in `tokens`; the fixes made are returned on errors too. The last
+/// part is a better text for the checker's error about a word that parses as a name but looks like a keyword.
+pub fn parse(tokens: &mut [Token], module_enums: &[String], autofix: bool) -> (R<Program>, Vec<Fix>, Option<CompileError>) {
     let mut p = P::new(tokens, module_enums, autofix);
-    (p.program(), p.into_fixes())
+    let (r, hint) = (p.program(), p.hint.take());
+    (r, p.into_fixes(), hint)
 }
 
 /// Functions the checker provides.
@@ -120,16 +122,17 @@ impl<'a> P<'a> {
                 }
                 match self.repair(s) {
                     None => return Err(e),
-                    Some((_, m)) if !self.autofix => return err(e.line, e.col, e.msg + &suggest_suffix(&m)),
-                    Some((w, Match::Fix(to))) => self.set(w, &to),
-                    Some((w, m)) => return self.tie(w, &m),
+                    Some((w, Match::Fix(to))) if self.autofix => self.set(w, &to),
+                    Some((w, m @ Match::Tie(_))) if self.autofix => return self.tie(w, &m),
+                    Some((w, m)) => {
+                        let here = (self.t[w].line, self.t[w].col) == (e.line, e.col);
+                        let hint = if here { suggest_suffix(&m) } else { suggest_instead(&m, self.word(w).unwrap()) };
+                        return err(e.line, e.col, e.msg + &hint);
+                    }
                 }
             }
         }
-        match self.hint.take() {
-            Some(e) => Err(e),
-            None => Ok(prog),
-        }
+        Ok(prog)
     }
 
     /// Parse the declaration at token `s`, again after each word replaced on the way.
@@ -304,7 +307,7 @@ impl<'a> P<'a> {
                 }
             }
         }
-        tries.retain(|(w, to)| matches!(best_match(self.word(*w).unwrap(), &[to], &aliases), Match::Fix(_)));
+        tries.retain(|(w, to)| matches!(best_match(self.word(*w).unwrap(), &[to], &aliases), Match::Fix(_) | Match::Suggest(_)));
         let (mut far, mut good) = (0, vec![]);
         for (w, to) in tries {
             self.set(w, &to);
@@ -331,13 +334,14 @@ impl<'a> P<'a> {
     /// The undeclared name at token `w` parses, but only a keyword of `kws` makes sense: `braek` alone, `nto (x)`.
     /// `what` is what the checker would call it. Declared names win if they are as close.
     fn keyword_typo(&mut self, w: usize, kws: &[&str], what: &str) -> R<()> {
+        if !self.autofix && self.hint.is_some() { return Ok(()) } // the checker stops there
         let Some(word) = self.word(w).filter(|n| !self.known(n)).map(str::to_string) else { return Ok(()) };
         let mut names = kws.to_vec();
         names.extend(self.binds.iter().chain(&self.decls).map(String::as_str).chain(BUILTINS.iter().copied()));
         let aliases: Vec<_> = KW_ALIASES.iter().copied().filter(|(a, _)| *a == word).collect();
         let m = best_match(&word, &names, &aliases);
         let hit = match &m {
-            Match::Fix(k) => {
+            Match::Fix(k) | Match::Suggest(k) => {
                 // `rerun(5)`, without a space, is a call unless it is all but certain.
                 let tight = self.op_at(w + 1, &["("]) && self.t[w + 1].col as usize == self.t[w].col as usize + word.len();
                 kws.contains(&k.as_str()) && (!tight || !aliases.is_empty() || word.len() > 4 && distance(&word, k) == 1)
@@ -350,7 +354,7 @@ impl<'a> P<'a> {
         }
         let (l, c) = (self.t[w].line, self.t[w].col);
         let e = CompileError { line: l, col: c, msg: format!("unknown {what} '{word}'{}", suggest_suffix(&m)) };
-        if !self.autofix {
+        if !self.autofix || matches!(m, Match::Suggest(_)) {
             self.hint.get_or_insert(e);
             return Ok(());
         }
