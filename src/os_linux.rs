@@ -6,7 +6,8 @@ use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::{alloc_or_oom, bin, call, cmp, data, k, load, rt_slot, TLS_IS_MAIN, TLS_PAGE, TLS_SELF, TLS_SIGALT};
 use crate::x86::Cond;
 
-const STATIC_STACK_SIZE: i64 = 2 * 1024 * 1024 + 4096;
+/// A worker's stack: 8 MiB, like main's default limit, plus the guard page.
+const STATIC_STACK_SIZE: i64 = 8 * 1024 * 1024 + 4096;
 const ALT_STACK_SIZE: i64 = 65536;
 const CLONE_FLAGS: i64 = 0x0039_0f00;
 
@@ -80,8 +81,11 @@ fn os_exists() -> Func {
 
 /// Handler for SIGSEGV/SIGBUS (runs on the alternate stack): `panic: stack overflow`, exit 101.
 /// shortcut: every SIGSEGV is reported as stack overflow; distinguish via si_addr vs stack bounds if compiler bugs start hiding behind it.
-fn overflow_handler(gui: bool) -> Func {
+fn overflow_handler(gui: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("os_overflow_handler", 0);
+    if threaded {
+        f.push(Call(None, "rt_panic_enter".into(), vec![]));
+    }
     let (fd, p, c) = (k(&mut f, 2), data(&mut f, "msg_stack_overflow"), k(&mut f, 101));
     f.push(Call(None, "rt_write".into(), vec![fd, p]));
     if gui {
@@ -519,12 +523,14 @@ pub fn add_os_linux(m: &mut Module, gui: bool, threaded: bool) {
         wrap("os_close", 1, 3, &[]),
         os_exists(),
         os_init(gui, threaded),
-        overflow_handler(gui),
+        overflow_handler(gui, threaded),
         sigreturn_stub(),
     ]);
     if threaded {
         m.funcs.extend([
             os_exit_now(),
+            wrap("os_thread_id", 0, 186, &[]),
+            wrap("os_sleep_forever", 0, 34, &[]), // pause(); returns after a signal, so the caller loops
             os_tls_get(gui),
             os_mutex_lock(),
             os_mutex_unlock(),

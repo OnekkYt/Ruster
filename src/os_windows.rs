@@ -369,7 +369,7 @@ fn os_exists() -> Func {
 /// (0xC00000FD) or access violation (0xC0000005) -> `panic: stack overflow`, exit code 101; anything else is
 /// passed on (EXCEPTION_CONTINUE_SEARCH = 0).
 /// shortcut: every access violation is reported as stack overflow, as on Linux; tell them apart if compiler bugs start hiding behind it.
-fn overflow_handler() -> Func {
+fn overflow_handler(threaded: bool) -> Func {
     let mut f = FnBuilder::new("os_overflow_handler", 1);
     let ptrs = f.param(0);
     let rec = load(&mut f, ptrs, 0); // ExceptionPointers->ExceptionRecord
@@ -384,6 +384,9 @@ fn overflow_handler() -> Func {
     }
     f.push(Jump(pass));
     f.switch_to(fatal);
+    if threaded {
+        f.push(Call(None, "rt_panic_enter".into(), vec![]));
+    }
     let (fd, msg, me, c) = (k(&mut f, 2), data(&mut f, "msg_stack_overflow"), k(&mut f, -1), k(&mut f, 101));
     f.push(Call(None, "rt_write".into(), vec![fd, msg]));
     // TerminateProcess(GetCurrentProcess(), 101): unlike ExitProcess it runs no DLL detach code on the exhausted stack
@@ -585,6 +588,22 @@ fn os_exit_now() -> Func {
     f.finish()
 }
 
+fn os_thread_id() -> Func {
+    let mut f = FnBuilder::new("os_thread_id", 0);
+    let raw = imp(&mut f, "GetCurrentThreadId", vec![]);
+    let id = dword(&mut f, raw);
+    f.push(Ret(Some(id)));
+    f.finish()
+}
+
+fn os_sleep_forever() -> Func {
+    let mut f = FnBuilder::new("os_sleep_forever", 0);
+    let inf = k(&mut f, 0xffff_ffff);
+    f.push(CallImport(None, K32, "Sleep", vec![inf]));
+    f.push(Ret(None));
+    f.finish()
+}
+
 fn os_tls_get() -> Func {
     let mut f = FnBuilder::new("os_tls_get", 0);
     let ka = data(&mut f, "os_tls_key");
@@ -692,7 +711,7 @@ pub fn add_os_windows(m: &mut Module, threaded: bool) {
         os_close(),
         os_exists(),
         os_init(threaded),
-        overflow_handler(),
+        overflow_handler(threaded),
         os_win_error(),
         os_win_handle(),
         rt_utf8_to_utf16(),
@@ -701,6 +720,8 @@ pub fn add_os_windows(m: &mut Module, threaded: bool) {
     if threaded {
         m.funcs.extend([
             os_exit_now(),
+            os_thread_id(),
+            os_sleep_forever(),
             os_tls_get(),
             win_lock("os_mutex_lock", "AcquireSRWLockExclusive"),
             win_lock("os_mutex_unlock", "ReleaseSRWLockExclusive"),

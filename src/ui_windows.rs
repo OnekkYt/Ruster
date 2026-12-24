@@ -1567,4 +1567,19 @@ mod tests {
             assert_eq!(m.rodata.iter().any(|(n, _)| n.starts_with("msg_ui_")), gui, "console rodata unchanged");
         }
     }
+
+    /// Threads that fail together take turns through rt_panic_enter, which the owner may enter twice: ui_panic_box
+    /// allocates, so rt_panic can end in rt_oom. Programs without threads have none of it.
+    #[test]
+    fn failing_threads_enter_the_panic_once() {
+        for threaded in [false, true] {
+            let mut m = Module { funcs: vec![], rodata: vec![], rodata_funcs: vec![], data: vec![] };
+            crate::runtime::add_runtime(&mut m, true, Target::Windows, true, threaded);
+            for f in ["rt_panic", "rt_oom", "os_overflow_handler"] {
+                assert_eq!(calls(&m, f, "rt_panic_enter"), threaded, "{f}");
+                assert!(!calls(&m, f, "os_mutex_lock"), "{f}");
+            }
+            assert_eq!(m.funcs.iter().any(|f| f.name == "rt_panic_enter"), threaded);
+        }
+    }
 }

@@ -200,6 +200,26 @@ fn rt_print_bool(threaded: bool) -> Func {
     f.finish()
 }
 
+/// rt_panic_enter(): the first failing thread takes `panic_lock` (its thread id, one atomic word) and keeps it until
+/// the process ends, so exactly one thread reports; the others sleep. The owner may enter again: its panic can run
+/// out of memory (the Windows message box allocates) or of stack.
+fn rt_panic_enter() -> Func {
+    let mut f = FnBuilder::new("rt_panic_enter", 0);
+    let (lk, zero, me, old) = (data(&mut f, "panic_lock"), k(&mut f, 0), call(&mut f, "os_thread_id", vec![]), f.vreg());
+    f.push(AtomicCas32(old, lk, zero, me));
+    let (taken, other, mine) = (f.block(), f.block(), f.block());
+    f.push(Branch(old, taken, mine));
+    f.switch_to(taken);
+    let again = cmp(&mut f, Cond::E, old, me);
+    f.push(Branch(again, mine, other));
+    f.switch_to(other);
+    f.push(Call(None, "os_sleep_forever".into(), vec![]));
+    f.push(Jump(other));
+    f.switch_to(mine);
+    f.push(Ret(None));
+    f.finish()
+}
+
 /// rt_panic(msg, loc): `panic at <file>:<line>: <msg>\n` on stderr, exit 101. `loc` is
 /// `(file index << 32) | line`; rodata `file_names` holds the length-prefixed names back to back.
 /// `gui`: also show it in a message box, as GUI programs have no console.
@@ -207,8 +227,7 @@ fn rt_panic(gui: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_panic", 2);
     let (msg, loc) = (f.param(0), f.param(1));
     if threaded {
-        let lk = data(&mut f, "panic_lock");
-        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+        f.push(Call(None, "rt_panic_enter".into(), vec![]));
     }
     let (fd, zero) = (k(&mut f, 2), k(&mut f, 0));
     let write = |f: &mut FnBuilder, p: V| f.push(Call(None, "rt_write".into(), vec![fd, p]));
@@ -297,8 +316,7 @@ pub(crate) fn alloc_or_oom(f: &mut FnBuilder, len: V) -> V {
 fn rt_oom(gui: bool, threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_oom", 0);
     if threaded {
-        let lk = data(&mut f, "panic_lock");
-        f.push(Call(None, "os_mutex_lock".into(), vec![lk]));
+        f.push(Call(None, "rt_panic_enter".into(), vec![]));
     }
     let (fd, p) = (k(&mut f, 2), data(&mut f, "msg_oom"));
     f.push(Call(None, "rt_write".into(), vec![fd, p]));
@@ -786,8 +804,9 @@ fn rt_copy_push() -> Func {
 
 /// rt_copy_finish(ctx): drain the copy worklist iteratively, resolve recorded weak fields, and free `ctx`.
 /// For targets inside `vis`, weak fields re-point to the target's copy; for targets outside `vis`, local
-/// `copy` (`cross_thread == 0`) keeps the original target while cross-thread copy leaves the field `0` (`none`).
-fn rt_copy_finish() -> Func {
+/// `copy` (`cross_thread == 0`) keeps the original target while cross-thread copy leaves the field `0` (`none`),
+/// except for immortal targets, which every thread may share.
+fn rt_copy_finish(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_copy_finish", 1);
     let ctx = f.param(0);
     let (vis, work, weaks, cross) = (load(&mut f, ctx, 0), load(&mut f, ctx, 8), load(&mut f, ctx, 16), load(&mut f, ctx, 24));
@@ -822,7 +841,16 @@ fn rt_copy_finish() -> Func {
         f.push(Call(None, "rt_weak_set".into(), vec![o, off, c]));
         f.push(Jump(next));
         f.switch_to(miss);
-        f.push(Branch(cross, next, local));
+        if threaded {
+            let sent = f.block();
+            f.push(Branch(cross, sent, local));
+            f.switch_to(sent);
+            let (rc, neg1) = (load(f, t, 0), k(f, -1));
+            let imm = cmp(f, Cond::E, rc, neg1);
+            f.push(Branch(imm, local, next));
+        } else {
+            f.push(Branch(cross, next, local));
+        }
         f.switch_to(local);
         f.push(Call(None, "rt_weak_set".into(), vec![o, off, t]));
         f.push(Jump(next));
@@ -1953,7 +1981,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
         rt_print_int(threaded), rt_print_bool(threaded), rt_panic(win_gui, threaded),
         rt_mem_alloc(leak_check, threaded), rt_mem_free(leak_check, threaded), rt_alloc(), rt_inc(threaded), rt_dec(threaded),
         rt_weak_set(), rt_weak_dec(), rt_weak_get(),
-        rt_copy_begin(), rt_copy_push(), rt_copy_finish(), rt_copy_str(), rt_copy(), rt_send_copy(),
+        rt_copy_begin(), rt_copy_push(), rt_copy_finish(threaded), rt_copy_str(), rt_copy(), rt_send_copy(),
         rt_memcpy(), rt_str_concat(), rt_str_eq(), rt_str_len(), rt_int_to_str(threaded), rt_print_str(threaded),
         rt_list_new(), rt_list_drop_plain(), rt_list_drop_refs(), rt_list_get(), rt_list_set(), rt_list_push(),
         rt_list_pop(), rt_list_len(), rt_drop_payload(), drop_slot16("rt_error_drop"), drop_slot16("rt_box_drop_ref"),
@@ -1961,7 +1989,7 @@ pub fn add_runtime(m: &mut Module, leak_check: bool, target: Target, gui: bool, 
         rt_put_digits(), rt_put_zeros(), rt_float_to_str(threaded), rt_print_float(),
     ]);
     if threaded {
-        m.funcs.extend([rt_tls_acquire(), rt_thread_inc_active(), rt_thread_finish(), rt_threads_wait_all()]);
+        m.funcs.extend([rt_panic_enter(), rt_tls_acquire(), rt_thread_inc_active(), rt_thread_finish(), rt_threads_wait_all()]);
         crate::thread::add_thread_runtime(m);
     }
     crate::map::add_map_runtime(m);

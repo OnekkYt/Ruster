@@ -2544,3 +2544,159 @@ fn main():
     assert_eq!(err, "");
     assert_eq!(out, "empty\n60\n61\nhi thread\ntop\n");
 }
+
+/// One thread allocates, another frees: the freed blocks must find their way back, so 60-120 MB of messages fit in a
+/// 40 MB address space (of which 8 MB is the worker's stack).
+#[test]
+fn thread_memory_goes_back_to_the_allocating_thread() {
+    let head = "fn big() -> str:\n    var s = \"\"\n    for i in 0..390:\n        s = s + \"0123456789\"\n    return s\n\n";
+    for (tag, body, want) in [
+        (
+            "main_allocates",
+            r#"fn main():
+    let ch: channel[str] = channel()
+    let ack: channel[int] = channel()
+    let t = spawn(fn():
+        while true:
+            match ch.recv():
+                some s: ack.send(s.len())
+                none: break
+    )
+    let s = big()
+    var total = 0
+    for i in 0..30000:
+        ch.send(s)
+        total += ack.recv().unwrap()
+    ch.close()
+    t.join()
+    print(total)
+"#,
+            "117000000\n",
+        ),
+        (
+            "worker_allocates",
+            r#"fn main():
+    let jobs: channel[int] = channel()
+    let res: channel[str] = channel()
+    let t = spawn(fn():
+        let s = big()
+        while true:
+            match jobs.recv():
+                some j: res.send(s)
+                none: break
+    )
+    var total = 0
+    for i in 0..30000:
+        jobs.send(i)
+        total += res.recv().unwrap().len()
+    jobs.close()
+    t.join()
+    print(total)
+"#,
+            "117000000\n",
+        ),
+        (
+            "spawn_captures",
+            r#"fn main():
+    let s = big()
+    let ch: channel[int] = channel()
+    var total = 0
+    for i in 0..15000:
+        let t = spawn(fn():
+            ch.send(s.len())
+        )
+        t.join()
+        total += ch.recv().unwrap()
+    print(total)
+"#,
+            "58500000\n",
+        ),
+    ] {
+        let dir = temp_project(tag, &[("main.rus", &format!("{head}{body}"))]);
+        let bin = dir.join("main.bin");
+        let b = ruster(&["build", dir.join("main.rus").to_str().unwrap(), "-o", bin.to_str().unwrap(), "--leak-check"]);
+        assert_eq!(b.status.code(), Some(0), "{tag}: {}", String::from_utf8_lossy(&b.stderr));
+        let r = Command::new("sh").args(["-c", "ulimit -v 40960; exec timeout 60 \"$0\""]).arg(&bin).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(0), ""), "{tag}");
+        assert_eq!(String::from_utf8_lossy(&r.stdout), want, "{tag}");
+    }
+}
+
+/// Threads that fail together: one whole message, whichever thread wins, and exit code 101.
+#[test]
+fn threads_failing_together_print_one_message() {
+    let src = r#"fn rec(n: int) -> int:
+    return rec(n + 1) + 1
+
+fn main():
+    let go: channel[int] = channel()
+    for i in 0..8:
+        spawn(fn():
+            go.recv()
+            print(rec(0))
+        )
+        spawn(fn():
+            go.recv()
+            rec_then_panic(20000)
+        )
+    go.close()
+
+fn rec_then_panic(n: int) -> int:
+    if n == 0:
+        let l = [1]
+        return l[7]
+    return rec_then_panic(n - 1) + 1
+"#;
+    let dir = temp_project("fail_together", &[("main.rus", src)]);
+    let bin = dir.join("main.bin");
+    let b = ruster(&["build", dir.join("main.rus").to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(b.status.code(), Some(0), "{}", String::from_utf8_lossy(&b.stderr));
+    for _ in 0..60 {
+        let r = Command::new("timeout").arg("20").arg(&bin).output().unwrap();
+        let err = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert_eq!(r.status.code(), Some(101), "{err}");
+        let one = err == "panic: stack overflow\n"
+            || (err.starts_with("panic at ") && err.ends_with("main.rus:20: index out of bounds\n") && err.matches("panic").count() == 1);
+        assert!(one, "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The stack runs out inside the panic itself, on the thread that already owns the panic lock: still reported, no hang.
+#[test]
+fn stack_overflow_inside_a_panic_does_not_hang() {
+    let src = r#"use io
+
+fn rec(n: int) -> int:
+    if n == 0:
+        return 1 / n
+    return rec(n - 1) + 1
+
+fn main():
+    let n = io.read_line().unwrap().to_int().unwrap()
+    spawn(fn():
+        print(rec(n))
+    ).join()
+"#;
+    let dir = temp_project("overflow_in_panic", &[("main.rus", src)]);
+    let bin = dir.join("main.bin");
+    let b = ruster(&["build", dir.join("main.rus").to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(b.status.code(), Some(0), "{}", String::from_utf8_lossy(&b.stderr));
+    let run = |n: i32| {
+        let r = Command::new("sh").args(["-c", "echo $1 | timeout 20 \"$0\""]).arg(&bin).arg(n.to_string()).output().unwrap();
+        let err = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert_eq!(r.status.code(), Some(101), "depth {n}: {err}");
+        err
+    };
+    // The first depths that overflow run out of stack in one of the panic's own steps, the later ones before it.
+    let (mut lo, mut hi) = (1000, 1_000_000);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if run(mid).contains("stack overflow") { hi = mid } else { lo = mid }
+    }
+    let errs: Vec<String> = (hi..hi + 8).map(run).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(errs.iter().all(|e| e.ends_with("panic: stack overflow\n")), "{errs:?}");
+    assert!(errs.iter().any(|e| e.starts_with("panic at ")), "no overflow hit the panic itself: {errs:?}");
+}

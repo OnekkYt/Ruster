@@ -1,0 +1,29 @@
+enum Color:
+    Red
+    Named(s: str)
+
+struct H:
+    keep: Color
+    weak w: Color
+
+fn show(tag: str, h: H):
+    match h.w:
+        some _: print(tag + " some")
+        none: print(tag + " none")
+
+fn main():
+    let c = Color.Red
+    let h = H(keep: c, w: c)
+    show("orig", h)
+    show("copy", copy(h))
+    let ch: channel[H] = channel()
+    ch.send(h)
+    show("sent", ch.recv().unwrap())
+    let t = spawn(fn():
+        show("spawned", h)
+    )
+    t.join()
+    let d = Color.Named(s: "x" + "y")
+    let h2 = H(keep: d, w: d)
+    ch.send(h2)
+    show("sent-mortal", ch.recv().unwrap())
