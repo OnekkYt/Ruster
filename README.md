@@ -145,6 +145,7 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 
 - Calls work only on names: `fs[1]()` and `b.on_click(3)` are not supported; put the function in a local first (`let f = fs[1]` then `f()`).
 - A closure argument that spans several lines needs the call's closing `)` on its own line.
+- Brackets, blocks and chains like `a + b + c` may nest at most 6000 levels deep in one function; deeper source is an error.
 
 ## Measured (hello world)
 
