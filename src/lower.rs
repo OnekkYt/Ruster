@@ -1624,6 +1624,39 @@ impl<'a> Cx<'a> {
                 return Some(r);
             }
             ExprKind::Closure { params, ret, body } => self.closure(params, ret, body),
+            ExprKind::Call { name, args } if crate::types::NUMBER_FNS.iter().any(|(n, _)| n == name) && !self.prog.fns.iter().any(|f| f.name == *name) => {
+                let (vs, r, float) = (self.vals(&args.iter().collect::<Vec<_>>()), self.f.vreg(), ty(e) == Type::Float);
+                let a = vs[0];
+                if name == "abs" && float {
+                    let mask = self.konst(i64::MAX); // all but the sign bit
+                    return Some(self.bin(BinOp::And, a, mask));
+                }
+                let (other, end) = (self.f.block(), self.f.block());
+                self.push(Copy(r, a));
+                if name == "abs" {
+                    let (zero, ovf) = (self.konst(0), self.panic_block("msg_overflow", e.line));
+                    let neg = self.cmp(Cond::L, a, zero);
+                    self.push(Branch(neg, other, end));
+                    self.goto(other);
+                    self.push(NegO(r, a, ovf));
+                } else {
+                    let b = vs[1];
+                    let c = if float {
+                        let (c, nan) = (self.f.vreg(), self.f.vreg());
+                        self.push(FCmp(if name == "min" { FCond::Lt } else { FCond::Gt }, c, b, a));
+                        self.push(FCmp(FCond::Ne, nan, b, b));
+                        self.bin(BinOp::Or, c, nan)
+                    } else {
+                        self.cmp(if name == "min" { Cond::L } else { Cond::G }, b, a)
+                    };
+                    self.push(Branch(c, other, end));
+                    self.goto(other);
+                    self.push(Copy(r, b));
+                }
+                self.push(Jump(end));
+                self.goto(end);
+                r
+            }
             ExprKind::Call { name, args } => {
                 let vs = self.vals(&args.iter().collect::<Vec<_>>());
                 let dst = (ty(e) != Type::Void).then(|| self.f.vreg());

@@ -458,6 +458,9 @@ pub fn resolve<'t>(prog: &Program, t: &'t TypeExpr) -> Result<Type, (String, Opt
     }
 }
 
+/// Built-in functions on int or float, with their number of arguments; a function of the program with that name wins.
+pub const NUMBER_FNS: &[(&str, usize)] = &[("min", 2), ("max", 2), ("abs", 1)];
+
 /// Names of the methods a value of type `t` has, as `C::expr` accepts them.
 fn methods(t: &Type) -> Vec<&'static str> {
     match t {
@@ -1187,6 +1190,21 @@ impl<'a> C<'a> {
                         }
                         _ => return err(args[0].line, args[0].col, "spawn needs a fn(): ... closure or top-level function"),
                     }
+                } else if NUMBER_FNS.iter().any(|(n, _)| n == name) && !self.fns.contains_key(name.as_str()) {
+                    let want = NUMBER_FNS.iter().find(|(n, _)| n == name).unwrap().1;
+                    if args.len() != want {
+                        return err(l, c, arg_count(want, args.len()));
+                    }
+                    let ts = args.iter().map(|a| self.expr(a, None)).collect::<R<Vec<_>>>()?;
+                    for (t, a) in ts.iter().zip(args) {
+                        if !matches!(t, Type::Int | Type::Float) {
+                            return err(a.line, a.col, format!("{} needs int or float, found {}", name, self.show(t)));
+                        }
+                        if *t != ts[0] {
+                            return err(l, c, format!("cannot compare {} and {}", self.show(&ts[0]), self.show(t)));
+                        }
+                    }
+                    ts[0].clone()
                 } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name)) {
                     self.args(&ps, args, l, c)?;
                     ret
@@ -1201,6 +1219,7 @@ impl<'a> C<'a> {
                             pool.extend(self.declared(name, crate::fs::FNS.iter().chain(crate::ui::FNS).copied()));
                         } else {
                             pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
+                            pool.extend(plain(NUMBER_FNS.iter().filter(|(_, n)| *n == args.len()).map(|(n, _)| *n)));
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
                         let hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));

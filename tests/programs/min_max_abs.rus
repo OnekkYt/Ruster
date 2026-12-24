@@ -1,0 +1,30 @@
+fn show(tag: str, n: int) -> int:
+    print(tag)
+    return n
+
+# parameters of these names win
+fn use_params(min: fn(int) -> int, max: int) -> int:
+    return min(max)
+
+fn main():
+    print(min(2, 1), min(1, 2), max(2, 1), max(-3, -4), min(5, 5), max(show("a", 1), show("b", 2)))
+    print(min(1.5, -0.5), max(1.5, 2.5), min(1e300, 1.0 / 0.0), max(2, min(9, 5)))
+    let nan = 0.0 / 0.0
+    print(min(nan, 1.0), min(1.0, nan), max(nan, 1.0), max(1.0, nan))
+    print(abs(-5), abs(5), abs(0), abs(-9223372036854775807), abs(-2.5), abs(2.5), abs(-0.0), abs(-1.0 / 0.0))
+    var x = 3
+    let y = min(x, 4)
+    x = 9
+    var big = 0
+    for v in [3, 9, 4]: big = max(big, v)
+    print(y, x, big, max("abc".len(), 2))
+    let hi = fn(a: int) -> int: return max(a, x)
+    print(hi(1), hi(100))
+    print(use_params(fn(n: int) -> int: return n + 1, 7))
+    # so do locals
+    let abs = fn(s: str) -> str: return "|" + s + "|"
+    print(abs("x"))
+    let g = fn() -> str: return abs("y")
+    print(g())
+    let max = 3
+    print(max)

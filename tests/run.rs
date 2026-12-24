@@ -3570,7 +3570,7 @@ fn unsafe_fixes_are_only_suggested() {
         ("eprintln(\"x\")", "3:5: error: unknown function 'eprintln' (did you mean 'print'?)"),
         ("retry", "3:5: error: unknown name 'retry' (did you mean 'return'?)"),
         // `main` is no function to call
-        ("min()", "3:5: error: unknown function 'min'"),
+        ("min()", "3:5: error: expected 2 arguments, found 0"),
         ("mian()", "3:5: error: unknown function 'mian'"),
     ] {
         for head in ["# plain", "use autofix"] {

@@ -216,10 +216,11 @@ pub fn best_match(word: &str, candidates: &[&str], aliases: &[(&str, &str)]) -> 
     let safe = |probe: &str, target: &str, d: usize| {
         let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
         let letters = |s: &str| s.chars().collect::<BinaryHeap<_>>().into_sorted_vec();
-        // `one`, `tree` or `value` may be a forgotten variable, so a literal must have two neighbours swapped.
+        // `one`, `tree` or `value` may be a forgotten variable and `mid(a, b)` a forgotten function, so a literal or
+        // number function must have two neighbours swapped.
         let swapped = d == 1 && letters(word) == letters(probe);
         !foreign && (probe == target || !other(probe)) && d <= max_dist(probe) && digits(word) == digits(probe)
-            && (swapped || !["true", "false", "none"].contains(&target))
+            && (swapped || !["true", "false", "none", "min", "max", "abs"].contains(&target))
     };
 
     let mut best_d = usize::MAX;
