@@ -1,0 +1,118 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check: labels, inputs, checkboxes, list boxes, drop-downs and buttons, driven by code.
+# State after every set_*, handlers never run because of a change made by code, button.click() does run its handler,
+# closing in a handler. Result in ui_widgets.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_widgets.txt", msg):
+        ok: return
+        err e: return
+
+fn show(i: int?) -> str:
+    match i:
+        some n: return n.to_str()
+        none: return "none"
+
+fn same(what: str, got: str, want: str) -> str:
+    if got == want:
+        return ""
+    return what + " is `" + got + "`, not `" + want + "`; "
+
+fn main():
+    let win = ui.window("ui_widgets", 500, 400)
+    let row = win.row()
+    let label = row.label("first")
+    let input = row.input()
+    let check = row.checkbox("check")
+    let list = win.listbox()
+    let names = ["a", "b", "c"]
+    let drop = win.dropdown(names)
+    let button = win.button("press")
+    var bad = ""
+    var calls = ""
+    input.on_change(fn():
+        calls = calls + "change "
+    )
+    input.on_enter(fn():
+        calls = calls + "enter "
+    )
+    check.on_change(fn():
+        calls = calls + "check "
+    )
+    list.on_select(fn():
+        calls = calls + "list "
+    )
+    list.on_open(fn():
+        calls = calls + "open "
+    )
+    drop.on_select(fn():
+        calls = calls + "drop "
+    )
+
+    bad = bad + same("label", label.text(), "first")
+    for t in ["Zażółć 😀", "", "two\nlines", "a_b & c"]:
+        label.set_text(t)
+        bad = bad + same("label", label.text(), t)
+    bad = bad + same("new input", input.text(), "")
+    for t in ["Zażółć 😀", "", "a_b & c", "same", "same"]:
+        input.set_text(t)
+        bad = bad + same("input", input.text(), t)
+    bad = bad + same("new checkbox", check.checked().to_str(), "false")
+    for b in [true, true, false, true]:
+        check.set_checked(b)
+        bad = bad + same("checkbox", check.checked().to_str(), b.to_str())
+
+    bad = bad + same("empty list", show(list.selected()), "none")
+    list.set_items(names)
+    bad = bad + same("new items", show(list.selected()), "none")
+    for i in [2, 0, 0, 1]:
+        list.select(i)
+        bad = bad + same("list", show(list.selected()), i.to_str())
+    list.set_items(["x", "y"])
+    bad = bad + same("list after set_items", show(list.selected()), "none")
+    list.select(1)
+    var many: list[str] = []
+    var i = 0
+    while i < 10000:
+        many.push("line " + i.to_str())
+        i += 1
+    list.set_items(many)
+    list.select(9999)
+    bad = bad + same("long list", show(list.selected()), "9999")
+
+    bad = bad + same("new drop-down", show(drop.selected()), "0")
+    names.push("d")                 # the widget has its own copy
+    for i in [2, 0, 1, 1]:
+        drop.select(i)
+        bad = bad + same("drop-down", show(drop.selected()), i.to_str())
+    drop.set_items(["x", "y", "z", "w"])
+    bad = bad + same("drop-down after set_items", show(drop.selected()), "0")
+    drop.select(3)
+    bad = bad + same("fourth item", show(drop.selected()), "3")
+    drop.set_items([])
+    bad = bad + same("empty drop-down", show(drop.selected()), "none")
+    let bare = row.dropdown([])
+    bad = bad + same("drop-down made empty", show(bare.selected()), "none")
+    bad = bad + same("handlers called by code", calls, "")
+
+    button.set_text("Zażółć & co")
+    button.set_enabled(false)
+    button.set_enabled(true)
+    button.on_click(fn():
+        calls = calls + "old "
+    )
+    button.on_click(fn():           # replaces the handler above
+        calls = calls + "click "
+        let extra = row.column().label("made in a handler")
+        extra.set_text(extra.text() + "!")
+        calls = calls + extra.text()
+        win.close()
+    )
+    button.click()
+    bad = bad + same("log of the click", calls, "click made in a handler!")
+    win.run()                       # returns at once: the handler closed the window
+    if bad == "":
+        report("ok")
+    else:
+        report(bad)
