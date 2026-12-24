@@ -203,22 +203,25 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 
 | Type | Made by | Methods |
 |---|---|---|
-| `ui.Window` | `ui.window(title: str, w: int, h: int)` | `run()`, `close()`, `set_title(s)`, `menu(title) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))`, `on_close(f: fn() -> bool)`, and everything a box makes |
-| `ui.Box` | `row()`, `column()` of a window or box | makes parts inside itself: `textbox()`, `button(label)`, `canvas()`, `label(text)`, `input()`, `checkbox(label)`, `listbox()`, `dropdown(items: list[str])`, `row()`, `column()` |
-| `ui.Label` | `label(text)` | `text()`, `set_text(s)` |
-| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()` (presses it from code), `set_text(s)`, `set_enabled(b: bool)`, `focus()` |
-| `ui.Input` | `input()`, one line of text | `text()`, `set_text(s)`, `on_change(f: fn())`, `on_enter(f: fn())`, `focus()` |
-| `ui.TextBox` | `textbox()`, many lines | `text()`, `set_text(s)`, `on_change(f: fn())`, `focus()` |
+| `ui.Window` | `ui.window(title: str, w: int, h: int)` | `run()`, `close()`, `set_title(s)`, `menu(title) -> ui.Menu`, `every(ms: int, f: fn()) -> ui.Timer`, `on_key(f: fn(str))`, `on_close(f: fn() -> bool)`, and everything a box makes |
+| `ui.Box` | `row()`, `column()` of a window or box | makes parts inside itself: `textbox()`, `button(label)`, `canvas()`, `label(text)`, `input()`, `checkbox(label)`, `listbox()`, `dropdown(items: list[str])`, `row()`, `column()`; `set_width(w: int)` |
+| `ui.Label` | `label(text)` | `text()`, `set_text(s)`, `set_color(r, g, b)`, `set_size(px: int)` |
+| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()` (presses it from code), `set_text(s)`, `set_enabled(b: bool)`, `focus()`, `set_width(w: int)` |
+| `ui.Input` | `input()`, one line of text | `text()`, `set_text(s)`, `on_change(f: fn())`, `on_enter(f: fn())`, `focus()`, `set_width(w: int)` |
+| `ui.TextBox` | `textbox()`, many lines | `text()`, `set_text(s)`, `on_change(f: fn())`, `focus()`, `set_width(w: int)` |
 | `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(b: bool)`, `on_change(f: fn())`, `focus()` |
-| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())` (double click or Enter), `focus()` |
-| `ui.DropDown` | `dropdown(items)` | `set_items(items)`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `focus()` |
+| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())` (double click or Enter), `focus()`, `set_width(w: int)` |
+| `ui.DropDown` | `dropdown(items)` | `set_items(items)`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `focus()`, `set_width(w: int)` |
 | `ui.Menu` | `win.menu(title)` | `item(label, f: fn())`, `separator()` |
-| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width()`, `height()`, `color(r, g, b)`, `line(x1, y1, x2, y2)`, `rect(x, y, w, h)`, `fill_rect(x, y, w, h)`, `circle(x, y, r)`, `fill_circle(x, y, r)`, `text(x, y, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))` |
-| — | `ui.alert(msg)`, `ui.ask(msg) -> bool`, `ui.open_file() -> str?`, `ui.save_file(name: str) -> str?` | a message; a Yes/No question; the file the user picked, `none` if they cancelled |
+| `ui.Timer` | `win.every(ms, f)` | `stop()`, `set_ms(ms: int)` |
+| `ui.Image` | `ui.load_image(path: str) -> ui.Image!` | `width()`, `height()` in pixels |
+| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width()`, `height()`, `color(r, g, b)`, `line(x1, y1, x2, y2)`, `rect(x, y, w, h)`, `fill_rect(x, y, w, h)`, `circle(x, y, r)`, `fill_circle(x, y, r)`, `text(x, y, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))`, `on_release(f: fn(int, int))`, `text_size(px)`, `text_width(s: str)`, `line_width(px)`, `image(img, x, y)`, `image_scaled(img, x, y, w, h)`, `set_width(w: int)` |
+| — | `ui.alert(msg)`, `ui.ask(msg) -> bool`, `ui.choose(msg, options: list[str]) -> int?`, `ui.open_file() -> str?`, `ui.save_file(name: str) -> str?` | a message; a Yes/No question; a question with a button for each option, `none` if it was closed; the file the user picked, `none` if they cancelled |
 
 - A window and a `column()` stack their parts top to bottom, full width, in the order they are made; text boxes, canvases and
   lists share the free height. A `row()` puts its parts side by side: buttons, labels and checkboxes are as wide as their
-  text, the rest shares the free width. Boxes can hold boxes. `tools/winpack/widgets_demo.rus` shows every part.
+  text, the rest shares the free width. `set_width(200)` makes a part of a row exactly that wide (also a button), `0` goes
+  back to the rule; in a column it does nothing. Boxes can hold boxes. `tools/winpack/widgets_demo.rus` shows every part.
 - Changes made by code (`set_text`, `set_checked`, `select`, `set_items`) do not call the handlers. `set_items` copies the list
   and clears a list's selection; a drop-down then shows its first item. `select(i)` out of range panics.
 - `on_close` runs when the user closes the window or the program calls `close()`: give back `false` to keep it open. Ask there
@@ -230,7 +233,13 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
   Backspace Delete F1`..`F12`) or `Ctrl+S`. While the user types into a text box or input, only `Escape`, `F1`..`F12` and Ctrl
   combinations other than C, V, X, A, Z arrive. Tab moves between the parts.
 - `every(ms, f)` runs `f` again and again until the window closes; that is also how to look for messages from a thread
-  (`try_recv()`), since only the main thread may touch the window.
+  (`try_recv()`), since only the main thread may touch the window. It gives back a timer: `stop()` ends it for good,
+  `set_ms(100)` starts a new interval.
+- `ui.load_image` reads PNG, JPEG, BMP and GIF (the first picture) files, or says `cat.png: file not found` or
+  `cat.png: not a picture`. `image` draws one pixel per unit, `image_scaled` stretches it to `w` x `h`; transparent parts
+  stay transparent. Pictures more than 32767 pixels wide or high are not read.
+- `text_size` and `line_width` (for `line`, `rect` and `circle`, with round ends) hold until the end of the `on_draw`.
+  `text_width` measures in the size set now, outside `on_draw` in the usual one.
 - On Windows, a program that uses `ui` is a GUI program with no console, so `print` output is not visible; a panic,
   running out of memory and a `--leak-check` report also show a message box (a stack overflow only ends the
   program with exit code 101 and no box). On Linux, `use ui` programs still have stdout and stderr, so `print`,
@@ -242,7 +251,7 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
   as `\n`. Strings can also hold `\r` (the `"\r"` escape); a lone `\r` stays as it is.
 - Canvas coordinates, sizes and `width()`/`height()` are in 96-DPI units, like the window size: on a display scaled
   to 150%, `fill_rect(0, 0, 100, 100)` covers 150 x 150 pixels, so drawings keep their size next to the text. Lines
-  are 1 pixel wide.
+  are 1 pixel wide unless `line_width` says more.
 - Drawing methods work only inside `on_draw` (elsewhere they panic `draw outside on_draw`); `redraw()` asks for a new
   `on_draw`. `close()` called inside `on_draw` takes effect when that paint ends.
 - Handlers that capture the window or its widgets form a cycle, which closing the window breaks. A window that is

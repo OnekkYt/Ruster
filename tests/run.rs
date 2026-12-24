@@ -4638,7 +4638,7 @@ mod ai_guides {
         let list = src.split_once("\nfn methods(").unwrap().1.split_once("\n}").unwrap().0;
         for m in list.split('"').skip(1).step_by(2) { assert!(text.contains(&format!("`{m}(")), "method {m}"); }
         use UiKind::*;
-        for k in [Window, TextBox, Button, Canvas, Box, Label, Input, CheckBox, ListBox, DropDown, Menu] {
+        for k in [Window, TextBox, Button, Canvas, Box, Label, Input, CheckBox, ListBox, DropDown, Menu, Timer, Image] {
             let name = format!("`{}`", ruster::ui::type_name(k));
             let rows: String = bare.lines().filter(|l| l.starts_with("| `ui.") && l[2..].split(" | ").next().unwrap().contains(&name)).collect();
             for m in ruster::ui::METHODS {
