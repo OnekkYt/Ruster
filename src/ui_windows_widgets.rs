@@ -767,6 +767,8 @@ pub(super) fn ui_command() -> Func {
     });
     let chosen = test(&mut f, &[LISTBOX, DROPDOWN], 1); // LBN_SELCHANGE, CBN_SELCHANGE
     post(&mut f, chosen, CHANGED);
+    let shut = test(&mut f, &[DROPDOWN], 8); // CBN_CLOSEUP: Escape may have put the old item back without a word
+    post(&mut f, shut, CHANGED);
     let opened = test(&mut f, &[LISTBOX], 2); // LBN_DBLCLK, also below the last item
     when(&mut f, opened, |f| {
         let on_it = call(f, "ui_mouse_on_selection", vec![w]);
