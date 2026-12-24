@@ -13,6 +13,8 @@ their own PC. Read this whole file before changing anything.
 | `docs/superpowers/specs/2026-12-10-ruster-language-design.md` | The design spec: language, memory model, OS access, milestones. The authority. |
 | `docs/superpowers/plans/*.md` | One plan per milestone (M1–M8). Each has Global Constraints and a **Decisions** section that fixes syntax/semantics the spec left open — binding. |
 | `README.md` | User-facing usage: everyday library, std modules, UI, threads, typo fixer, limits. |
+| `docs/ai/working-on-ruster.md` | Guide for changing the compiler: pipeline, layouts, ownership, recipes, debugging, past bugs. |
+| `docs/ai/writing-ruster.md` | Self-contained guide for writing Ruster programs. `cargo test` compiles its examples and checks that every built-in name is in it: update it with the language. |
 | `src/lexer.rs` → `parser.rs` → `ast.rs` | Source → tokens (INDENT/DEDENT, bracket depth) → AST. Parser pre-scans `enum <Name>` so `Name.Variant` is an enum literal only for declared enums. |
 | `src/modules.rs` | `use x` loading (entry folder), qualified names `x.item`; `use fs`/`io`/`ui`/`time`/`random`/`os` are compiler-built std modules; a file `time.rus`, `random.rus` or `os.rus` in the folder replaces the last three (`sys::is_std`). Never give a test program one of these names: it would replace the module for the whole folder. |
 | `src/types.rs` | Type checker; fills `Expr.ty` and records implicit wraps (`Expr.wrap`: some/ok/err). All error messages live here. |

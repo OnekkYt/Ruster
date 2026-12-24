@@ -11,6 +11,9 @@ A compiler written in Rust (std only) that emits Linux x86-64 ELF (static with n
     ./target/release/ruster build --target windows app.rus   # writes ./app.exe
     # options: -o <out>, --leak-check (exit 102 and report if objects leak), --target linux|windows
 
+For AI assistants: paste [docs/ai/writing-ruster.md](docs/ai/writing-ruster.md) into a chat (Claude, Gemini, ChatGPT, ...) and it can write Ruster programs.
+An AI that changes the compiler reads [instructions-ai.md](instructions-ai.md) and [docs/ai/working-on-ruster.md](docs/ai/working-on-ruster.md).
+
 ## Supported now
 
 - Milestone 1: `int`, `bool`, `str`, `list[T]`, structs, functions, `if/elif/else`, `while`, `for`, reference-counted heap values, and checked arithmetic and indexing (panics exit 101 with `panic at file:line: msg`; stack overflow prints `panic: stack overflow`). Errors print `file:line:col: error: msg` and exit 1.
