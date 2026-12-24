@@ -786,11 +786,12 @@ mod ir_tests {
 
     /// The text box line-ending helpers (target-independent IR), run on Linux. `ui_cstr(s, 1)` is set_text's
     /// NUL-terminated copy with each lone `\n` made `\r\n` (an existing `\r\n` and a lone `\r` stay);
-    /// `ui_crlf_to_lf(s)` turns text()'s `\r\n` into `\n` in place (a lone `\r` stays). Nothing leaks.
+    /// `ui_crlf_to_lf(s)` turns text()'s `\r\n` into `\n` in place (a lone `\r` stays). `ui_amp(s)` doubles each `&` of a button or menu text. Nothing leaks.
     #[test]
     fn text_box_line_endings() {
         let cases = [("", "", ""), ("\n", "\r\n", "\n"), ("\r\n", "\r\n", "\n"), ("a\nb\r\nc\rd", "a\r\nb\r\nc\rd", "a\nb\nc\rd"),
-            ("x\n", "x\r\n", "x\n"), ("x\r", "x\r", "x\r"), ("\n\n\r\r\n", "\r\n\r\n\r\r\n", "\n\n\r\n"), ("zażółć 😀\n", "zażółć 😀\r\n", "zażółć 😀\n")];
+            ("x\n", "x\r\n", "x\n"), ("x\r", "x\r", "x\r"), ("\n\n\r\r\n", "\r\n\r\n\r\r\n", "\n\n\r\n"), ("zażółć 😀\n", "zażółć 😀\r\n", "zażółć 😀\n"),
+            ("&a & ż&&", "&a & ż&&", "&a & ż&&")];
         let mut m = module(vec![]);
         m.rodata.push(("file_names".into(), ruster::runtime::lp(b"t.rus")));
         m.rodata.push(("empty".into(), [(-1i64).to_le_bytes(), [0; 8], [0; 8]].concat()));
@@ -814,7 +815,10 @@ mod ir_tests {
             f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
             f.push(Call(None, "rt_print_str".into(), vec![s]));
             f.push(Call(None, "rt_dec".into(), vec![s]));
-            want.extend(crlf.bytes().chain([0]).chain(lf.bytes()).chain([b'\n']));
+            f.push(Call(Some(s), "ui_amp".into(), vec![lit]));
+            f.push(Call(None, "rt_print_str".into(), vec![s]));
+            f.push(Call(None, "rt_dec".into(), vec![s]));
+            want.extend(crlf.bytes().chain([0]).chain(lf.bytes()).chain([b'\n']).chain(input.replace('&', "&&").bytes()).chain([b'\n']));
         }
         f.push(Ret(None));
         m.funcs.push(f.finish());
@@ -1919,7 +1923,7 @@ mod pe_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "ui_only.rus");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let self_tests = ["ui_click.rus", "ui_reentry.rus", "ui_closed.rus", "ui_text.rus"].map(|n| root.join("tools/winpack").join(n));
+        let self_tests = ["ui_click.rus", "ui_reentry.rus", "ui_closed.rus", "ui_text.rus", "ui_layout.rus", "ui_widgets.rus", "ui_timer.rus"].map(|n| root.join("tools/winpack").join(n));
         for p in ["example.rus", "notes.rus", "copy.rus"].map(|n| root.join("tests/ui").join(n)).into_iter().chain(self_tests) {
             let name = p.file_name().unwrap().to_str().unwrap();
             let pe = parse(build_windows_with(&p, &["--leak-check"])); // as the Windows test pack builds them
@@ -1927,13 +1931,12 @@ mod pe_tests {
             let user32 = &pe.imports.iter().find(|(d, _)| d == "user32.dll").unwrap_or_else(|| panic!("{name}: no user32")).1;
             let window = ["RegisterClassExW", "CreateWindowExW", "AdjustWindowRectExForDpi", "SetWindowLongPtrW", "GetWindowLongPtrW",
                 "DefWindowProcW", "PostQuitMessage", "DestroyWindow", "MessageBoxW", "PeekMessageW", "GetDpiForWindow",
-                "SystemParametersInfoForDpi", "MoveWindow", "GetClientRect", "SetFocus", "GetFocus", "GetNextDlgTabItem"];
+                "SystemParametersInfoForDpi", "SetWindowPos", "GetClientRect", "SetFocus", "GetFocus", "DrawTextW", "ReleaseDC"];
             // copy.rus never calls run() and makes no widgets; text() and set_text where they are used
-            let run = ["ShowWindow", "GetMessageW", "IsDialogMessageW", "TranslateMessage", "DispatchMessageW", "SendMessageW"].into_iter().filter(|_| name != "copy.rus");
-            let text = ["GetWindowTextLengthW", "GetWindowTextW"].into_iter().filter(|_| name != "copy.rus");
+            let run = ["ShowWindow", "GetMessageW", "GetNextDlgTabItem", "TranslateMessage", "DispatchMessageW", "SendMessageW"].into_iter().filter(|_| name != "copy.rus");
+            let text = ["GetWindowTextLengthW", "GetWindowTextW"].into_iter().filter(|_| !["copy.rus", "ui_layout.rus"].contains(&name));
             let set_text = ["SetWindowTextW"].into_iter().filter(|_| !["copy.rus", "example.rus", "ui_closed.rus"].contains(&name));
-            let click = ["GetParent", "GetDlgCtrlID"].into_iter().filter(|_| ["notes.rus", "ui_click.rus", "ui_reentry.rus"].contains(&name));
-            for sym in window.into_iter().chain(run).chain(text).chain(set_text).chain(click) {
+            for sym in window.into_iter().chain(run).chain(text).chain(set_text) {
                 assert!(user32.iter().any(|(n, _)| n == sym), "{name} lacks {sym}: {user32:?}");
             }
             let gdi32 = &pe.imports.iter().find(|(d, _)| d == "gdi32.dll").unwrap_or_else(|| panic!("{name}: no gdi32")).1;
@@ -1973,6 +1976,20 @@ mod pe_tests {
                     assert!(have.iter().any(|(n, _)| n == sym), "{name} lacks {dll}!{sym}: {have:?}");
                 }
             }
+        }
+    }
+
+    /// The widgets demo uses every kind of widget: menus, timers, dialogs, mouse, keys and circles come from these DLLs.
+    #[test]
+    fn widgets_demo_imports() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let pe = parse(build_windows(&root.join("tools/winpack/widgets_demo.rus")));
+        for (dll, want) in [("user32.dll", &["CreateMenu", "CreatePopupMenu", "AppendMenuW", "SetMenu", "SetTimer", "EnableWindow", "SetCapture",
+                "GetCapture", "ReleaseCapture", "GetKeyState", "MapVirtualKeyW", "ScreenToClient", "GetMessagePos", "PostMessageW"][..]),
+            ("comdlg32.dll", &["GetSaveFileNameW", "CommDlgExtendedError"]), ("gdi32.dll", &["Ellipse"]),
+            ("kernel32.dll", &["GetCurrentDirectoryW", "SetCurrentDirectoryW", "lstrcpynW"])] {
+            let have = &pe.imports.iter().find(|(d, _)| d == dll).unwrap_or_else(|| panic!("no {dll}")).1;
+            for sym in want { assert!(have.iter().any(|(n, _)| n == sym), "{dll}!{sym}: {have:?}"); }
         }
     }
 

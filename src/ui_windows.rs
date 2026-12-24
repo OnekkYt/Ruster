@@ -1,40 +1,95 @@
 //! `ui` runtime for the Windows target: one top-level window (user32) with its child widgets, and its message loop.
 //! Only programs that `use ui` get it (`add_runtime`'s `gui`), and they are built as GUI images.
-//! Window object (rt_alloc, drop fn `ui_window_drop`): [16] HWND, [24] closed (set on WM_NCDESTROY, never cleared),
-//! [32] list of its widgets (owned) in creation order: widget i has control id FIRST_ID + i, [40] the widgets' font,
-//! [48] the first text box's HWND (0 for none), which gets the keyboard focus.
-//! Widget object (drop fn `ui_widget_drop`): [16] HWND, [24] closed (set with the window's), [32] handler closure:
-//! a button's on_click, a canvas's on_draw (owned, 0 for none), [40] 1 if it keeps a fixed height; a canvas also has
-//! [48] the device context while on_draw runs (else 0), [56] its pen, [64] its brush (both made by the paint or
-//! color(), deleted when replaced and when the paint ends), [72] its COLORREF, [80] the window's font (not owned).
-//! Widgets do not point back at the window, so either can outlive the other. The window -> widget -> closure ->
-//! window cycle is broken on WM_NCDESTROY, which releases every closure. A window's or canvas's HWND leads back to
-//! its object through GWLP_USERDATA, and `ui_window` holds the current window: all non-owning.
+//! This file has the window, text boxes and canvas drawing; `ui_windows_widgets.rs` the layout and all other widgets.
+//! Window object (rt_alloc, drop fn `ui_window_drop`): HWND, CLOSED (set on WM_NCDESTROY, never cleared), WIDGETS: list of
+//! all its widget, box and menu objects (owned), depth first; FONT of the widgets and its LINE height; FOCUS: the
+//! control that gets the keyboard when the window is activated (0 for none), first the first text field; ON_KEY
+//! handler; CALLS: list of the handlers of menu items and timers (owned); MENU_BAR; and the fields of a column.
+//! Widget object (drop fn `ui_widget_drop`): HWND (0 for a box or menu), CLOSED (set with the window's), up to three
+//! handler closures (owned, 0 for none): click/change/select/draw, enter/open/canvas click, drag; and what the layout
+//! needs (see `ui_layout`). A canvas also has DC, the device context while on_draw runs (else 0), its PEN and BRUSH
+//! (both made by the paint or color(), deleted when replaced and when the paint ends), and COLOR, its COLORREF.
+//! PARENT does not own the parent and is only used while the window is open, so window and widgets can outlive each
+//! other. The window -> widget -> closure -> window cycle is broken on WM_NCDESTROY, which releases every closure. The
+//! HWND of the window or a control leads back to its object through GWLP_USERDATA, and `ui_window` holds the current
+//! window: all non-owning.
 use crate::ir::{Abi, BinOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::os_windows::dword;
-use crate::runtime::{bin, call, cmp, count_loop, data, elem_at, k, load, lp, panic_if, str_new};
+use crate::runtime::{bin, bytes, call, cmp, count_loop, data, elem_at, k, load, lp, panic_if, str_new};
 use crate::x86::Cond;
+
+#[path = "ui_windows_widgets.rs"]
+mod widgets;
+use widgets::{first_focus, laid_out, widget, when};
 
 const USER32: &str = "user32.dll";
 const GDI32: &str = "gdi32.dll";
+const COMDLG32: &str = "comdlg32.dll";
 const CLASS_NAME: &str = "ui_class_name";
 const CANVAS_CLASS: &str = "ui_canvas_class";
-// window object fields
+// fields of the window and of every widget object
 const HWND: i32 = 16;
 const CLOSED: i32 = 24;
-const CHILDREN: i32 = 32;
+const KIND: i32 = 56;
+const DEPTH: i32 = 72; // 0 for the window, else the parent's + 1
+const X: i32 = 112; // where the layout put it, in pixels
+const Y: i32 = 120;
+const W: i32 = 128;
+const H: i32 = 136;
+// window only
+const WIDGETS: i32 = 32;
 const FONT: i32 = 40;
-const FIRST_TEXT: i32 = 48;
-const WINDOW_SIZE: i64 = 56;
-// widget object fields; HWND and CLOSED as in the window
+const FOCUS: i32 = 48;
+const ON_KEY: i32 = 64;
+const CALLS: i32 = 80;
+const LINE: i32 = 88;
+const MENU_BAR: i32 = 96;
+// widgets only
 const HANDLER: i32 = 32;
-const FIXED: i32 = 40;
-const DC: i32 = 48;
-const PEN: i32 = 56;
-const BRUSH: i32 = 64;
-const COLOR: i32 = 72;
-const CV_FONT: i32 = 80;
-const WIDGET_SIZE: i64 = 88;
+const HANDLER2: i32 = 40;
+const HANDLER3: i32 = 48;
+const PARENT: i32 = 64; // the box or window it is in
+const FLEX_W: i32 = 80; // 1: shares the free width of a row
+const FLEX_H: i32 = 88; // 1: shares the free height of a column
+const NAT_W: i32 = 96; // the size it needs otherwise
+const NAT_H: i32 = 104;
+const ONE_LINE: i32 = 232; // 1: a widget with one line of text (see ui_layout)
+const HMENU: i32 = NAT_W; // of a menu
+const SHOWN: i32 = 144; // 0: an empty box or a menu: takes no space
+// by kind; boxes, the window included: what the layout adds up (see ui_layout)
+const COUNT: i32 = 152;
+const FIX_W: i32 = 160;
+const FLEX_WS: i32 = 168;
+const FIX_H: i32 = 176;
+const FLEX_HS: i32 = 184;
+const MAX_H: i32 = 192;
+const CUR: i32 = 200;
+const LEFT: i32 = 208;
+const SHARES: i32 = 216;
+const LINE_H: i32 = 224;
+// canvas
+const DC: i32 = 152;
+const PEN: i32 = 160;
+const BRUSH: i32 = 168;
+const COLOR: i32 = 176;
+const POINT: i32 = 184; // the last mouse position it was told
+const SEL: i32 = 152; // list box and drop-down: the selection the program knows
+const QUIET: i32 = 152; // edits: 1 while set_text runs
+const WIDGET_SIZE: i64 = 240;
+const NO_SELECTION: i64 = 0xffff_ffff;
+// kinds; up to ROW: boxes
+const COLUMN: i64 = 1; // the window too
+const ROW: i64 = 2;
+const TEXTBOX: i64 = 3;
+const BUTTON: i64 = 4;
+const CANVAS: i64 = 5;
+const LABEL: i64 = 6;
+const INPUT: i64 = 7;
+const CHECKBOX: i64 = 8;
+const LISTBOX: i64 = 9;
+const DROPDOWN: i64 = 10;
+const MENU: i64 = 11;
+/// Ids of menu items and timers; controls have ids from here on too, but nothing uses those.
 const FIRST_ID: i64 = 100;
 // Win32 struct layouts, checked against the C declarations in the tests
 const WC_SIZE: i64 = 80; // WNDCLASSEXW; cbSize at 0, style (0) at 4
@@ -43,9 +98,10 @@ const WC_INSTANCE: i32 = 24;
 const WC_CURSOR: i32 = 40;
 const WC_BACKGROUND: i32 = 48;
 const WC_CLASS_NAME: i32 = 64;
-const MSG_SIZE: i64 = 48; // message (UINT) at 8, wParam at 16
+const MSG_SIZE: i64 = 48; // message (UINT) at 8, wParam at 16, lParam at 24
 const MSG_MESSAGE: i32 = 8;
 const MSG_WPARAM: i32 = 16;
+const MSG_LPARAM: i32 = 24;
 const RECT_SIZE: i64 = 16; // left, top at 0; right, bottom at RECT_RIGHT
 const RECT_RIGHT: i32 = 8;
 const PAINTSTRUCT_SIZE: i64 = 72;
@@ -71,11 +127,12 @@ const WM_ACTIVATE: i64 = 0x6;
 const WM_PAINT: i64 = 0xf;
 const WM_CLOSE: i64 = 0x10;
 const WM_QUIT: i64 = 0x12;
-const WM_NEXTDLGCTL: i64 = 0x28;
 const WM_SETFONT: i64 = 0x30;
 const WM_NCDESTROY: i64 = 0x82;
 const WM_KEYDOWN: i64 = 0x100;
 const WM_COMMAND: i64 = 0x111;
+const WM_TIMER: i64 = 0x113;
+const WM_APP: i64 = 0x8000;
 const EM_SETLIMITTEXT: i64 = 0xc5;
 const SPI_GETNONCLIENTMETRICS: i64 = 0x29;
 const CS_VREDRAW_HREDRAW: i64 = 0x3;
@@ -98,18 +155,23 @@ fn gdi(f: &mut FnBuilder, sym: &'static str, args: Vec<V>) -> V {
 /// NUL-terminated UTF-16LE.
 fn wide(s: &str) -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() }
 
+/// Panics unless the program's first thread calls; `loc` is that parameter.
+fn main_thread_only(f: &mut FnBuilder, threaded: bool, loc: u32) {
+    if threaded {
+        let tls = call(f, "os_tls_get", vec![]);
+        let (main, zero) = (load(f, tls, crate::runtime::TLS_IS_MAIN), k(f, 0));
+        let not_main = cmp(f, Cond::E, main, zero);
+        panic_if(f, not_main, "msg_ui_main_thread", loc);
+    }
+}
+
 /// rt_ui_window(title, w, h, loc) -> window: registers the window and canvas classes, creates the (hidden) window
 /// with a w x h client area in 96-DPI pixels, scaled to the system DPI.
 fn rt_ui_window(threaded: bool) -> Func {
     let mut f = FnBuilder::new("rt_ui_window", 4);
     let (title, w, h, loc) = (f.param(0), f.param(1), f.param(2), f.param(3));
     let (made, zero, one) = (data(&mut f, "ui_window_made"), k(&mut f, 0), k(&mut f, 1));
-    if threaded {
-        let tls = call(&mut f, "os_tls_get", vec![]);
-        let main = load(&mut f, tls, crate::runtime::TLS_IS_MAIN);
-        let not_main = cmp(&mut f, Cond::E, main, zero);
-        panic_if(&mut f, not_main, "msg_ui_main_thread", loc);
-    }
+    main_thread_only(&mut f, threaded, loc);
     let again = load(&mut f, made, 0);
     panic_if(&mut f, again, "msg_ui_one_window", loc);
     f.push(Store(made, 0, one));
@@ -119,16 +181,18 @@ fn rt_ui_window(threaded: bool) -> Func {
     f.push(CallImport(Some(inst), "kernel32.dll", "GetModuleHandleW", vec![zero]));
     let arrow = k(&mut f, 32512); // IDC_ARROW
     let cursor = user(&mut f, "LoadCursorW", vec![zero, arrow]);
-    let brush = k(&mut f, 6); // COLOR_WINDOW + 1
-    for (off, v) in [(WC_INSTANCE, inst), (WC_CURSOR, cursor), (WC_BACKGROUND, brush)] {
+    for (off, v) in [(WC_INSTANCE, inst), (WC_CURSOR, cursor)] {
         f.push(Store(wc, off, v));
     }
-    // the canvas repaints all of itself when resized
-    for (style, wndproc, class) in [(0, "ui_wndproc", CLASS_NAME), (CS_VREDRAW_HREDRAW, "ui_canvas_proc", CANVAS_CLASS)] {
+    // The canvas repaints all of itself when resized. The window has the colour labels and checkboxes are drawn on
+    // (COLOR_3DFACE + 1), the canvas that of a text box (COLOR_WINDOW + 1).
+    for (style, wndproc, class, brush) in [(0, "ui_wndproc", CLASS_NAME, 16), (CS_VREDRAW_HREDRAW, "ui_canvas_proc", CANVAS_CLASS, 6)] {
         let (head, proc_, name) = (k(&mut f, WC_SIZE | style << 32), f.vreg(), data(&mut f, class));
         f.push(AddrFunc(proc_, wndproc.into()));
         f.push(Store(wc, 0, head)); // cbSize, and style
+        let brush = k(&mut f, brush);
         f.push(Store(wc, WC_PROC, proc_));
+        f.push(Store(wc, WC_BACKGROUND, brush));
         f.push(Store(wc, WC_CLASS_NAME, name));
         let atom = user(&mut f, "RegisterClassExW", vec![wc]);
         let low16 = k(&mut f, 0xffff);
@@ -163,13 +227,13 @@ fn rt_ui_window(threaded: bool) -> Func {
     f.push(Call(None, "rt_mem_free".into(), vec![t]));
     let failed = cmp(&mut f, Cond::E, hwnd, zero);
     panic_if(&mut f, failed, "msg_ui_create", loc);
-    let (kids, drop, osize) = (call(&mut f, "rt_list_new", vec![zero, one]), f.vreg(), k(&mut f, WINDOW_SIZE));
+    let (widgets, calls) = (call(&mut f, "rt_list_new", vec![zero, one]), call(&mut f, "rt_list_new", vec![zero, one]));
+    let (drop, osize, column) = (f.vreg(), k(&mut f, WIDGET_SIZE), k(&mut f, COLUMN));
     f.push(AddrFunc(drop, "ui_window_drop".into()));
-    let win = call(&mut f, "rt_alloc", vec![osize, drop]);
-    f.push(Store(win, HWND, hwnd));
-    f.push(Store(win, CLOSED, zero));
-    f.push(Store(win, CHILDREN, kids));
-    f.push(Store(win, FIRST_TEXT, zero));
+    let win = call(&mut f, "rt_alloc", vec![osize, drop]); // zeroed
+    for (off, v) in [(HWND, hwnd), (KIND, column), (WIDGETS, widgets), (CALLS, calls)] {
+        f.push(Store(win, off, v));
+    }
     // the widgets' font: the system message font at the window's DPI, deleted on WM_NCDESTROY
     let (ncm_size, wdpi) = (k(&mut f, NCM_SIZE), user(&mut f, "GetDpiForWindow", vec![hwnd]));
     let (ncm, wdpi, spi) = (call(&mut f, "rt_mem_alloc", vec![ncm_size]), dword(&mut f, wdpi), k(&mut f, SPI_GETNONCLIENTMETRICS));
@@ -184,6 +248,10 @@ fn rt_ui_window(threaded: bool) -> Func {
     f.push(CallImport(None, USER32, "SetWindowLongPtrW", vec![hwnd, idx, win]));
     let cur = data(&mut f, "ui_window");
     f.push(Store(cur, 0, win));
+    let letter = data(&mut f, "ui_one_letter");
+    let line = call(&mut f, "ui_measure", vec![letter]);
+    let line = bin(&mut f, BinOp::Shr, line, c32);
+    f.push(Store(win, LINE, line));
     f.push(Ret(Some(win)));
     f.finish()
 }
@@ -203,8 +271,8 @@ fn ui_window_drop() -> Func {
     f.switch_to(gone);
     let (cur, zero) = (data(&mut f, "ui_window"), k(&mut f, 0));
     f.push(Store(cur, 0, zero));
-    let kids = load(&mut f, win, CHILDREN);
-    f.push(Call(None, "rt_dec".into(), vec![kids]));
+    let list = load(&mut f, win, WIDGETS);
+    f.push(Call(None, "rt_dec".into(), vec![list]));
     f.push(Ret(None));
     f.finish()
 }
@@ -219,25 +287,24 @@ fn ui_check_open() -> Func {
     f.finish()
 }
 
-/// ui_focus_text(win) -> 1 after giving the keyboard focus to the window's first text box, 0 when it has none.
-fn ui_focus_text() -> Func {
-    let mut f = FnBuilder::new("ui_focus_text", 1);
-    let win = f.param(0);
-    let (has, none, one, zero) = (f.block(), f.block(), k(&mut f, 1), k(&mut f, 0));
-    let tb = load(&mut f, win, FIRST_TEXT);
-    f.push(Branch(tb, has, none));
-    f.switch_to(has);
-    f.push(CallImport(None, USER32, "SetFocus", vec![tb]));
-    f.push(Ret(Some(one)));
-    f.switch_to(none);
-    f.push(Ret(Some(zero)));
+/// ui_focus(win) -> 1 after giving the keyboard focus to the control that had it last, at first the first text field; 0
+/// when there is none or it is disabled.
+fn ui_focus() -> Func {
+    let mut f = FnBuilder::new("ui_focus", 1);
+    let (win, zero) = (f.param(0), k(&mut f, 0));
+    let h = load(&mut f, win, FOCUS);
+    let on = user(&mut f, "IsWindowEnabled", vec![h]); // 0 for no window
+    let on = dword(&mut f, on);
+    let on = cmp(&mut f, Cond::Ne, on, zero);
+    when(&mut f, on, |f| f.push(CallImport(None, USER32, "SetFocus", vec![h])));
+    f.push(Ret(Some(on)));
     f.finish()
 }
 
 /// rt_ui_run(win, loc): shows the window and runs the message loop until it is destroyed; returns at once if it
 /// already is (close() before run(), e.g. by a handler run through click()). The loop ends on the
 /// closed flag as well as on WM_QUIT, which a message box may have taken (see ui_drop_quit). The MSG buffer is
-/// per call: handlers re-enter the loop's callers (nested modal loops, run() itself). The first text box gets the focus.
+/// per call: handlers re-enter the loop's callers (nested modal loops, run() itself). The first text field gets the focus.
 fn rt_ui_run() -> Func {
     let mut f = FnBuilder::new("rt_ui_run", 2);
     let (win, open, closed_already) = (f.param(0), f.block(), f.block());
@@ -249,7 +316,7 @@ fn rt_ui_run() -> Func {
     let (hwnd, show) = (load(&mut f, win, HWND), k(&mut f, 10)); // SW_SHOWDEFAULT
     f.push(CallImport(None, USER32, "ShowWindow", vec![hwnd, show]));
     f.push(CallImport(None, USER32, "UpdateWindow", vec![hwnd]));
-    f.push(Call(None, "ui_focus_text".into(), vec![win]));
+    f.push(Call(None, "ui_focus".into(), vec![win]));
     let size = k(&mut f, MSG_SIZE);
     let msg = call(&mut f, "rt_mem_alloc", vec![size]);
     let (head, get, keys, dispatch, done) = (f.block(), f.block(), f.block(), f.block(), f.block());
@@ -264,17 +331,10 @@ fn rt_ui_run() -> Func {
     let (quit, failed) = (cmp(&mut f, Cond::E, r, zero), cmp(&mut f, Cond::E, r, error));
     let stop = bin(&mut f, BinOp::Or, quit, failed);
     f.push(Branch(stop, done, keys));
-    // Keyboard navigation (Tab, Shift+Tab, Space on a button) as in a dialog. Esc is dropped: a multi-line edit that
-    // has been in dialog mode answers it by posting WM_CLOSE to its parent, closing the window and losing the text.
+    // Not IsDialogMessageW: it selects a whole text box when Tab comes to it (the next key would replace the text), makes
+    // edits answer Esc by closing their parent, and moves the focus with the arrow keys.
     f.switch_to(keys);
-    let (m, w) = (load(&mut f, msg, MSG_MESSAGE), load(&mut f, msg, MSG_WPARAM));
-    let (m, keydown, esc) = (dword(&mut f, m), k(&mut f, WM_KEYDOWN), k(&mut f, 0x1b)); // VK_ESCAPE
-    let (is_key, is_esc) = (cmp(&mut f, Cond::E, m, keydown), cmp(&mut f, Cond::E, w, esc));
-    let (escape, dialog) = (bin(&mut f, BinOp::And, is_key, is_esc), f.block());
-    f.push(Branch(escape, head, dialog));
-    f.switch_to(dialog);
-    let used = user(&mut f, "IsDialogMessageW", vec![hwnd, msg]);
-    let used = dword(&mut f, used);
+    let used = call(&mut f, "ui_key", vec![win, msg]);
     f.push(Branch(used, head, dispatch));
     f.switch_to(dispatch);
     f.push(CallImport(None, USER32, "TranslateMessage", vec![msg]));
@@ -317,39 +377,6 @@ fn rt_ui_set_title() -> Func {
     let (hwnd, no) = (load(&mut f, win, HWND), k(&mut f, 0));
     let t = call(&mut f, "ui_wstr", vec![s, no]);
     f.push(CallImport(None, USER32, "SetWindowTextW", vec![hwnd, t]));
-    f.push(Call(None, "rt_mem_free".into(), vec![t]));
-    f.push(Ret(None));
-    f.finish()
-}
-
-/// rt_ui_alert(msg, loc): an OK message box, modal to the window while it is open.
-fn rt_ui_alert(threaded: bool) -> Func {
-    let mut f = FnBuilder::new("rt_ui_alert", 2);
-    let (msg, loc) = (f.param(0), f.param(1));
-    let (owner, zero) = (f.vreg(), k(&mut f, 0));
-    if threaded {
-        let tls = call(&mut f, "os_tls_get", vec![]);
-        let main = load(&mut f, tls, crate::runtime::TLS_IS_MAIN);
-        let not_main = cmp(&mut f, Cond::E, main, zero);
-        panic_if(&mut f, not_main, "msg_ui_main_thread", loc);
-    }
-    let t = call(&mut f, "ui_wstr", vec![msg, zero]);
-    f.push(Copy(owner, zero));
-    let (has, own, show) = (f.block(), f.block(), f.block());
-    let cur = data(&mut f, "ui_window");
-    let win = load(&mut f, cur, 0);
-    f.push(Branch(win, has, show));
-    f.switch_to(has);
-    let closed = load(&mut f, win, CLOSED);
-    f.push(Branch(closed, show, own));
-    f.switch_to(own);
-    let hwnd = load(&mut f, win, HWND);
-    f.push(Copy(owner, hwnd));
-    f.push(Jump(show));
-    f.switch_to(show);
-    f.push(Call(None, "ui_drop_quit".into(), vec![]));
-    let title = data(&mut f, "ui_alert_title");
-    f.push(CallImport(None, USER32, "MessageBoxW", vec![owner, t, title, zero])); // MB_OK
     f.push(Call(None, "rt_mem_free".into(), vec![t]));
     f.push(Ret(None));
     f.finish()
@@ -454,10 +481,10 @@ pub(crate) fn ui_crlf_to_lf() -> Func {
     f.finish()
 }
 
-/// The target-independent helpers: the text box's line endings, the canvas's unit scaling and the leak box's
-/// widening (also run by the Linux unit tests).
+/// The target-independent helpers: the text box's line endings, the canvas's unit scaling, the leak box's
+/// widening and doubled `&` (also run by the Linux unit tests).
 pub fn add_portable_helpers(m: &mut Module) {
-    m.funcs.extend([ui_cstr(), ui_crlf_to_lf(), ui_scale(), ui_widen()]);
+    m.funcs.extend([ui_cstr(), ui_crlf_to_lf(), ui_scale(), ui_widen(), widgets::ui_amp()]);
 }
 
 /// ui_panic_box(name, line, msg): rt_panic's `panic at <name>:<line>: <msg>` in an error message box (title
@@ -492,6 +519,7 @@ fn ui_panic_box(threaded: bool) -> Func {
     }
     let text = call(&mut f, "rt_utf8_to_utf16", vec![buf]); // 0 (no text) for invalid UTF-8
     f.push(Call(None, "ui_drop_quit".into(), vec![]));
+    f.push(CallImport(None, USER32, "ReleaseCapture", vec![])); // a canvas on_click may have failed: the box needs the mouse
     let (zero, title, icon) = (k(&mut f, 0), data(&mut f, "ui_panic_title"), k(&mut f, 0x2010)); // MB_OK | MB_ICONERROR | MB_TASKMODAL
     f.push(CallImport(None, USER32, "MessageBoxW", vec![zero, text, title, icon]));
     f.push(Ret(None));
@@ -508,6 +536,7 @@ fn ui_final_box() -> Func {
     f.push(Store(panicking, 0, one));
     let (buf, quit) = (data(&mut f, "ui_final_msg"), k(&mut f, WM_QUIT)); // written, never read
     f.push(CallImport(None, USER32, "PeekMessageW", vec![buf, zero, quit, quit, one])); // PM_REMOVE
+    f.push(CallImport(None, USER32, "ReleaseCapture", vec![]));
     f.push(CallImport(None, USER32, "MessageBoxW", vec![zero, text, title, flags]));
     f.push(Ret(None));
     f.finish()
@@ -595,188 +624,71 @@ fn clamp0(f: &mut FnBuilder, v: V) -> V {
     r
 }
 
-/// ui_layout(win): stacks the widgets top to bottom in creation order, full width, MARGIN apart and from the edges;
-/// fixed ones are BUTTON_HEIGHT high, the others share the rest equally (sizes scaled by the window's DPI).
-fn ui_layout() -> Func {
-    let mut f = FnBuilder::new("ui_layout", 1);
-    let win = f.param(0);
-    let (hwnd, size) = (load(&mut f, win, HWND), k(&mut f, RECT_SIZE));
-    let r = call(&mut f, "rt_mem_alloc", vec![size]);
-    f.push(CallImport(None, USER32, "GetClientRect", vec![hwnd, r]));
-    let right_bottom = load(&mut f, r, RECT_RIGHT); // left and top are 0
-    f.push(Call(None, "rt_mem_free".into(), vec![r]));
-    let (low, c32, one, c96) = (k(&mut f, 0xffff_ffff), k(&mut f, 32), k(&mut f, 1), k(&mut f, 96));
-    let (cw, ch) = (bin(&mut f, BinOp::And, right_bottom, low), bin(&mut f, BinOp::Shr, right_bottom, c32));
-    let dpi = user(&mut f, "GetDpiForWindow", vec![hwnd]);
-    let dpi = dword(&mut f, dpi);
-    let (margin, bh) = (f.vreg(), f.vreg());
-    for (dst, px) in [(margin, MARGIN), (bh, BUTTON_HEIGHT)] {
-        let v = k(&mut f, px);
-        let v = bin(&mut f, BinOp::Mul, v, dpi);
-        f.push(Div(dst, v, c96));
-    }
-    let kids = load(&mut f, win, CHILDREN);
-    let (n, fixed) = (load(&mut f, kids, 16), f.vreg());
-    let zero = k(&mut f, 0);
-    f.push(Copy(fixed, zero));
-    count_loop(&mut f, n, 1, |f, i| {
-        let a = elem_at(f, kids, i);
-        let c = load(f, a, 0);
-        let x = load(f, c, FIXED);
-        f.push(Bin(BinOp::Add, fixed, fixed, x));
-    });
-    // free height = ch - margin * (n + 1) - fixed * bh, shared by the others
-    let n1 = bin(&mut f, BinOp::Add, n, one);
-    let gaps = bin(&mut f, BinOp::Mul, margin, n1);
-    let taken = bin(&mut f, BinOp::Mul, fixed, bh);
-    let free = bin(&mut f, BinOp::Sub, ch, gaps);
-    let free = bin(&mut f, BinOp::Sub, free, taken);
-    let free = clamp0(&mut f, free);
-    let (flex, each, share, place) = (bin(&mut f, BinOp::Sub, n, fixed), f.vreg(), f.block(), f.block());
-    f.push(Copy(each, zero));
-    f.push(Branch(flex, share, place));
-    f.switch_to(share);
-    f.push(Div(each, free, flex));
-    f.push(Jump(place));
-    f.switch_to(place);
-    let width = bin(&mut f, BinOp::Sub, cw, margin);
-    let width = bin(&mut f, BinOp::Sub, width, margin);
-    let width = clamp0(&mut f, width);
-    let y = f.vreg();
-    f.push(Copy(y, margin));
-    // MoveWindow may re-enter the window procedure (child notifications): only vregs and the live list are used
-    count_loop(&mut f, n, 1, |f, i| {
-        let a = elem_at(f, kids, i);
-        let c = load(f, a, 0);
-        let (x, h) = (load(f, c, FIXED), f.vreg());
-        let d = bin(f, BinOp::Sub, bh, each);
-        let d = bin(f, BinOp::Mul, d, x);
-        f.push(Bin(BinOp::Add, h, each, d)); // bh if fixed, else each
-        let hw = load(f, c, HWND);
-        f.push(CallImport(None, USER32, "MoveWindow", vec![hw, margin, y, width, h, one]));
-        f.push(Bin(BinOp::Add, y, y, h));
-        f.push(Bin(BinOp::Add, y, y, margin));
-    });
-    f.push(Ret(None));
-    f.finish()
-}
-
-/// ui_widget(win, class, text, style, ex_style, fixed, loc) -> widget: a child window of `class` (UTF-16) with the
-/// next control id and the window's font, appended to the window's widgets; the layout is redone at once, so the
-/// widget has its size before the window is shown (click() needs it).
-fn ui_widget() -> Func {
-    let mut f = FnBuilder::new("ui_widget", 7);
-    let (win, class, text, style, ex, fixed, loc) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4), f.param(5), f.param(6));
-    f.push(Call(None, "ui_check_open".into(), vec![win, loc]));
-    let (kids, first, zero, one) = (load(&mut f, win, CHILDREN), k(&mut f, FIRST_ID), k(&mut f, 0), k(&mut f, 1));
-    let n = load(&mut f, kids, 16);
-    let id = bin(&mut f, BinOp::Add, n, first);
-    let (parent, inst) = (load(&mut f, win, HWND), f.vreg());
-    f.push(CallImport(Some(inst), "kernel32.dll", "GetModuleHandleW", vec![zero]));
-    let h = user(&mut f, "CreateWindowExW", vec![ex, class, text, style, zero, zero, zero, zero, parent, id, inst, zero]);
-    let failed = cmp(&mut f, Cond::E, h, zero);
-    panic_if(&mut f, failed, "msg_ui_create", loc);
-    let (font, set_font) = (load(&mut f, win, FONT), k(&mut f, WM_SETFONT));
-    f.push(CallImport(None, USER32, "SendMessageW", vec![h, set_font, font, one]));
-    let (size, drop) = (k(&mut f, WIDGET_SIZE), f.vreg());
-    f.push(AddrFunc(drop, "ui_widget_drop".into()));
-    let w = call(&mut f, "rt_alloc", vec![size, drop]);
-    for (off, v) in [(HWND, h), (CLOSED, zero), (HANDLER, zero), (FIXED, fixed)] {
-        f.push(Store(w, off, v));
-    }
-    f.push(Call(None, "rt_inc".into(), vec![w])); // one reference for the window's list, one for the caller
-    f.push(Call(None, "rt_list_push".into(), vec![kids, w]));
-    f.push(Call(None, "ui_layout".into(), vec![win]));
-    f.push(Ret(Some(w)));
-    f.finish()
-}
-
-/// ui_widget_drop(w): releases its handler closure (normally already released on WM_NCDESTROY). The native
-/// control dies with its parent window.
+/// ui_widget_drop(w): releases its handler closures (normally already released on WM_NCDESTROY). The native control
+/// dies with its parent window.
 fn ui_widget_drop() -> Func {
     let mut f = FnBuilder::new("ui_widget_drop", 1);
     let w = f.param(0);
-    let cb = load(&mut f, w, HANDLER);
-    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    for off in [HANDLER, HANDLER2, HANDLER3] {
+        let cb = load(&mut f, w, off);
+        f.push(Call(None, "rt_dec".into(), vec![cb]));
+    }
     f.push(Ret(None));
     f.finish()
 }
 
-/// rt_ui_textbox(win, loc) -> a multi-line text box with a scroll bar and no length limit; a tab stop. The window's
-/// first one gets the focus (ui_focus_text).
+/// rt_ui_textbox(parent, loc) -> a multi-line text box with a scroll bar and no length limit; a tab stop.
 fn rt_ui_textbox() -> Func {
     let mut f = FnBuilder::new("rt_ui_textbox", 2);
-    let (win, loc) = (f.param(0), f.param(1));
-    let (class, zero) = (data(&mut f, "ui_edit_class"), k(&mut f, 0));
-    let style = k(&mut f, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
-    let ex = k(&mut f, WS_EX_CLIENTEDGE);
-    let w = call(&mut f, "ui_widget", vec![win, class, zero, style, ex, zero, loc]);
-    let (h, limit) = (load(&mut f, w, HWND), k(&mut f, EM_SETLIMITTEXT));
-    f.push(CallImport(None, USER32, "SendMessageW", vec![h, limit, zero, zero])); // 0: the maximum
-    let (first, later) = (f.block(), f.block());
-    let had = load(&mut f, win, FIRST_TEXT);
-    f.push(Branch(had, later, first));
-    f.switch_to(first);
-    f.push(Store(win, FIRST_TEXT, h));
-    f.push(Jump(later));
-    f.switch_to(later);
-    f.push(Ret(Some(w)));
-    f.finish()
-}
-
-/// rt_ui_button(win, label, loc) -> a push button.
-fn rt_ui_button() -> Func {
-    let mut f = FnBuilder::new("rt_ui_button", 3);
-    let (win, label, loc) = (f.param(0), f.param(1), f.param(2));
-    let (class, zero, one) = (data(&mut f, "ui_button_class"), k(&mut f, 0), k(&mut f, 1));
-    let style = k(&mut f, WS_CHILD | WS_VISIBLE | WS_TABSTOP); // BS_PUSHBUTTON is 0
-    let t = call(&mut f, "ui_wstr", vec![label, zero]);
-    let w = call(&mut f, "ui_widget", vec![win, class, t, style, zero, one, loc]);
-    f.push(Call(None, "rt_mem_free".into(), vec![t]));
-    f.push(Ret(Some(w)));
-    f.finish()
-}
-
-/// rt_ui_on_click(btn, f, loc): f moves in, replacing (and releasing) the previous handler. Also the canvas's on_draw.
-fn rt_ui_on_click() -> Func {
-    let mut f = FnBuilder::new("rt_ui_on_click", 3);
-    let (btn, cb, loc) = (f.param(0), f.param(1), f.param(2));
-    f.push(Call(None, "ui_check_open".into(), vec![btn, loc]));
-    let old = load(&mut f, btn, HANDLER);
-    f.push(Store(btn, HANDLER, cb));
-    f.push(Call(None, "rt_dec".into(), vec![old]));
-    f.push(Ret(None));
-    f.finish()
+    let (parent, loc) = (f.param(0), f.param(1));
+    let style = WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN;
+    let w = widget(&mut f, parent, TEXTBOX, "ui_edit_class", style, WS_EX_CLIENTEDGE, (1, 1), loc);
+    let (h, zero) = (load(&mut f, w, HWND), k(&mut f, 0));
+    widgets::send(&mut f, h, EM_SETLIMITTEXT, zero, zero); // 0: the maximum
+    first_focus(&mut f, h);
+    laid_out(f, w)
 }
 
 /// rt_ui_click(btn, loc): presses the button from code: sends the window the button's own BN_CLICKED notification
-/// (WM_COMMAND, wparam = control id | BN_CLICKED << 16, lparam = button), so the handler runs before this returns.
+/// (WM_COMMAND, BN_CLICKED in wparam, lparam = button), so the handler runs before this returns.
 /// Not BM_CLICK: that goes through mouse capture and focus, which may fail while the window is hidden or inactive.
 fn rt_ui_click() -> Func {
     let mut f = FnBuilder::new("rt_ui_click", 2);
     let (btn, loc) = (f.param(0), f.param(1));
     f.push(Call(None, "ui_check_open".into(), vec![btn, loc]));
     let h = load(&mut f, btn, HWND);
-    let (parent, id) = (user(&mut f, "GetParent", vec![h]), user(&mut f, "GetDlgCtrlID", vec![h]));
-    let (id, command) = (dword(&mut f, id), k(&mut f, WM_COMMAND)); // BN_CLICKED is 0
-    f.push(CallImport(None, USER32, "SendMessageW", vec![parent, command, id, h]));
+    let (cur, command, zero) = (data(&mut f, "ui_window"), k(&mut f, WM_COMMAND), k(&mut f, 0));
+    let win = load(&mut f, cur, 0);
+    let parent = load(&mut f, win, HWND);
+    f.push(CallImport(None, USER32, "SendMessageW", vec![parent, command, zero, h])); // BN_CLICKED is 0
     f.push(Ret(None));
     f.finish()
 }
 
-/// rt_ui_text(tb, loc) -> the text box's text as UTF-8 with `\n` line endings. Unpaired surrogates become U+FFFD.
-fn rt_ui_text() -> Func {
-    let mut f = FnBuilder::new("rt_ui_text", 2);
+/// rt_ui_text / rt_ui_input_text / rt_ui_label_text(tb, loc) -> the control's text as UTF-8 with `\n` line endings.
+fn rt_ui_text(name: &str) -> Func {
+    let mut f = FnBuilder::new(name, 2);
     let (tb, loc) = (f.param(0), f.param(1));
     f.push(Call(None, "ui_check_open".into(), vec![tb, loc]));
     let h = load(&mut f, tb, HWND);
     let n = user(&mut f, "GetWindowTextLengthW", vec![h]);
-    let (n, one, two, three) = (dword(&mut f, n), k(&mut f, 1), k(&mut f, 2), k(&mut f, 3));
+    let (n, one, two) = (dword(&mut f, n), k(&mut f, 1), k(&mut f, 2));
     let room = bin(&mut f, BinOp::Add, n, one);
     let size = bin(&mut f, BinOp::Mul, room, two);
     let w = call(&mut f, "rt_mem_alloc", vec![size]);
     let got = user(&mut f, "GetWindowTextW", vec![h, w, room]);
     let got = dword(&mut f, got);
+    let s = call(&mut f, "ui_utf8", vec![w, got]);
+    f.push(Call(None, "rt_mem_free".into(), vec![w]));
+    f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
+    f.push(Ret(Some(s)));
+    f.finish()
+}
+
+/// ui_utf8(w, n) -> new str from the n UTF-16 units at w. Unpaired surrogates become U+FFFD.
+fn ui_utf8() -> Func {
+    let mut f = FnBuilder::new("ui_utf8", 2);
+    let (w, got, three) = (f.param(0), f.param(1), k(&mut f, 3));
     // each UTF-16 unit is at most 3 UTF-8 bytes; 0 units converts to nothing
     let cap = bin(&mut f, BinOp::Mul, got, three);
     let s = str_new(&mut f, cap);
@@ -786,36 +698,32 @@ fn rt_ui_text() -> Func {
     f.push(CallImport(Some(len), "kernel32.dll", "WideCharToMultiByte", vec![utf8, zero, w, got, dst, cap, zero, zero]));
     let len = dword(&mut f, len);
     f.push(Store(s, 16, len));
-    f.push(Call(None, "rt_mem_free".into(), vec![w]));
-    f.push(Call(None, "ui_crlf_to_lf".into(), vec![s]));
     f.push(Ret(Some(s)));
     f.finish()
 }
 
-/// rt_ui_set_text(tb, s, loc): replaces the text box's text (`\n` shown as line breaks).
-fn rt_ui_set_text() -> Func {
-    let mut f = FnBuilder::new("rt_ui_set_text", 3);
+/// rt_ui_set_text / rt_ui_input_set_text(tb, s, loc): replaces the text (`\n` shown as line breaks in a text box,
+/// `crlf`). QUIET: the edit reports the change with EN_CHANGE, which is not the user's.
+fn rt_ui_set_text(name: &str, crlf: i64) -> Func {
+    let mut f = FnBuilder::new(name, 3);
     let (tb, s, loc) = (f.param(0), f.param(1), f.param(2));
     f.push(Call(None, "ui_check_open".into(), vec![tb, loc]));
-    let (h, crlf) = (load(&mut f, tb, HWND), k(&mut f, 1));
+    let (h, crlf, zero, one) = (load(&mut f, tb, HWND), k(&mut f, crlf), k(&mut f, 0), k(&mut f, 1));
     let w = call(&mut f, "ui_wstr", vec![s, crlf]);
+    f.push(Store(tb, QUIET, one));
     f.push(CallImport(None, USER32, "SetWindowTextW", vec![h, w]));
+    f.push(Store(tb, QUIET, zero));
     f.push(Call(None, "rt_mem_free".into(), vec![w]));
     f.push(Ret(None));
     f.finish()
 }
 
-/// rt_ui_canvas(win, loc) -> a drawing area (class RusterCanvas, painted by ui_canvas_proc) sharing the free height.
+/// rt_ui_canvas(parent, loc) -> a drawing area (class RusterCanvas, painted by ui_canvas_proc).
 fn rt_ui_canvas() -> Func {
     let mut f = FnBuilder::new("rt_ui_canvas", 2);
-    let (win, loc) = (f.param(0), f.param(1));
-    let (class, zero, style) = (data(&mut f, CANVAS_CLASS), k(&mut f, 0), k(&mut f, WS_CHILD | WS_VISIBLE));
-    let cv = call(&mut f, "ui_widget", vec![win, class, zero, style, zero, zero, loc]);
-    let (h, idx, font) = (load(&mut f, cv, HWND), k(&mut f, GWLP_USERDATA), load(&mut f, win, FONT));
-    f.push(Store(cv, CV_FONT, font));
-    f.push(CallImport(None, USER32, "SetWindowLongPtrW", vec![h, idx, cv]));
-    f.push(Ret(Some(cv)));
-    f.finish()
+    let (parent, loc) = (f.param(0), f.param(1));
+    let w = widget(&mut f, parent, CANVAS, CANVAS_CLASS, 0, 0, (1, 1), loc);
+    laid_out(f, w)
 }
 
 /// rt_ui_on_draw(cv, f, loc): f becomes the canvas's painter, and the canvas is repainted with it.
@@ -873,7 +781,8 @@ fn to_px(f: &mut FnBuilder, cv: V, vs: &[V]) -> Vec<V> {
     vs.iter().map(|&v| call(f, "ui_scale", vec![v, dpi, c96])).collect()
 }
 
-/// rt_ui_width / rt_ui_height(cv, loc) -> the canvas's client size in canvas units (96-DPI pixels).
+/// rt_ui_width / rt_ui_height(cv, loc) -> the canvas's client size in canvas units (96-DPI pixels). Rounded up: the layout
+/// gives a canvas the pixels of a whole number of units, which ui_scale truncated (223 units are 334 pixels at 150%).
 fn rt_ui_extent(name: &str, shift: i64) -> Func {
     let mut f = FnBuilder::new(name, 2);
     let (cv, loc) = (f.param(0), f.param(1));
@@ -887,8 +796,13 @@ fn rt_ui_extent(name: &str, shift: i64) -> Func {
     let v = bin(&mut f, BinOp::Shr, right_bottom, shift);
     let v = dword(&mut f, v);
     let (dpi, c96) = (call(&mut f, "ui_canvas_dpi", vec![cv]), k(&mut f, 96));
-    let v = call(&mut f, "ui_scale", vec![v, c96, dpi]);
-    f.push(Ret(Some(v)));
+    let one = k(&mut f, 1);
+    let up = bin(&mut f, BinOp::Sub, dpi, one);
+    let v = bin(&mut f, BinOp::Mul, v, c96);
+    let v = bin(&mut f, BinOp::Add, v, up);
+    let units = f.vreg();
+    f.push(Div(units, v, dpi));
+    f.push(Ret(Some(units)));
     f.finish()
 }
 
@@ -1027,7 +941,7 @@ fn rt_ui_draw_text() -> Func {
     f.finish()
 }
 
-/// The canvas's window procedure (Microsoft x64, like ui_wndproc). WM_PAINT runs on_draw between BeginPaint and
+/// The canvas's window procedure (Microsoft x64, like ui_wndproc). The mouse goes to ui_mouse. WM_PAINT runs on_draw between BeginPaint and
 /// EndPaint, with the device context, a black pen and brush, the window's font and a transparent text background
 /// set up on the canvas object, and afterwards puts the dc's own pen and font back and deletes what the paint made.
 /// A paint can nest (on_draw -> redraw() -> a modal loop such as alert's): the outer paint's fields are saved in
@@ -1046,9 +960,21 @@ fn ui_canvas_proc(leak_check: bool) -> Func {
     f.switch_to(live);
     let (m, wm_paint) = (dword(&mut f, msg), k(&mut f, WM_PAINT)); // a UINT
     let hit = cmp(&mut f, Cond::E, m, wm_paint);
-    f.push(Branch(hit, paint, def));
+    let (not_paint, mouse, use_mouse) = (f.block(), f.block(), f.block());
+    f.push(Branch(hit, paint, not_paint));
+    f.switch_to(not_paint);
+    let (first, three) = (k(&mut f, 0x200), k(&mut f, 3)); // WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP
+    let i = bin(&mut f, BinOp::Sub, m, first);
+    let hit = cmp(&mut f, Cond::B, i, three);
+    f.push(Branch(hit, mouse, def));
+    f.switch_to(mouse);
+    let cv = user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]);
+    f.push(Branch(cv, use_mouse, def));
+    f.switch_to(use_mouse);
+    f.push(Call(None, "ui_mouse".into(), vec![cv, m, wp, lp]));
+    f.push(Ret(Some(zero)));
     f.switch_to(paint);
-    // no object while ui_widget creates and lays out the canvas, before rt_ui_canvas sets GWLP_USERDATA
+    // no object before ui_add sets GWLP_USERDATA
     let cv = user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]);
     f.push(Branch(cv, has_cv, def));
     f.switch_to(has_cv);
@@ -1071,7 +997,9 @@ fn ui_canvas_proc(leak_check: bool) -> Func {
     }
     f.push(Store(cv, DC, dc));
     let own_pen = call(&mut f, "ui_set_color", vec![cv, dc, zero]); // black
-    let font = load(&mut f, cv, CV_FONT);
+    let cur = data(&mut f, "ui_window");
+    let win = load(&mut f, cur, 0);
+    let font = load(&mut f, win, FONT);
     let own_font = gdi(&mut f, "SelectObject", vec![dc, font]);
     f.push(CallImport(None, GDI32, "SetBkMode", vec![dc, one])); // TRANSPARENT
     let painting = data(&mut f, "ui_painting");
@@ -1128,7 +1056,7 @@ fn ui_wndproc() -> Func {
     let mut f = FnBuilder::new("ui_wndproc", 4);
     let (hwnd, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
     let (size, command, destroy, ncdestroy, ret0, def) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
-    let (activate, next_ctl) = (f.block(), f.block());
+    let (activate, timer, posted) = (f.block(), f.block(), f.block());
     let (zero, one, idx) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, GWLP_USERDATA));
     let (panicking, live) = (data(&mut f, "ui_panicking"), f.block());
     let p = load(&mut f, panicking, 0);
@@ -1136,7 +1064,7 @@ fn ui_wndproc() -> Func {
     f.switch_to(live);
     let m = dword(&mut f, msg); // a UINT: rdx's upper half is undefined
     for (code, b) in [(WM_SIZE, size), (WM_COMMAND, command), (WM_DESTROY, destroy), (WM_NCDESTROY, ncdestroy),
-        (WM_ACTIVATE, activate), (WM_NEXTDLGCTL, next_ctl)] {
+        (WM_ACTIVATE, activate), (WM_TIMER, timer), (WM_APP, posted)] {
         let (next, c) = (f.block(), k(&mut f, code));
         let hit = cmp(&mut f, Cond::E, m, c);
         f.push(Branch(hit, b, next));
@@ -1146,77 +1074,61 @@ fn ui_wndproc() -> Func {
 
     f.switch_to(size);
     let (win, lay) = (user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]), f.block());
-    f.push(Branch(win, lay, ret0));
+    let known = cmp(&mut f, Cond::Ne, win, zero);
+    let open = cmp(&mut f, Cond::Ne, wp, one); // not SIZE_MINIMIZED: no client area, everything keeps its place
+    let place = bin(&mut f, BinOp::And, known, open);
+    f.push(Branch(place, lay, ret0));
     f.switch_to(lay);
-    f.push(Call(None, "ui_layout".into(), vec![win]));
+    f.push(Call(None, "ui_layout".into(), vec![]));
     f.push(Jump(ret0));
 
-    // BN_CLICKED (notification 0 in HIWORD(wparam)) from control LOWORD(wparam), sent by that control (lparam): run
-    // that widget's on_click. Other ids (IDOK/IDCANCEL from keys, ids not ours yet), senders and widgets without a
-    // handler are ignored. The closure is
-    // held for the call: the handler may replace itself or close the window, which releases it.
+    // From a control (lparam): its notification is HIWORD(wparam). From a menu lparam is 0 and LOWORD(wparam) the item's
+    // id. Closures are held while they run: a handler may replace itself or close the window, which releases it.
     f.switch_to(command);
-    let (win, has_win, clicked, ours, has_cb) = (user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]), f.block(), f.block(), f.block(), f.block());
+    let (win, has_win, from_control, from_menu) = (user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]), f.block(), f.block(), f.block());
     f.push(Branch(win, has_win, ret0));
     f.switch_to(has_win);
-    let (c16, low16, first) = (k(&mut f, 16), k(&mut f, 0xffff), k(&mut f, FIRST_ID));
+    let (c16, low16) = (k(&mut f, 16), k(&mut f, 0xffff));
+    f.push(Branch(lp, from_control, from_menu));
+    f.switch_to(from_control);
     let note = bin(&mut f, BinOp::Shr, wp, c16);
     let note = bin(&mut f, BinOp::And, note, low16);
-    f.push(Branch(note, ret0, clicked));
-    f.switch_to(clicked);
+    f.push(Call(None, "ui_command".into(), vec![hwnd, note, lp]));
+    f.push(Jump(ret0));
+    f.switch_to(from_menu);
     let id = bin(&mut f, BinOp::And, wp, low16);
-    let i = bin(&mut f, BinOp::Sub, id, first);
-    let kids = load(&mut f, win, CHILDREN);
-    let n = load(&mut f, kids, 16);
-    let inside = cmp(&mut f, Cond::B, i, n); // unsigned: ids below FIRST_ID wrap to huge
-    f.push(Branch(inside, ours, ret0));
-    f.switch_to(ours);
-    let a = elem_at(&mut f, kids, i);
-    let w = load(&mut f, a, 0);
-    let (sender, from_it) = (load(&mut f, w, HWND), f.block());
-    let same = cmp(&mut f, Cond::E, lp, sender);
-    f.push(Branch(same, from_it, ret0));
-    f.switch_to(from_it);
-    let cb = load(&mut f, w, HANDLER);
-    f.push(Branch(cb, has_cb, ret0));
-    f.switch_to(has_cb);
-    f.push(Call(None, "rt_inc".into(), vec![cb]));
-    let code = load(&mut f, cb, 16);
-    f.push(CallInd(None, code, vec![cb]));
-    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    f.push(Call(None, "ui_call".into(), vec![id]));
     f.push(Jump(ret0));
 
-    // Activated (LOWORD(wparam) not WA_INACTIVE) and not minimized (HIWORD 0): the focus goes back to the first text
-    // box, e.g. after an alert; without one, DefWindowProcW focuses the window.
+    f.switch_to(timer);
+    f.push(Call(None, "ui_call".into(), vec![wp]));
+    f.push(Jump(ret0));
+
+    f.switch_to(posted);
+    f.push(Call(None, "ui_notified".into(), vec![wp, lp]));
+    f.push(Jump(ret0));
+
+    // Deactivated: remember which control has the focus. Activated (LOWORD(wparam) not WA_INACTIVE) and not minimized
+    // (HIWORD 0): it gets it back, e.g. after an alert; without one, DefWindowProcW focuses the window.
     f.switch_to(activate);
-    let (win, has_win, active) = (user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]), f.block(), f.block());
+    let (win, has_win, active, inactive, restore) = (user(&mut f, "GetWindowLongPtrW", vec![hwnd, idx]), f.block(), f.block(), f.block(), f.block());
     f.push(Branch(win, has_win, def));
     f.switch_to(has_win);
     let (low16, c16) = (k(&mut f, 0xffff), k(&mut f, 16));
     let (state, minimized) = (bin(&mut f, BinOp::And, wp, low16), bin(&mut f, BinOp::Shr, wp, c16));
     let minimized = bin(&mut f, BinOp::And, minimized, low16);
-    let restored = cmp(&mut f, Cond::E, minimized, zero);
-    let state = cmp(&mut f, Cond::Ne, state, zero);
-    let focus = bin(&mut f, BinOp::And, state, restored);
-    f.push(Branch(focus, active, def));
+    f.push(Branch(state, active, inactive));
+    f.switch_to(inactive);
+    let now = user(&mut f, "GetFocus", vec![]);
+    let ours = user(&mut f, "IsChild", vec![hwnd, now]);
+    let ours = dword(&mut f, ours);
+    when(&mut f, ours, |f| f.push(Store(win, FOCUS, now)));
+    f.push(Jump(def));
     f.switch_to(active);
-    let done = call(&mut f, "ui_focus_text", vec![win]);
+    f.push(Branch(minimized, def, restore));
+    f.switch_to(restore);
+    let done = call(&mut f, "ui_focus", vec![win]);
     f.push(Branch(done, ret0, def));
-
-    // A multi-line edit asks for the next (wparam 1: previous) control on Tab; as DefDlgProcW does: lparam's LOWORD
-    // 1 means wparam is the control itself.
-    f.switch_to(next_ctl);
-    let (low16, by_handle, step) = (k(&mut f, 0xffff), f.block(), f.block());
-    let handle = bin(&mut f, BinOp::And, lp, low16);
-    f.push(Branch(handle, by_handle, step));
-    f.switch_to(by_handle);
-    f.push(CallImport(None, USER32, "SetFocus", vec![wp]));
-    f.push(Jump(ret0));
-    f.switch_to(step);
-    let (now, back) = (user(&mut f, "GetFocus", vec![]), cmp(&mut f, Cond::Ne, wp, zero));
-    let to = user(&mut f, "GetNextDlgTabItem", vec![hwnd, now, back]);
-    f.push(CallImport(None, USER32, "SetFocus", vec![to]));
-    f.push(Jump(ret0));
 
     f.switch_to(destroy);
     f.push(CallImport(None, USER32, "PostQuitMessage", vec![zero]));
@@ -1229,22 +1141,31 @@ fn ui_wndproc() -> Func {
     f.push(Branch(win, mark, def));
     f.switch_to(mark);
     f.push(Store(win, CLOSED, one));
-    let (font, kids) = (load(&mut f, win, FONT), load(&mut f, win, CHILDREN));
-    f.push(Call(None, "rt_inc".into(), vec![kids])); // the releases could free the window and its list
-    let n = load(&mut f, kids, 16);
+    let (font, list) = (load(&mut f, win, FONT), load(&mut f, win, WIDGETS));
+    let own = [CALLS, ON_KEY].map(|off| load(&mut f, win, off)); // read before a release can free the window
+    for off in [CALLS, ON_KEY] {
+        f.push(Store(win, off, zero));
+    }
+    f.push(Call(None, "rt_inc".into(), vec![list])); // the releases could free the window and its list
+    let n = load(&mut f, list, 16);
     count_loop(&mut f, n, 1, |f, i| {
-        let a = elem_at(f, kids, i);
+        let a = elem_at(f, list, i);
         let w = load(f, a, 0);
         f.push(Store(w, CLOSED, one));
     });
+    for v in own {
+        f.push(Call(None, "rt_dec".into(), vec![v]));
+    }
     count_loop(&mut f, n, 1, |f, i| {
-        let a = elem_at(f, kids, i);
+        let a = elem_at(f, list, i);
         let w = load(f, a, 0);
-        let cb = load(f, w, HANDLER);
-        f.push(Store(w, HANDLER, zero));
-        f.push(Call(None, "rt_dec".into(), vec![cb]));
+        for off in [HANDLER, HANDLER2, HANDLER3] {
+            let cb = load(f, w, off);
+            f.push(Store(w, off, zero));
+            f.push(Call(None, "rt_dec".into(), vec![cb]));
+        }
     });
-    f.push(Call(None, "rt_dec".into(), vec![kids]));
+    f.push(Call(None, "rt_dec".into(), vec![list]));
     f.push(CallImport(None, GDI32, "DeleteObject", vec![font]));
     f.push(Jump(def));
 
@@ -1259,12 +1180,13 @@ fn ui_wndproc() -> Func {
 }
 
 pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
-    m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus_text(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
-        rt_ui_alert(threaded), ui_drop_quit(), ui_wstr(), ui_panic_box(threaded), ui_final_box(), ui_oom_box(), ui_leak_box(threaded), ui_layout(), ui_wndproc(),
-        ui_widget(), ui_widget_drop(), rt_ui_textbox(), rt_ui_button(), rt_ui_on_click(), rt_ui_click(), rt_ui_text(),
-        rt_ui_set_text(), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(), rt_ui_extent("rt_ui_width", 0),
-        rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(), rt_ui_line(), rt_ui_rect(),
-        rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);
+    m.funcs.extend([rt_ui_window(threaded), ui_window_drop(), ui_check_open(), ui_focus(), rt_ui_run(), rt_ui_close(), rt_ui_set_title(),
+        ui_drop_quit(), ui_wstr(), ui_utf8(), ui_panic_box(threaded), ui_final_box(), ui_oom_box(), ui_leak_box(threaded), ui_wndproc(),
+        ui_widget_drop(), rt_ui_textbox(), rt_ui_click(), rt_ui_text("rt_ui_text"), rt_ui_text("rt_ui_input_text"), rt_ui_text("rt_ui_label_text"),
+        rt_ui_set_text("rt_ui_set_text", 1), rt_ui_set_text("rt_ui_input_set_text", 0), rt_ui_canvas(), rt_ui_on_draw(), rt_ui_redraw(),
+        rt_ui_extent("rt_ui_width", 0), rt_ui_extent("rt_ui_height", 32), ui_canvas_dpi(), ui_canvas_dc(), ui_set_color(), rt_ui_color(),
+        rt_ui_line(), rt_ui_rect(), rt_ui_fill_rect(), rt_ui_draw_text(), ui_canvas_proc(leak_check)]);
+    widgets::add_widgets(m, leak_check, threaded);
     add_portable_helpers(m);
     for (n, s) in [("msg_ui_closed", "the window is closed"), ("msg_ui_draw_outside", "draw outside on_draw"),
         ("msg_ui_one_window", "only one window is supported"), ("msg_ui_create", "cannot create the window")] {
@@ -1275,7 +1197,7 @@ pub fn add_ui_windows(m: &mut Module, leak_check: bool, threaded: bool) {
     }
     for (n, s) in [(CLASS_NAME, "RusterWindow"), ("ui_alert_title", "Ruster"), ("ui_panic_title", "Ruster panic"),
         ("ui_edit_class", "EDIT"), ("ui_button_class", "BUTTON"), (CANVAS_CLASS, "RusterCanvas"),
-        ("ui_oom_text", "Ruster: out of memory"), ("ui_leak_title", "Ruster leak check"), ("ui_leak_gdi_text", "leak: gdi objects")] {
+        ("ui_one_letter", "X"), ("ui_oom_text", "Ruster: out of memory"), ("ui_leak_title", "Ruster leak check"), ("ui_leak_gdi_text", "leak: gdi objects")] {
         m.rodata.push((n.into(), wide(s)));
     }
     for (n, size) in [("ui_window_made", 8), ("ui_window", 8), ("ui_panicking", 8), ("ui_painting", 8), ("ui_wndclass", WC_SIZE),
@@ -1376,19 +1298,29 @@ mod tests {
         assert_eq!((wp.abi, wp.params.len()), (crate::ir::Abi::Win64, 4));
     }
 
-    /// A click handler runs on a reference of its own (it may replace itself or close the window, which releases
-    /// it), and WM_NCDESTROY marks everything closed before it releases anything.
+    /// A handler runs on a reference of its own (it may replace itself or close the window, which releases it), and
+    /// WM_NCDESTROY marks everything closed before it releases anything.
     #[test]
     fn handlers_outlive_their_release() {
         let m = windows_module(true);
-        let wp = m.funcs.iter().find(|f| f.name == "ui_wndproc").unwrap();
-        let ins: Vec<&crate::ir::Inst> = wp.blocks.iter().flatten().collect();
-        let at = ins.iter().position(|i| matches!(i, CallInd(..))).unwrap();
-        let CallInd(None, _, args) = ins[at] else { panic!() };
-        let cb = args[0];
-        assert!(matches!(ins[at - 2], Call(None, n, a) if n == "rt_inc" && a == &vec![cb]), "{:?}", &ins[at - 2..at]);
-        assert!(matches!(ins[at + 1], Call(None, n, a) if n == "rt_dec" && a == &vec![cb]), "{:?}", ins[at + 1]);
-        let first = |p: &dyn Fn(&crate::ir::Inst) -> bool| ins.iter().skip(at + 2).position(|i| p(i)).unwrap();
+        let ins = |name: &str| -> Vec<&crate::ir::Inst> { m.funcs.iter().find(|f| f.name == name).unwrap().blocks.iter().flatten().collect() };
+        for (name, handlers) in [("ui_command", 1), ("ui_notified", 3), ("ui_mouse", 2), ("ui_key", 3)] {
+            let ins = ins(name);
+            let calls: Vec<usize> = (0..ins.len()).filter(|&i| matches!(ins[i], CallInd(..))).collect();
+            assert_eq!(calls.len(), handlers, "{name}");
+            for at in calls {
+                let CallInd(None, _, args) = ins[at] else { panic!() };
+                assert!(matches!(ins[at - 2], Call(None, n, a) if n == "rt_inc" && a[..] == args[..1]), "{name}: {:?}", &ins[at - 2..at]);
+                assert!(matches!(ins[at + 1], Call(None, n, a) if n == "rt_dec" && a[..] == args[..1]), "{name}: {:?}", ins[at + 1]);
+            }
+        }
+        // a menu item's or timer's: taken out of the (held) list while it runs, then put back
+        let ins2 = ins("ui_call");
+        let at = ins2.iter().position(|i| matches!(i, CallInd(..))).unwrap();
+        assert!(ins2[..at].iter().any(|i| matches!(i, Store(_, 0, _))) && ins2[at..].iter().any(|i| matches!(i, Store(_, 0, _))));
+        assert!(matches!(ins2[at - 2], Call(None, n, _) if n == "rt_inc"));
+        let ins = ins("ui_wndproc");
+        let first = |p: &dyn Fn(&crate::ir::Inst) -> bool| ins.iter().position(|i| p(i)).unwrap();
         let closed = first(&|i| matches!(i, Store(_, CLOSED, _)));
         let release = first(&|i| matches!(i, Call(_, n, _) if n == "rt_dec"));
         let font = first(&|i| matches!(i, CallImport(_, _, "DeleteObject", _)));
@@ -1440,6 +1372,9 @@ mod tests {
             let ins: Vec<&crate::ir::Inst> = cp.blocks.iter().flatten().collect();
             let at = |sym: &str| ins.iter().enumerate().filter(|(_, i)| matches!(i, CallImport(_, _, s, _) if *s == sym)).map(|(n, _)| n).collect::<Vec<_>>();
             let (count, begin, end) = (at("GetGuiResources"), at("BeginPaint"), at("EndPaint"));
+            // a paint in which widgets are made is not judged
+            let layout = m.funcs.iter().find(|f| f.name == "ui_layout").unwrap();
+            assert_eq!(layout.blocks.iter().flatten().any(|i| matches!(i, AddrData(_, n) if n == "ui_gdi_paints")), leak);
             if !leak {
                 assert!(count.is_empty());
                 assert!(!m.rodata.iter().any(|(n, _)| n == "leak_gdi"));
@@ -1469,7 +1404,7 @@ mod tests {
     }
 
     /// Canvas coordinates are 96-DPI units: every drawing call scales each coordinate to device pixels with the
-    /// canvas's DPI (rect/fill_rect scale both corners, so neighbours tile), width()/height() scale back.
+    /// canvas's DPI (rect/fill_rect scale both corners, so neighbours tile), width()/height() scale back, rounding up.
     #[test]
     fn canvas_units_follow_the_dpi() {
         let m = windows_module(true);
@@ -1477,7 +1412,7 @@ mod tests {
             let f = m.funcs.iter().find(|f| f.name == name).unwrap();
             f.blocks.iter().flatten().filter(|i| matches!(i, Call(_, n, _) if n == "ui_scale")).count()
         };
-        for (name, n) in [("rt_ui_line", 4), ("rt_ui_rect", 4), ("rt_ui_fill_rect", 4), ("rt_ui_draw_text", 2), ("rt_ui_width", 1), ("rt_ui_height", 1)] {
+        for (name, n) in [("rt_ui_line", 4), ("rt_ui_rect", 4), ("rt_ui_fill_rect", 4), ("rt_ui_draw_text", 2), ("rt_ui_circle", 4), ("rt_ui_fill_circle", 4), ("rt_ui_width", 0), ("rt_ui_height", 0)] {
             assert_eq!(scales(name), n, "{name}");
             assert!(calls(&m, name, "ui_canvas_dpi"), "{name}");
         }
@@ -1485,20 +1420,21 @@ mod tests {
         assert!(f.blocks.iter().flatten().any(|i| matches!(i, CallImport(_, _, "GetDpiForWindow", _))));
     }
 
-    /// WM_COMMAND runs a handler only when lparam is that widget's own HWND (IDOK/IDCANCEL from keys carry 0).
+    /// WM_COMMAND with lparam 0 is from a menu (IDOK/IDCANCEL below FIRST_ID are nobody's), else from that control.
     #[test]
     fn command_checks_the_sender() {
         let m = windows_module(true);
         let wp = m.funcs.iter().find(|f| f.name == "ui_wndproc").unwrap();
         let lp = wp.params[3];
-        let ins: Vec<&crate::ir::Inst> = wp.blocks.iter().flatten().collect();
-        let at = ins.iter().position(|i| matches!(i, CallInd(..))).unwrap();
-        assert!(ins[..at].iter().any(|i| matches!(i, Cmp(Cond::E, _, a, b) if *a == lp || *b == lp)));
+        let calls = |b: &u32, name: &str| wp.blocks[*b as usize].iter().any(|i| matches!(i, Call(_, n, _) if n == name));
+        assert!(wp.blocks.iter().flatten().any(|i| matches!(i, Branch(v, a, b) if *v == lp && calls(a, "ui_command") && calls(b, "ui_call"))));
+        let f = m.funcs.iter().find(|f| f.name == "ui_call").unwrap();
+        assert!(f.blocks.iter().flatten().any(|i| matches!(i, Cmp(Cond::Ae, ..))));
+        const { assert!(FIRST_ID > 2) };
     }
 
-    /// Keyboard: the window is a control parent, the loop gives keys to IsDialogMessageW first (Tab between tab
-    /// stops; the text box is one), and the first text box gets the focus when the window is shown or activated.
-    /// A multi-line edit asks its parent for the next control with WM_NEXTDLGCTL.
+    /// Keyboard: the window is a control parent, the loop gives keys to ui_key first and dispatches the others, and the
+    /// first text field gets the focus when the window is shown or activated.
     #[test]
     fn keyboard_navigation() {
         let m = windows_module(true);
@@ -1514,22 +1450,15 @@ mod tests {
         assert_eq!(c[&import_args("rt_ui_window", "AdjustWindowRectExForDpi")[0][3]], WS_EX_CONTROLPARENT);
         let c = consts("rt_ui_textbox");
         assert!(c.values().any(|&v| v & WS_TABSTOP != 0 && v & ES_MULTILINE != 0));
-        // IsDialogMessageW's block goes on to TranslateMessage's only when it returned 0
         let blocks = &func("rt_ui_run").blocks;
-        let has = |b: &Vec<crate::ir::Inst>, sym: &str| b.iter().any(|i| matches!(i, CallImport(_, _, s, _) if *s == sym));
-        let dialog = blocks.iter().find(|b| has(b, "IsDialogMessageW")).unwrap();
-        let Some(Branch(_, _, no)) = dialog.last() else { panic!("{:?}", dialog.last()) };
-        assert!(has(&blocks[*no as usize], "TranslateMessage") && !has(dialog, "TranslateMessage"));
-        // Esc never reaches the edit (WM_CLOSE from dialog mode): its branch goes back to GetMessageW
-        let keys = blocks.iter().position(|b| b.iter().any(|i| matches!(i, Const(_, 0x1b)))).unwrap();
-        let Some(Branch(_, esc, _)) = blocks[keys].last() else { panic!() };
-        let esc = &blocks[*esc as usize];
-        assert!(!has(esc, "TranslateMessage") && !has(esc, "DispatchMessageW") && !has(esc, "IsDialogMessageW"));
-        assert!(calls(&m, "rt_ui_run", "ui_focus_text") && calls(&m, "ui_wndproc", "ui_focus_text"));
-        assert_eq!(import_args("ui_focus_text", "SetFocus").len(), 1);
-        assert_eq!(import_args("ui_wndproc", "GetNextDlgTabItem").len(), 1);
-        let c = consts("ui_wndproc");
-        assert!(c.values().any(|&v| v == WM_ACTIVATE) && c.values().any(|&v| v == WM_NEXTDLGCTL));
+        let keys = blocks.iter().find(|b| b.iter().any(|i| matches!(i, Call(_, n, _) if n == "ui_key"))).unwrap();
+        let Some(Branch(_, _, no)) = keys.last() else { panic!("{:?}", keys.last()) };
+        for sym in ["TranslateMessage", "DispatchMessageW"] {
+            assert!(blocks[*no as usize].iter().any(|i| matches!(i, CallImport(_, _, s, _) if *s == sym)), "{sym}");
+        }
+        assert!(import_args("rt_ui_run", "IsDialogMessageW").is_empty());
+        assert!(calls(&m, "rt_ui_run", "ui_focus") && calls(&m, "ui_wndproc", "ui_focus"));
+        assert_eq!(import_args("ui_key", "GetNextDlgTabItem").len(), 1);
     }
 
     /// GUI programs have no console: out of memory and a --leak-check report also show a message box, through
