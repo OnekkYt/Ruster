@@ -6,8 +6,8 @@ not here does not exist. The compiler `ruster` turns `app.rus` into a native Lin
 (console) or, with `use ui`, a window program. Memory is managed automatically (reference counting).
 
 How to read the examples: a block with `fn main` is a whole program. In a block without it, the lines are statements
-that belong inside `fn main():`. `# -> x` shows what `print` of that expression writes, `# error: x` the exact compile error, `# panic: x` the exact message when the program fails
-while running. All examples were compiled and run.
+that belong inside `fn main():`. `# -> x` shows what `print` of that expression writes, `# error: x` the exact compile error, `# fix: x` the correct line, `# panic: x` the exact message
+of a program that fails while running. A test of the compiler builds every one of these blocks, runs those that build, and compares the texts.
 
 ## 1. The rules that prevent most mistakes
 
@@ -39,18 +39,20 @@ while running. All examples were compiled and run.
 19. There is no `null`. A value that may be missing has type `T?`; get it out with `if let`, `match` or `.unwrap()`. You cannot
     use it like a `T`. `x == none` and `x != none` work, but after the test `x` still is a `T?`; there is no `is`.
 20. No exceptions. A function that can fail returns `T!` (or `!` for no value) and does `return error("why")`. The caller must use `try`,
-    `match` with `ok`/`err`, or `.unwrap()`. A `T!` that is ignored is an error.
+    `match` with `ok`/`err`, or `.unwrap()`. A `T!` that is ignored is an error. In `match`, `err` always needs a name or `_` (`err e:`, `err _:`); `ok` needs one for `T!`
+    (`ok v:`) and must have none for `!` (`ok:`).
 21. `try` works only inside a function that itself returns `T!` or `!`. So not in `main` and not in `fn()` handlers: use `match` there.
 22. An empty `[]`, `{}`, `none` or `channel()` needs a type: `let xs: list[int] = []`, `let m: map[str, int] = {}`.
 23. `xs.remove(i)` takes an **index**, not a value: `xs.remove(0)` removes the first item; `xs.pop()` the last. Negative indexes panic:
     the last item is `xs[xs.len() - 1]`. No slices `xs[a:b]`: use `xs.slice(a, b)`. Text cannot be indexed: `s.slice(i, i + 1)` or `for c in s:`.
 24. `xs.sort()` and `xs.reverse()` change the list and return nothing; there is no `sorted`. Length is `xs.len()`, not `len(xs)`.
-25. A closure is `fn(a: int) -> int: return a + 1`: types are required, and so is `return`. If its body is a block inside a call, the
-    call's `)` stands on its own line below the block.
+25. A closure is `fn(a: int) -> int: return a + 1`: types are required, and so is `return`. If its body is a block inside brackets, what
+    follows it (`)`, `]`, `}` or `,`) stands on its own line below the block.
 26. Only names can be called: `handlers[0]()`, `p.action()` and `make()(1)` are errors. First `let f = handlers[0]`, then `f()`.
 27. Structs, lists and maps are shared, not copied, by `=` and by calls. `copy(x)` makes an independent one.
 28. If a child points to its parent, that field must be `weak parent: Node`, or the memory is never freed.
-29. `s.len()`, `slice` and `find` count bytes, not characters: `"ż".len()` is 2. `for c in s:` gives whole characters.
+29. `s.len()`, `slice` and `find` count bytes, not characters: `"ż".len()` is 2. `for c in s:` gives whole characters, `slice` can cut
+    one in half.
 30. Tools must be imported: `use fs`, `use io`, `use time`, `use random`, `use os`, `use ui`. There is no `math`, `json`, `re`, `http` or package manager.
 
 ## 2. First programs
@@ -86,60 +88,22 @@ Hello, Eve!
 Functions, structs and enums may be used before they are declared. Comments start with `#`. `print` cannot leave the cursor on
 the line, so put a prompt on its own line.
 
-## 3. Grammar
+## 3. Build, run, check
 
-Read from the parser. `{ x }` = any number, `[ x ]` = optional, `x , ...` = separated by commas (a comma after the last is allowed),
-`NL` = end of line, `BLOCK{ x }` = one or more indented lines.
-
-```text
-file      = { "use" NAME NL } { struct | enum | fn }
-struct    = "struct" NAME ":" BLOCK{ ["weak"] NAME ":" type NL }            # at least one field
-enum      = "enum" NAME ":" BLOCK{ NAME [ "(" NAME ":" type , ... ")" ] NL }
-fn        = "fn" NAME "(" [ NAME ":" type , ... ] ")" [ "->" ( "!" | type ) ] block
-type      = "fn" "(" [ type , ... ] ")" [ "->" ( "!" | type ) ]
-          | ( NAME | MODULE "." NAME | "list" "[" type "]" | "map" "[" type "," type "]" | "channel" "[" type "]" ) { "?" | "!" }
-block     = ":" simple NL | ":" NL BLOCK{ statement }
-simple    = ( "let" | "var" ) NAME [ ":" type ] "=" expr
-          | place ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expr           # place: a name, x.field or x[i]
-          | "return" [ expr ] | "break" | "continue" | expr
-statement = simple NL
-          | "if" expr block { "elif" expr block } [ "else" block ]
-          | "if" "let" NAME "=" expr block [ "else" block ]                 # expr has type T?
-          | "while" expr block
-          | "for" NAME "in" expr [ ".." expr ] block
-          | "match" expr ":" BLOCK{ pattern block }
-pattern   = VARIANT [ "(" NAME , ... ")" ] | "some" NAME | "none" | "ok" [ NAME ] | "err" NAME | [ "-" ] LITERAL | "_"
-expr      = closure | literal | NAME | "(" expr ")" | "[" [ expr , ... ] "]" | "{" [ expr ":" expr , ... ] "}"
-          | FUNCTION "(" [ expr , ... ] ")" | STRUCT "(" NAME ":" expr , ... ")" | ENUM "." VARIANT [ "(" NAME ":" expr , ... ")" ]
-          | expr "." FIELD | expr "." METHOD "(" [ expr , ... ] ")" | expr "[" expr "]" | operators below
-closure   = "fn" "(" [ NAME ":" type , ... ] ")" [ "->" ( "!" | type ) ] block
+```sh
+ruster run app.rus                              # build and run
+ruster run app.rus -- first "second argument"   # arguments for the program: os.args()
+ruster run app.rus --leak-check                 # also report objects that were never freed
+ruster check app.rus                            # only look for errors; no output and exit code 0 if there are none
+ruster build app.rus                            # writes ./app (Linux) or app.exe (Windows)
+ruster build app.rus --target windows -o my.exe # a Windows program, also from Linux; --target linux the other way
 ```
 
-Operators, strongest first. All two-sided ones group to the left, except that level 5 cannot be chained (`a < b < c` and `a in xs == true` are errors).
-
-| Level | Operators | Types |
-|---|---|---|
-| 1 | `x.f` `x.m()` `x[i]` | |
-| 2 | `-x`, `try x` | `int`, `float`; `T!` |
-| 3 | `*` `/` `%` | two `int`, or two `float` (not `%`) |
-| 4 | `+` `-` | two `int`, two `float`; `+` also two `str` |
-| 5 | `==` `!=` `<` `<=` `>` `>=` `in` `not in` | `<` and the like: two `int`, `float` or `str`; `==` `!=`: two values of the same type; `x in xs`: see below |
-| 6 | `not x` | `bool` |
-| 7 | `and` | `bool`; the right side runs only if needed |
-| 8 | `or` | `bool`; the right side runs only if needed |
-
-Traps that follow from it: `-5.to_str()` means `-(5.to_str())`, write `(-5).to_str()`. `try f().trim()` means `try (f().trim())`, write
-`(try f()).trim()`. `not a == b` means `not (a == b)`.
-
-- `==` compares lists, maps, structs, enums and optionals by content: `P(x: 1) == P(x: 1)` is `true`. Fields that are `weak` are equal if they point to the same object. Values that
-  contain functions, threads, channels, `ui` objects or errors cannot be compared. There is no operator for "the same object".
-- `x in c` asks whether the list `c` has the value, the map `c` has the key, or the text `c` contains the text `x`; `x not in c` the opposite.
-
-- Names: ASCII letters, digits and `_`, not starting with a digit. `_` is a throwaway: it may be declared again and cannot be read.
-- Keywords, never usable as names: `fn` `struct` `enum` `use` `weak` `let` `var` `if` `elif` `else` `while` `for` `in` `return` `break` `continue` `match`
-  `and` `or` `not` `true` `false` `none` `some` `try` `ok` `err`. Everything else is free: `type`, `end`, `class` and `list` are normal names.
-- `int` literals: digits only (`1000`, no `1_000`, no `0xff`). `float` literals: `1.5`, `2.0`, `1e5`, `2.5e-3`; not `1.` or `.5`.
-- `str` literals: `"..."` on one line with the escapes `\n` `\t` `\r` `\\` `\"` and no others. Any Unicode text may stand in them.
+- Exit codes: 0 fine, 1 compile error, 101 panic, 102 leak (only with `--leak-check`), otherwise what `os.exit` was given.
+- On Windows the compiler is `ruster.exe`; the user opens a terminal in the folder of the file and types the same commands. The finished program needs nothing installed (on Linux,
+  window programs need GTK 3).
+- If you can run commands, always `ruster check` and run what you wrote; fix the first error, check again.
+- If you cannot run anything, say so to the user, and ask for the exact text of the first error line.
 
 ## 4. Types
 
@@ -152,7 +116,7 @@ Traps that follow from it: `-5.to_str()` means `-(5.to_str())`, write `(-5).to_s
 | `list[T]` | `[1, 2]` | grows; shared |
 | `map[K, V]` | `{"a": 1}` | `K` is `int` or `str`; keeps the order of insertion; shared |
 | `T?` | `none` or a `T` | no `T??`; a `T` given where `T?` is expected is wrapped by itself |
-| `T!`, `!` | a `T` (or nothing) or an error | no `T!!`; `T?!` is allowed |
+| `T!`, `!` | a `T` (or nothing) or an error | no `T!!`; `T?!` is allowed; `!` alone may stand only after `->`: a parameter, field or variable needs a `T!` |
 | `error` | `error("text")` | has the field `message: str` |
 | `fn(A, B) -> R`, `fn(A)` | function or closure | `fn() -> int?` returns an `int?`; an optional function cannot be written, use a `list[fn()]` |
 | your `struct` and `enum` names | | shared, like lists |
@@ -184,7 +148,68 @@ true.to_str()                          # -> true
 9223372036854775807 + 1                # -> panic: integer overflow
 ```
 
-## 5. Statements
+## 5. Functions and closures
+
+```ruster
+fn add(a: int, b: int) -> int:
+    return a + b
+
+fn twice(x: int) -> int: return 2 * x
+
+fn hello():                              # no result: no arrow; `return` alone leaves early
+    print("hello")                       # -> hello
+
+fn apply(xs: list[int], f: fn(int) -> int) -> list[int]:
+    let out: list[int] = []
+    for x in xs: out.push(f(x))
+    return out
+
+fn counter() -> fn() -> int:
+    var n = 0
+    return fn() -> int:
+        n += 1                           # captures the variable itself, not its value
+        return n
+
+struct Command:
+    name: str
+    run: fn(str)
+
+fn main():
+    hello()
+    print(add(1, twice(3)))              # -> 7
+    let ys = apply([1, 2, 3], twice)     # a function as a value: its name without brackets
+    let zs = apply(ys, fn(x: int) -> int: return x + 1)
+    print(ys[2], zs[2])                  # -> 6 7
+    let big = apply(ys, fn(x: int) -> int:
+        let y = x * 100
+        return y
+    )                                    # the bracket on its own line
+    print(big[0])                        # -> 200
+    let ops = {
+        "add": fn(a: int, b: int) -> int:
+            let sum = a + b
+            return sum
+        ,                                # the comma too
+        "sub": fn(a: int, b: int) -> int: return a - b,
+    }
+    if let op = ops.get("sub"): print(op(5, 2))      # -> 3
+    let next = counter()
+    next()
+    print(next())                        # -> 2
+    let commands = [Command(name: "say", run: fn(s: str): print("say", s))]
+    let run = commands[0].run            # first into a variable, then call it
+    run("hi")
+    # -> say hi
+```
+
+- There are no functions inside functions except closures, and a closure cannot call itself: for recursion write a top-level `fn`.
+- Arguments are values for `int`, `float`, `bool`, `str`; a struct, list or map is shared, so the function can change it for the caller.
+- Each round of a `for` loop has its own variable, so closures made in it each keep their value. The counter of a `while` loop is one variable: all closures see its last value; use `let k = i` inside the loop.
+- A name you declare hides a built-in function of that name (`min`, `max`, `abs`; a variable also `print`). You cannot declare a function named `print`,
+  `error`, `copy`, `channel` or `spawn`.
+- Very deep recursion (hundreds of thousands of calls) ends in `panic: stack overflow`; use a loop with a list as a stack there.
+
+## 6. Statements
 
 <!-- check: body -->
 ```ruster
@@ -255,58 +280,6 @@ fn main():
 
 An arm has one pattern: no `1 | 2:`, no ranges, no conditions, no nested patterns. For those use `if`/`elif`, or `match` inside the arm.
 
-## 6. Functions and closures
-
-```ruster
-fn add(a: int, b: int) -> int:
-    return a + b
-
-fn twice(x: int) -> int: return 2 * x
-
-fn hello():                              # no result: no arrow; `return` alone leaves early
-    print("hello")                       # -> hello
-
-fn apply(xs: list[int], f: fn(int) -> int) -> list[int]:
-    let out: list[int] = []
-    for x in xs: out.push(f(x))
-    return out
-
-fn counter() -> fn() -> int:
-    var n = 0
-    return fn() -> int:
-        n += 1                           # captures the variable itself, not its value
-        return n
-
-struct Command:
-    name: str
-    run: fn(str)
-
-fn main():
-    hello()
-    print(add(1, twice(3)))              # -> 7
-    let ys = apply([1, 2, 3], twice)     # a function as a value: its name without brackets
-    let zs = apply(ys, fn(x: int) -> int: return x + 1)
-    print(ys[2], zs[2])                  # -> 6 7
-    let big = apply(ys, fn(x: int) -> int:
-        let y = x * 100
-        return y
-    )                                    # the bracket on its own line
-    print(big[0])                        # -> 200
-    let next = counter()
-    next()
-    print(next())                        # -> 2
-    let commands = [Command(name: "say", run: fn(s: str): print("say", s))]
-    let run = commands[0].run            # first into a variable, then call it
-    run("hi")
-    # -> say hi
-```
-
-- There are no functions inside functions except closures, and a closure cannot call itself: for recursion write a top-level `fn`.
-- Arguments are values for `int`, `float`, `bool`, `str`; a struct, list or map is shared, so the function can change it for the caller.
-- A name you declare hides a built-in function of that name (`min`, `max`, `abs`; a variable also `print`). You cannot declare a function named `print`,
-  `error`, `copy`, `channel` or `spawn`.
-- Very deep recursion (hundreds of thousands of calls) ends in `panic: stack overflow`; use a loop with a list as a stack there.
-
 ## 7. Structs, optionals, errors
 
 ```ruster
@@ -362,219 +335,15 @@ fn main():
 - An error holds only a message. To tell kinds of errors apart, return an enum of your own instead of `T!`.
 - To add text to an error: `match f():` with `err e: return error("while loading: " + e.message)`.
 
-## 8. Built-in functions and methods
-
-| Function | Behaviour |
-|---|---|
-| `print(a, b, ...)` | writes the values with one space between them and ends the line; `print()` writes an empty line |
-| `min(a, b)`, `max(a, b)` | two `int` or two `float`; exactly two |
-| `abs(x)` | `int` or `float` |
-| `error(message)` | an `error` with that `str`; return it from a `T!` function |
-| `copy(x)` | independent deep copy of a struct, list, map, enum or optional; shared and circular parts keep their shape |
-| `channel()`, `spawn(f)` | see Threads |
-
-Every value has `to_str()`, the text that `print` writes: `[1, 2]`, `{"a": 1.5}`, `P(x: 1, name: "Ada")`, `Shape.Circle(r: 2.0)`, `Shape.Empty`; a `T?` as its value or `none`; an error and a failed `T!` as
-`error("why")`; a `weak` field as `weak Node`; functions, threads, channels and `ui` objects as `fn`, `thread`, `channel`, `ui.Button`. Something inside itself is shown as `...`.
-
-Methods of `str` (positions are **byte** positions, from 0):
-
-| Method | Result | Behaviour |
-|---|---|---|
-| `len()` | `int` | number of bytes |
-| `slice(from, to)` | `str` | the bytes from `from` up to, not including, `to`; panics unless `0 <= from <= to <= len` |
-| `find(part)` | `int?` | position of the first occurrence |
-| `contains(part)`, `starts_with(part)`, `ends_with(part)` | `bool` | |
-| `replace(old, new)` | `str` | every occurrence; an empty `old` panics |
-| `split(sep)` | `list[str]` | always at least one part; an empty `sep` panics; there is no `split()` for words |
-| `trim()` | `str` | without spaces, tabs and line ends at both ends |
-| `upper()`, `lower()` | `str` | ASCII and European Latin letters; other alphabets stay |
-| `to_int()` | `int?` | only digits with an optional `-`: not `"+1"`, `" 1"`, `"1.0"` |
-| `to_float()` | `float?` | like a literal or a whole number: `"-2.5"`, `"3"`, `"1e-3"` |
-
-<!-- check: values -->
-```ruster
-let s = "one,two,,three"
-s.split(",").len()                     # -> 4
-"".split(",").len()                    # -> 1
-s.find("two")                          # -> 4
-s.find("x")                            # -> none
-s.slice(4, 7)                          # -> two
-s.slice(4, s.len())                    # -> two,,three
-"a-b-c".replace("-", "")               # -> abc
-"  hi \n".trim() + "|"                 # -> hi|
-"Żółw".upper()                         # -> ŻÓŁW
-"Żółw".len()                           # -> 7
-" 12".trim().to_int()                  # -> 12
-"12a".to_int()                         # -> none
-"abc".slice(2, 9)                      # -> panic: index out of bounds
-"abc".split("")                        # -> panic: empty separator
-"abc".replace("", "x")                 # -> panic: cannot replace an empty str
-"x".to_int().unwrap()                  # -> panic: unwrapped a missing value
-```
-
-Methods of `list[T]`:
-
-| Method | Result | Behaviour |
-|---|---|---|
-| `len()` | `int` | |
-| `push(v)` | | adds at the end |
-| `pop()` | `T` | removes and gives the last item; panics if empty |
-| `insert(i, v)` | | before item `i`; `i == len` adds at the end |
-| `remove(i)` | `T` | removes and gives the item at **index** `i` |
-| `slice(from, to)` | `list[T]` | a new list; panics like the one of `str` |
-| `contains(v)` | `bool` | the same as `v in xs` |
-| `join(sep)` | `str` | only for `list[str]` |
-| `reverse()` | | in place |
-| `sort()` | | in place, smallest first; only `int`, `float`, `str`; text by character code: `"Z" < "a" < "ą"` |
-| `sort_by(f)` | | in place; `f: fn(T, T) -> bool` says whether the first belongs before the second; equal items keep their order |
-
-Lists have no `find`, `index`, `count`, `sum`, `map`, `filter`, `extend` or `clear`; section 14 has the loops for them.
-
-<!-- check: values -->
-```ruster
-let xs = [5, 3, 9]
-xs.push(1)
-xs.sort()
-xs[0] * 1000 + xs[3]                   # -> 1009
-xs.remove(0)                           # -> 1
-xs.pop()                               # -> 9
-xs.insert(1, 4)
-xs.slice(1, xs.len()).len()            # -> 2
-xs.contains(4)                         # -> true
-["a", "b"].join(", ")                  # -> a, b
-let words = ["pear", "fig", "apple"]
-words.sort_by(fn(a: str, b: str) -> bool: return a.len() < b.len())
-words.join(" ")                        # -> fig pear apple
-xs[-1]                                 # -> panic: index out of bounds
-xs.remove(7)                           # -> panic: index out of bounds
-let grid = [[0, 0], [0, 0]]            # rows of columns; two rows made from one variable would be the same row
-grid[1][0] = 5
-grid[1][0] + grid[0][0]                # -> 5
-let empty: list[int] = []
-empty.pop()                            # -> panic: pop from empty list
-```
-
-Methods of `map[K, V]`, besides `m[k]` (panics `key not found` if the key is missing) and `m[k] = v` (adds or replaces):
-
-| Method | Result | Behaviour |
-|---|---|---|
-| `len()` | `int` | |
-| `contains(k)` | `bool` | |
-| `get(k)` | `V?` | not on a map whose values are `T?` or `T!` |
-| `keys()` | `list[K]` | a new list in order of insertion |
-| `remove(k)` | `bool` | whether the key was there |
-
-There is no `values()` or `items()`: `for k in m:` and `m[k]`. `m[k] += 1` needs the key to exist.
-
-<!-- check: values -->
-```ruster
-let stock = {"pen": 3, "cup": 1}
-stock["pen"] += 2
-stock["pen"]                           # -> 5
-stock.get("cup")                       # -> 1
-stock.get("bag")                       # -> none
-stock.keys().join(",")                 # -> pen,cup
-stock.remove("cup")                    # -> true
-stock.remove("cup")                    # -> false
-stock.len()                            # -> 1
-stock["bag"]                           # -> panic: key not found
-stock["bag"] += 1                      # -> panic: key not found
-```
-
-`int` also has `to_float()`, `float` has `to_int()`, optionals and results have `unwrap()`. No other methods.
-There is no `round`: `(x + 0.5).to_int()` for positive `x`; two decimals: `(x * 100.0 + 0.5).to_int().to_float() / 100.0`. No `sqrt`, `pow`, `sin`: write them
-(section 14).
-
-## 9. Modules of the standard library
-
-Each needs its `use` line at the top of the file.
-
-| Function | Behaviour |
-|---|---|
-| `io.read_line() -> str?` | next line of the input without its line end, `none` at the end |
-| `fs.read(path: str) -> str!` | the whole file |
-| `fs.write(path: str, text: str) -> !` | makes the file or replaces its content |
-| `fs.append(path: str, text: str) -> !` | adds at the end; makes the file if needed |
-| `fs.exists(path: str) -> bool` | file or folder |
-| `fs.delete(path: str) -> !` | a file; a folder is an error |
-| `fs.list(path: str) -> list[str]!` | sorted names in a folder, `"."` is the current one |
-| `time.now() -> float` | seconds since 1 January 1970, UTC; there are no dates or time zones |
-| `time.ticks() -> int` | milliseconds; only the difference of two values means something |
-| `time.sleep(ms: int)` | waits |
-| `random.int(lo: int, hi: int) -> int` | from `lo` to `hi`, **both included**; panics if `lo > hi` |
-| `random.float() -> float` | at least 0, less than 1 |
-| `random.seed(n: int)` | from here on the same numbers in every run |
-| `os.args() -> list[str]` | arguments of the program, without its name |
-| `os.env(name: str) -> str?` | environment variable |
-| `os.exit(code: int)` | ends the program at once with a code from 0 to 255; the compiler still wants a `return` after it |
-
-Folders cannot be made or removed; there is no network, no other programs, no dates. Paths are relative to the current folder; use `/`, which works on
-Windows too. File error messages: `<path>: file not found`, `: permission denied`, `: is a directory`, `: not a directory`.
-
-```ruster
-use fs
-use random
-
-fn save(path: str, lines: list[str]) -> !:
-    try fs.write(path, lines.join("\n") + "\n")
-    try fs.append(path, "end\n")
-
-fn main():
-    match save("out.txt", ["a", "b"]):
-        ok: print("saved")               # -> saved
-        err e: print(e.message)
-    let lines = fs.read("out.txt").unwrap().split("\n")
-    print(lines.len(), lines[2])         # -> 4 end
-    match fs.read("missing.txt"):
-        ok text: print(text)
-        err e: print(e.message)          # -> missing.txt: file not found
-    let roll = random.int(1, 6)
-    print(roll >= 1 and roll <= 6)       # -> true
-```
-
-## 10. Several files
-
-`use shapes` at the top of `app.rus` loads `shapes.rus` from the folder of `app.rus`. Everything in it is then written `shapes.name`: functions, structs and
-enums. There is no `from`, no `as`, no private names, no subfolders. Only the program needs a `main`. Modules may use each other. The name of a used
-module cannot be a variable name in that file.
-
-<!-- check: file shapes.rus -->
-```ruster
-struct Point:
-    x: int
-    y: int
-
-enum Turn:
-    Left
-    By(degrees: int)
-
-fn origin() -> Point:
-    return Point(x: 0, y: 0)
-```
-```ruster
-use shapes
-
-fn move(p: shapes.Point, t: shapes.Turn):
-    match t:
-        Left: p.x -= 1
-        By(d): p.y += d
-
-fn main():
-    let p = shapes.origin()
-    move(p, shapes.Turn.Left)
-    move(p, shapes.Turn.By(degrees: 90))
-    let q = shapes.Point(x: 5, y: 6)
-    print(p.x, p.y, q.x)                 # -> -1 90 5
-```
-
-## 11. Memory
+## 8. Memory
 
 - `int`, `float`, `bool` and `str` behave as values. Structs, lists, maps, closures and enums with fields are objects that variables share:
   `let b = a` makes a second name for the same object. `copy(a)` makes a new one, with everything inside it.
 - An object is freed when nothing refers to it any more. Objects that refer to each other in a circle are never freed. Break the circle with a `weak`
   field: it does not keep its target alive, is written like a normal field, and is read as `T?` (`none` when the target is gone).
 - Allowed for `weak`: structs, enums, lists, maps and functions; not `str`, numbers, `ui` types, channels or threads.
-- A closure stored in an object that the closure itself uses is a circle too (window handlers are cleaned up when the window closes).
+- A closure that uses the object it is stored in is a circle too, and leaks. Give it the object as a parameter instead: a field `act: fn(Game)`, called `let f = g.act` and `f(g)`. Handlers of a window are
+  cleaned up when the window closes.
 - `ruster run app.rus --leak-check` reports what was not freed: `leak: 7 objects`, exit code 102. Leaks do not break a program that ends soon.
 
 ```ruster
@@ -602,126 +371,45 @@ fn main():
     print(root.name, other.name)         # -> changed root
 ```
 
-## 12. Threads and channels
-
-`spawn(f)` runs a `fn()` on another thread and gives a `thread`; `t.join()` waits for it. Threads share nothing but channels: what a spawned closure
-captures and what `send` sends is **copied** deeply.
-
-| Method | Behaviour |
-|---|---|
-| `send(v)` | puts a copy in; never waits; panics `channel is closed` after `close()` |
-| `recv()` | `T?`: waits for the next value; `none` when the channel is closed and empty |
-| `try_recv()` | `T?`: `none` at once if nothing is there |
-| `close()` | no more values will come |
-| `join()` | on a `thread`: waits until it is finished |
-
-- A closure for `spawn` takes and returns nothing and cannot capture a `var`; make a `let` copy first (`let id = i`). A loop variable can be captured.
-- It cannot capture or send functions, threads or `ui` objects. A `channel[T?]` or `channel[T!]` is not allowed; use an enum or struct.
-- `main` waits at its end for all threads. A thread that waits in `recv()` on a channel nobody closes therefore hangs the program: always `close()`.
-- There are no locks, no shared variables, no `select`, no `async`. A panic in any thread ends the whole program.
-
-```ruster
-fn count_primes(from: int, to: int) -> int:
-    var n = 0
-    for x in from..to:
-        var prime = x > 1
-        var d = 2
-        while prime and d * d <= x:
-            if x % d == 0: prime = false
-            d += 1
-        if prime: n += 1
-    return n
-
-fn main():
-    let results: channel[int] = channel()
-    let workers: list[thread] = []
-    for i in 0..4:
-        workers.push(spawn(fn(): results.send(count_primes(i * 2500, (i + 1) * 2500))))
-    for t in workers: t.join()
-    results.close()
-    var total = 0
-    while true:
-        match results.recv():
-            some n: total += n
-            none: break                  # leaves the while loop
-    print(total)                         # -> 1229
-```
-
-## 13. Windows (`use ui`)
-
-The same source works on Windows and Linux (GTK 3). One window per program. Build it, set the handlers, then call `win.run()`, which returns when the
-window is closed. A handler is a closure; it runs while `run()` is running and must be quick (no `time.sleep`, no waiting `recv()`).
-
-Complete programs: Notes window, Treasure hunt and Paint window in section 19.
-
-<!-- MERGE-M9: check this whole table and the rules below it against the merged ui.rs and README; the `pending` programs below become `window`. -->
-
-| Type | Made by | Methods |
-|---|---|---|
-| `ui.Window`, `ui.Box` | `ui.window(title: str, w: int, h: int) -> ui.Window`; `row()`, `column()` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `label(text: str) -> ui.Label`, `input() -> ui.Input`, `checkbox(label: str) -> ui.CheckBox`, `listbox() -> ui.ListBox`, `dropdown(items: list[str]) -> ui.DropDown`, `row() -> ui.Box`, `column() -> ui.Box` |
-| `ui.Window` also | | `run()`, `close()`, `set_title(s: str)`, `menu(title: str) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))` |
-| `ui.TextBox` | `textbox()`: many lines | `text() -> str`, `set_text(s: str)` |
-| `ui.Input` | `input()`: one line | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `on_enter(f: fn())` |
-| `ui.Label` | `label(text)` | `text() -> str`, `set_text(s: str)` |
-| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()`, `set_text(s: str)`, `set_enabled(on: bool)` |
-| `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(on: bool)`, `on_change(f: fn())` |
-| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())` |
-| `ui.DropDown` | `dropdown(items)` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())` |
-| `ui.Menu` | `win.menu(title)` | `item(label: str, f: fn())`, `separator()` |
-| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r: int, g: int, b: int)`, `line(x1: int, y1: int, x2: int, y2: int)`, `rect(x: int, y: int, w: int, h: int)`, `fill_rect(x: int, y: int, w: int, h: int)`, `circle(x: int, y: int, r: int)`, `fill_circle(x: int, y: int, r: int)`, `text(x: int, y: int, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))` |
-
-Functions: `ui.alert(msg: str)` shows a message with OK; `ui.ask(msg: str) -> bool` asks Yes/No; `ui.open_file() -> str?` and `ui.save_file(name: str) -> str?` let the user
-choose a file (`none` = cancelled). They wait for the answer.
-
-- Layout: widgets of a window or `column()` stand below each other in the order they are made, at full width; text boxes, canvases and list boxes share the
-  free height. In a `row()` they stand side by side; inputs, drop-downs, text boxes, canvases, list boxes and columns share the width. There is no way
-  to set positions, sizes, colours or fonts of widgets.
-- Handlers are `fn()` without a result, so `try` cannot be used in them: `match` the result and show errors with `ui.alert`.
-- Handlers may use and change the variables of `main`. They may close the window or make new widgets.
-- `set_text`, `set_checked`, `select` and `set_items` called by the program do not run handlers. `button.click()` does.
-- `selected()` is `none` if nothing is selected. `select(i)` out of range panics `index out of bounds`. A drop-down starts at item 0; `set_items` clears a list box.
-- `on_key` gets the typed character (`"a"`, `"A"`, `" "`) or a name: `Left` `Right` `Up` `Down` `Home` `End` `PageUp` `PageDown` `Enter` `Escape` `Backspace` `Delete` `F1`..`F12`,
-  with Ctrl `Ctrl+S`. While a text field has the focus, normal keys go to it.
-- `every(ms, f)` calls `f` again and again; use it for animation and clocks, with `cv.redraw()`.
-- Drawing works only inside `on_draw` (else panic `draw outside on_draw`). `on_draw` paints everything new each time on white, starting with black. To change
-  the picture change your variables and call `cv.redraw()`. `width()`, `height()` and coordinates are `int`, from the top left corner; colours 0 to 255. `on_drag` may give
-  coordinates outside the canvas.
-- After the window is closed every widget method panics `the window is closed`. A second `ui.window` panics `only one window is supported`. Only the main thread may use `ui`.
-- On Windows such a program has no console: `print` shows nothing. Use a label, a text box or `ui.alert`.
-
-## 14. From Python to Ruster
+## 9. From Python and Rust
 
 | Python | Ruster |
 |---|---|
-| `x = 5` (first time) / `x = 6` | `var x = 5` / `x = 6`; `let x = 5` if it never changes |
-| `def f(a, b=2):` | `fn f(a: int, b: int) -> int:`, every argument given |
-| `f"{name}: {n}"` | `name + ": " + n.to_str()` |
 | `str(n)`, `int(s)`, `float(s)`, `float(n)`, `int(x)` | `n.to_str()`, `s.to_int()` (`int?`), `s.to_float()` (`float?`), `n.to_float()`, `x.to_int()` |
-| `len(x)`, `input()`, `sys.argv[1:]` | `x.len()`, `io.read_line()`, `os.args()` |
-| `for i in range(n)` / `range(a, b)` / `range(0, n, 2)` | `for i in 0..n:` / `a..b` / a `while` loop |
+| `input()`, `sys.argv[1:]` | `io.read_line()`, `os.args()` |
+| `for i in range(0, n, 2)` | `var i = 0`, `while i < n:`, and `i += 2` at the end of the body |
 | `for i, x in enumerate(xs)` | `for i in 0..xs.len():` and `let x = xs[i]` |
 | `for k, v in d.items()` | `for k in d:` and `let v = d[k]` |
 | `d.get(k, 0)` | `if let v = d.get(k): n = v` after `var n = 0` |
 | `d[k] = d.get(k, 0) + 1` | `if k in d: d[k] += 1` and `else: d[k] = 1` |
 | `k in d`, `x not in xs`, `"a" in s`, `p == q`, `print(p)` | the same |
-| `xs.append(x)`, `xs.pop()`, `del xs[i]`, `xs.remove(v)` | `xs.push(x)`, `xs.pop()`, `xs.remove(i)`, find the index first |
-| `xs[-1]`, `xs[a:b]`, `s[i]`, `s[a:b]` | `xs[xs.len() - 1]`, `xs.slice(a, b)`, `s.slice(i, i + 1)`, `s.slice(a, b)` |
+| `xs.append(x)`, `xs + ys`, `del xs[i]`, `xs.remove(v)`, `del d[k]` | `xs.push(x)`, a loop with `push`, `xs.remove(i)`, `xs.remove(index_of(xs, v).unwrap())`, `d.remove(k)` |
 | `sorted(xs)`, `xs.sort(reverse=True)` | `let ys = copy(xs)` and `ys.sort()`; then `ys.reverse()` |
 | `xs.sort(key=lambda p: p.age)` | `xs.sort_by(fn(a: P, b: P) -> bool: return a.age < b.age)` |
 | `[f(x) for x in xs if c]` | `let out: list[T] = []`, a loop with `out.push(...)` |
 | `s.split()`, `s.strip()`, `s.lower()`, `", ".join(xs)` | `s.split(" ")` and skip empty parts, `s.trim()`, `s.lower()`, `xs.join(", ")` |
 | `"-" * 20`, `s[::-1]`, `chr`, `ord` | a loop; no `chr` or `ord`, see below |
 | `a if c else b` | `var x = b` then `if c: x = a` |
-| `a // b`, `a % b`, `a ** b` | `a / b`, `a % b` (both toward zero), a loop |
-| `None`, `x is None` | `none`, `x == none` |
 | `try/except`, `raise ValueError("m")` | `match f():` with `ok`/`err`, `return error("m")` |
-| `class P:` with methods | `struct P:` and functions `fn show(p: P):` |
 | `(a, b)` as a result, `a, b = b, a` | a `struct`; `let t = a`, `a = b`, `b = t` |
 | `{1, 2}` (set) | `map[int, bool]` |
 | `global x` | pass a struct that holds the state |
-| `with open(p) as f: f.read()` | `fs.read(p)` |
 | `print(x, end="")` | collect parts in a `list[str]`, print the `join` |
-| `if __name__ == "__main__":` | `fn main():` |
+
+| Rust | Ruster |
+|---|---|
+| `let mut x = 5;` | `var x = 5`, no `;` |
+| `let x: i32;` and a value later | `var x = 0`: a value is always needed |
+| `for i in 0..=n` | `for i in 0..n + 1:` |
+| `while let Some(x) = f()` | `while true:` with `match f():`, `some x: ...` and `none: break` |
+| `Some(x)`, `Ok(x)`, `Err(m)` as values | just `x`, just `x`, `error(m)`; the wrapping happens by itself |
+| `f()?`, `match` with `=>` | `try f()`, `pattern: statement` |
+| `Shape::Circle { r: 2 }`, `mod::f()` | `Shape.Circle(r: 2)`, `mod.f()` |
+| `&x`, `clone()`, lifetimes, `impl`, traits, macros | nothing, `copy(x)`, nothing, functions |
+
+Things without a counterpart: a constant is a function, `fn max_size() -> int: return 100`. "One of several kinds" is an `enum`, a set is a `map[T, bool]`, bit operations are arithmetic (`x * 8`, `x / 8`, `x % 8`). For
+data files use simple lines such as `name;value` with `split`. There are no regular expressions, JSON, dates, HTTP, other programs, databases, images, sound, second windows, or
+input without Enter in the console.
 
 Small helpers to copy into a program:
 
@@ -744,11 +432,33 @@ fn repeat(s: str, n: int) -> str:
 
 fn pad_left(s: str, width: int) -> str: return repeat(" ", width - s.len()) + s
 
-fn letter_number(c: str) -> int?: return "abcdefghijklmnopqrstuvwxyz".find(c)    # a: 0, b: 1, ...
+fn letter_number(c: str) -> int?:                # a: 0, b: 1, ...; instead of ord
+    if c == "": return none                      # the empty text is found everywhere
+    return "abcdefghijklmnopqrstuvwxyz".find(c)
 
 fn is_digit(c: str) -> bool: return c.len() == 1 and c in "0123456789"
 
+fn money(cents: int) -> str:                     # 1005 -> 10.05
+    let rest = cents % 100 + 100
+    return (cents / 100).to_str() + "." + rest.to_str().slice(1, 3)
+
 fn mod(a: int, b: int) -> int: return (a % b + b) % b                            # like Python's % for b > 0
+
+fn power(x: float, n: int) -> float:             # n >= 0
+    var out = 1.0
+    for i in 0..n: out *= x
+    return out
+
+fn sin(x: float) -> float:                       # radians; cos(x) is sin(x + pi / 2.0)
+    let turn = 6.283185307179586
+    let a = x - (x / turn).to_int().to_float() * turn
+    var term = a
+    var out = a
+    for i in 1..20:
+        let k = (2 * i).to_float()
+        term *= -a * a / (k * (k + 1.0))
+        out += term
+    return out
 
 fn sqrt(x: float) -> float:
     if x <= 0.0: return 0.0
@@ -763,154 +473,13 @@ fn main():
     # -> 1 2 -----    42
     print(letter_number("c").unwrap(), is_digit("7"), mod(-1, 5), sqrt(2.0))
     # -> 2 true 4 1.4142135623731
+    print(power(1.5, 3), abs(sin(3.141592653589793 / 6.0) - 0.5) < 1e-9, letter_number("") == none, money(1005))
+    # -> 3.375 true true 10.05
 ```
 
 Text that grows in a loop is faster as a `list[str]` with one `join` at the end than with `+=`.
 
-## 15. What does not exist, and what to do instead
-
-| Missing | Instead |
-|---|---|
-| global variables, constants | a function `fn max_size() -> int: return 100`, or a struct passed around |
-| methods, classes, inheritance, interfaces | structs and functions; an `enum` for "one of several kinds"; a `fn` field for behaviour |
-| generics, tuples, sets | a function per type, a struct, `map[T, bool]` |
-| bit operators, hex, `**` | arithmetic: `x * 8`, `x / 8`, `x % 8` |
-| regular expressions, JSON, dates, HTTP, subprocesses, databases | `split`, `find`, `slice`; simple line formats such as `name;value` in files |
-| characters as numbers | a table string and `find`, as in `letter_number` |
-| comments over several lines, docstrings | `#` on every line |
-| input without waiting for Enter, coloured or positioned console text | a window program |
-| images, sound, several windows | nothing yet |
-
-## 16. Compile errors
-
-The compiler stops at the first error: `app.rus:3:11: error: unknown name 'cuont' (did you mean 'count'?)`. The numbers are line and column. The position is often the
-start of the whole expression, and with `expected X, found Y` the cause can stand just before it. After `# fix:` stands the line to write instead.
-
-<!-- check: errors -->
-```ruster
-struct P:
-    x: int
-    act: fn()
-enum Shape:
-    Empty
-    Circle(r: int)
-fn half(n: int) -> int!:
-    if n % 2 == 1: return error("odd")
-    return n / 2
-fn hi(): print("hi")
-let xs = [1, 2]
-let p = P(x: 1, act: hi)
-let word = "abc"
-let o = "5".to_int()
-let s = Shape.Empty
-count = 1  # error: unknown name 'count'  # fix: let count = 1
-xs = [3]  # error: cannot assign to let variable 'xs'
-print("n: " + 5)  # error: expected str, found int (use '.to_str()' to make it text)  # fix: print("n: " + 5.to_str())
-print(p.x / 2.0)  # error: cannot divide int and float  # fix: print(p.x.to_float() / 2.0)
-let a: float = 1  # error: expected float, found int  # fix: let a: float = 1.0
-print(o + 1)  # error: cannot add int? and int  # fix: if let n = o: print(n + 1)
-if o == 5: hi()  # error: cannot compare int? and int
-if o is none: hi()  # error: expected `:`, found `is`  # fix: if o == none: hi()
-print("xs: " + xs)  # error: expected str, found list[int] (use '.to_str()' to make it text)  # fix: print("xs:", xs)
-let b: int = o  # error: expected int, found int?  # fix: let b = o.unwrap()
-let d = none  # error: cannot infer the type of none  # fix: let d: int? = none
-let e = []  # error: cannot infer type of empty list  # fix: let e: list[int] = []
-let m = {}  # error: cannot infer type of empty map  # fix: let m: map[str, int] = {}
-let ch = channel()  # error: cannot infer the type of channel  # fix: let ch: channel[int] = channel()
-if xs: hi()  # error: expected bool, found list[int]  # fix: if xs.len() > 0: hi()
-if 1 < p.x < 5: hi()  # error: comparisons cannot be chained  # fix: if 1 < p.x and p.x < 5: hi()
-print(word[0])  # error: cannot index str  # fix: print(word.slice(0, 1))
-print(word.len)  # error: str has no fields  # fix: print(word.len())
-print(xs[0:1].len())  # error: expected `]`, found `:`  # fix: print(xs.slice(0, 1).len())
-print(len(xs))  # error: unknown function 'len' (write 'x.len()')  # fix: print(xs.len())
-print(str(5))  # error: unknown function 'str' (write 'x.to_str()')  # fix: print(5.to_str())
-for i in range(3): hi()  # error: unknown function 'range' (write 'for i in 0..n')  # fix: for i in 0..3: hi()
-xs.append(3)  # error: no method 'append' on list[int] (did you mean 'push'?)  # fix: xs.push(3)
-let ys = xs.sort()  # error: cannot bind a void value  # fix: xs.sort()
-half(4)  # error: result is ignored (use try, match or unwrap)  # fix: half(4).unwrap()
-let h = try half(4)  # error: try needs a function that returns '!'
-let k: int = half(4)  # error: expected int, found int!  # fix: let k = half(4).unwrap()
-let q = P(1, hi)  # error: unknown function 'P'  # fix: let q = P(x: 1, act: hi)
-let q = P(x: 1)  # error: missing field 'act'  # fix: let q = P(x: 1, act: hi)
-print(p.y)  # error: struct 'P' has no field 'y'
-p.act()  # error: no method 'act' on P  # fix: let act = p.act
-[hi][0]()  # error: can only call a function by name
-hi(1)  # error: expected 0 arguments, found 1
-print(p == p)  # error: cannot compare P (there is fn() in it)
-let c = Shape.Circle(1)  # error: expected a name, found `1`  # fix: let c = Shape.Circle(r: 1)
-let t = 'a'  # error: unexpected character '''  # fix: let t = "a"
-let t = (1, 2)  # error: expected `)`, found `,`
-if true && false: hi()  # error: unexpected character '&'  # fix: if true and false: hi()
-let u = 5 if true else 6  # error: expected end of line, found `if`
-print(fs.exists("a"))  # error: 'fs' is not imported (add 'use fs')
-let ok = 1  # error: expected a name, found `ok` (`ok` is a keyword)  # fix: let fine = 1
-let f = fn(n) -> int: return n  # error: expected `:`, found `)`  # fix: let f = fn(n: int) -> int: return n
-for i in xs: if i > 1: hi()  # error: expected a simple statement or end of line, found `if`
-if xs.len() == 1:
-    hi()
-else if xs.len() == 2:  # error: expected `:`, found `if` (write 'elif' instead of 'else if')  # fix: elif xs.len() == 2:
-    print("two")
-fn add(n: int): n += 1  # error: cannot assign to 'n'
-fn name() -> str!: return half(4)  # error: expected str!, found int!
-fn greet(): return "hi"  # error: expected void, found str  # fix: fn greet() -> str: return "hi"
-fn sign(n: int) -> str:  # error: missing return
-    if n < 0: return "minus"
-match s:  # error: match is missing 'Circle'
-    Empty: hi()
-match s:
-    Shape.Empty: hi()  # error: expected `:`, found `.`  # fix: Empty: hi()
-    _: hi()
-match s:
-    Circle: hi()  # error: variant 'Circle' has 1 fields  # fix: Circle(r): print(r)
-    _: hi()
-match xs.len():  # error: match is missing '_' (add `_:` for all other values)
-    1: hi()
-var n = 0
-let th = spawn(fn(): n += 1)  # error: spawn closure cannot capture var 'n'
-```
-
-<!-- check: wrong -->
-```ruster
-fn go(f: fn()): f()
-
-fn main():
-    go(fn():
-        print(1))  # error: expected end of line, found `)`
-```
-
-Others: ``expected `fn`, `struct` or `enum`, found ...`` (a statement or variable at the left edge); `main must take no parameters and return nothing`; `inconsistent indentation`;
-`tabs are not allowed for indentation`; `expected an indented block, found ...` (an empty block); `use must be at the top of the file`; `cannot find module 'x' (looked for x.rus)`;
-`struct 'A' contains itself` (make the field `A?` or a list); `map key must be int or str`; `cannot sort list[P] (use sort_by)`; `cannot search list[fn()]` (functions cannot be compared);
-`sort_by needs a function with a bool result (write ...)`; `'x' is a module name`, `'X' is an enum name` (rename the variable);
-`expected an optional, found int` (`if let` needs a `T?`); `break outside loop`.
-
-## 17. Panics (errors while running)
-
-A panic prints `panic at app.rus:12: index out of bounds` to stderr and ends the program with exit code 101. It cannot be caught.
-
-| Message | Cause | Prevent |
-|---|---|---|
-| `index out of bounds` | `xs[i]`, `insert`, `remove`, `slice` | check `i >= 0 and i < xs.len()` |
-| `pop from empty list` | `pop()` | `if xs.len() > 0:` |
-| `key not found` | `m[k]`, `m[k] += v` | `k in m` or `m.get(k)` |
-| `unwrapped a missing value` | `.unwrap()` on `none` | `if let`, `match` |
-| `called unwrap on an error: <message>` | `.unwrap()` on an error | `match`, `try` |
-| `integer overflow` | `+ - * / abs`, unary `-`, results outside 64 bits | smaller numbers, `%`, `float` |
-| `division by zero` | `/` or `%` on `int` | test the divisor |
-| `float out of range` | `to_int()` of `inf`, `nan` or a huge number | test the divisor first |
-| `empty separator`, `cannot replace an empty str` | `split("")`, `replace("", x)` | `for c in s:` for characters |
-| `random.int needs lo <= hi` | `random.int(0, xs.len() - 1)` with an empty list | test the length |
-| `channel is closed` | `send` after `close()` | close after the last sender has finished |
-| `stack overflow` (without a line) | endless or very deep recursion | a loop with a list as a stack |
-| `the window is closed`, `draw outside on_draw`, `only one window is supported`, `ui can only be used on the main thread`, `timer needs at least 1 ms` | see Windows | |
-
-## 18. The typo fixer
-
-If a file has the line `use autofix`, the compiler repairs small typos and words from other languages by itself (`def`, `println`, `string`, `append`) and prints one line per
-repair. It is meant for people who type. **Do not add `use autofix` to code you write, and do not rely on it**: write the correct word. If the user's file has it, keep it, read the
-lines `app.rus:4:11: fixed 'string' -> 'str'`, and correct those words in the source.
-
-## 19. Complete programs
+## 10. Complete programs
 
 **Word counter**: reads text from the input, prints the most frequent words.
 
@@ -1000,55 +569,6 @@ fn main():
 nothing to do
 ```
 
-**Sales table**: reads simple data, names the line of an error, prints columns.
-
-```ruster
-struct Sale:
-    item: str
-    cents: int
-
-fn parse(text: str) -> list[Sale]!:
-    let sales: list[Sale] = []
-    let lines = text.split("\n")
-    for i in 0..lines.len():
-        let parts = lines[i].split(";")
-        if lines[i].starts_with("#") or parts.len() != 2: continue
-        match parts[1].trim().to_int():
-            some cents: sales.push(Sale(item: parts[0].trim(), cents: cents))
-            none: return error("line " + (i + 1).to_str() + ": not a number: " + parts[1])
-    return sales
-
-fn money(cents: int) -> str:
-    let rest = (cents % 100).to_str()
-    if rest.len() == 1: return (cents / 100).to_str() + ".0" + rest
-    return (cents / 100).to_str() + "." + rest
-
-fn pad(s: str, width: int) -> str:
-    var out = s
-    while out.len() < width: out += " "
-    return out
-
-fn report(text: str) -> !:
-    var total = 0
-    for s in try parse(text):
-        print(pad(s.item, 8) + money(s.cents))
-        total += s.cents
-    print(pad("total", 8) + money(total))
-
-fn main():
-    for text in ["# item;cents\ntea; 250\ncake; 1005", "tea;x"]:
-        match report(text):
-            ok: print("ok")
-            err e: print("error:", e.message)
-```
-```output
-tea     2.50
-cake    10.05
-total   12.55
-ok
-error: line 1: not a number: x
-```
-
 **Calculator**: recursive data with an enum, a small parser with a state struct.
 
 ```ruster
@@ -1065,7 +585,7 @@ fn peek(p: Parser) -> str:
     if p.pos < p.chars.len(): return p.chars[p.pos]
     return ""
 
-fn is_digit(c: str) -> bool: return c in "0123456789"
+fn is_digit(c: str) -> bool: return c != "" and c in "0123456789"
 
 fn number(p: Parser) -> Expr!:
     if peek(p) == "(":
@@ -1163,7 +683,7 @@ fn main():
     win.run()
 ```
 
-**Treasure hunt**: a small game on a canvas, played with buttons.
+**Treasure hunt**: a small game on a canvas with the arrow keys and a clock.
 
 <!-- check: window -->
 ```ruster
@@ -1176,55 +696,54 @@ struct Game:
     gold_x: int
     gold_y: int
     found: int
-    moves: int
+    seconds: int
 
 fn hide_gold(g: Game):
     g.gold_x = random.int(0, 7)
     g.gold_y = random.int(0, 4)
 
-fn move(g: Game, dx: int, dy: int):
-    g.x = max(0, min(7, g.x + dx))
-    g.y = max(0, min(4, g.y + dy))
-    g.moves += 1
+fn move(g: Game, key: str):
+    match key:
+        "Left": g.x = max(0, g.x - 1)
+        "Right": g.x = min(7, g.x + 1)
+        "Up": g.y = max(0, g.y - 1)
+        "Down": g.y = min(4, g.y + 1)
+        _: return
     if g.x == g.gold_x and g.y == g.gold_y:
         g.found += 1
         hide_gold(g)
 
 fn draw(cv: ui.Canvas, g: Game):
-    let size = min(cv.width() / 8, (cv.height() - 24) / 5)
+    let size = min(cv.width() / 8, cv.height() / 5)
     cv.color(200, 200, 200)
     for y in 0..5:
         for x in 0..8: cv.rect(x * size, y * size, size, size)
     cv.color(230, 180, 0)
-    cv.fill_rect(g.gold_x * size + size / 4, g.gold_y * size + size / 4, size / 2, size / 2)
+    cv.fill_circle(g.gold_x * size + size / 2, g.gold_y * size + size / 2, size / 4)
     cv.color(30, 90, 200)
     cv.fill_rect(g.x * size + 3, g.y * size + 3, size - 6, size - 6)
-    cv.color(0, 0, 0)
-    cv.text(4, 5 * size + 4, "gold: " + g.found.to_str() + "   moves: " + g.moves.to_str())
 
 fn main():
-    let g = Game(x: 0, y: 0, gold_x: 0, gold_y: 0, found: 0, moves: 0)
+    let g = Game(x: 0, y: 0, gold_x: 0, gold_y: 0, found: 0, seconds: 30)
     hide_gold(g)
-    let win = ui.window("Treasure hunt", 400, 460)
+    let win = ui.window("Treasure hunt", 420, 320)
+    let info = win.label("Arrow keys: collect the gold")
     let cv = win.canvas()
     cv.on_draw(fn(): draw(cv, g))
-    let add = fn(label: str, dx: int, dy: int):
-        let b = win.button(label)
-        b.on_click(fn():
-            move(g, dx, dy)
-            cv.redraw()
-        )
-    add("Left", -1, 0)
-    add("Right", 1, 0)
-    add("Up", 0, -1)
-    add("Down", 0, 1)
+    win.on_key(fn(key: str):
+        if g.seconds > 0: move(g, key)
+        cv.redraw()
+    )
+    win.every(1000, fn():
+        g.seconds = max(0, g.seconds - 1)
+        info.set_text("Gold: " + g.found.to_str() + "   seconds left: " + g.seconds.to_str())
+    )
     win.run()
 ```
 
-<!-- MERGE-M9 -->
 **Paint window**: mouse, a drop-down, a menu, side-by-side parts.
 
-<!-- check: pending -->
+<!-- check: window -->
 ```ruster
 use ui
 
@@ -1275,39 +794,492 @@ fn main():
     win.run()
 ```
 
-## 20. Build, run, check
+## 11. Grammar
 
-```sh
-ruster run app.rus                              # build and run
-ruster run app.rus -- first "second argument"   # arguments for the program: os.args()
-ruster run app.rus --leak-check                 # also report objects that were never freed
-ruster check app.rus                            # only look for errors; no output and exit code 0 if there are none
-ruster build app.rus                            # writes ./app (Linux) or app.exe (Windows)
-ruster build app.rus --target windows -o my.exe # a Windows program, also from Linux; --target linux the other way
+Read from the parser. `{ x }` = any number, `[ x ]` = optional, `x , ...` = separated by commas (a comma after the last is allowed),
+`NL` = end of line, `BLOCK{ x }` = one or more indented lines.
+
+```text
+file      = { "use" NAME NL } { struct | enum | fn }
+struct    = "struct" NAME ":" BLOCK{ ["weak"] NAME ":" type NL }            # at least one field
+enum      = "enum" NAME ":" BLOCK{ NAME [ "(" NAME ":" type , ... ")" ] NL }
+fn        = "fn" NAME "(" [ NAME ":" type , ... ] ")" [ "->" ( "!" | type ) ] block
+type      = "fn" "(" [ type , ... ] ")" [ "->" ( "!" | type ) ]
+          | ( NAME | MODULE "." NAME | "list" "[" type "]" | "map" "[" type "," type "]" | "channel" "[" type "]" ) { "?" | "!" }
+block     = ":" simple NL | ":" NL BLOCK{ statement }
+simple    = ( "let" | "var" ) NAME [ ":" type ] "=" expr
+          | place ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expr           # place: a name, x.field or x[i]
+          | "return" [ expr ] | "break" | "continue" | expr
+statement = simple NL
+          | "if" expr block { "elif" expr block } [ "else" block ]
+          | "if" "let" NAME "=" expr block [ "else" block ]                 # expr has type T?
+          | "while" expr block
+          | "for" NAME "in" expr [ ".." expr ] block
+          | "match" expr ":" BLOCK{ pattern block }
+pattern   = VARIANT [ "(" NAME , ... ")" ] | "some" NAME | "none" | "ok" [ NAME ] | "err" NAME | [ "-" ] LITERAL | "_"
+expr      = closure | literal | NAME | "(" expr ")" | "[" [ expr , ... ] "]" | "{" [ expr ":" expr , ... ] "}"
+          | FUNCTION "(" [ expr , ... ] ")" | STRUCT "(" NAME ":" expr , ... ")" | ENUM "." VARIANT [ "(" NAME ":" expr , ... ")" ]
+          | expr "." FIELD | expr "." METHOD "(" [ expr , ... ] ")" | expr "[" expr "]" | operators below
+closure   = "fn" "(" [ NAME ":" type , ... ] ")" [ "->" ( "!" | type ) ] block
 ```
 
-- Exit codes: 0 fine, 1 compile error, 101 panic, 102 leak (only with `--leak-check`), otherwise what `os.exit` was given.
-- On Windows the compiler is `ruster.exe`; the user opens a terminal in the folder of the file and types the same commands. The finished program needs nothing installed (on Linux,
-  window programs need GTK 3).
-- If you can run commands, always `ruster check` and run what you wrote; fix the first error, check again.
-- If you cannot run anything, say so to the user, and ask for the exact text of the first error line.
+Operators, strongest first. All two-sided ones group to the left, except that level 5 cannot be chained (`a < b < c` and `a in xs == true` are errors).
 
-## 21. Checklist before you hand over code
+| Level | Operators | Types |
+|---|---|---|
+| 1 | `x.f` `x.m()` `x[i]` | |
+| 2 | `-x`, `try x` | `int`, `float`; `T!` |
+| 3 | `*` `/` `%` | two `int`, or two `float` (not `%`) |
+| 4 | `+` `-` | two `int`, two `float`; `+` also two `str` |
+| 5 | `==` `!=` `<` `<=` `>` `>=` `in` `not in` | `<` and the like: two `int`, `float` or `str`; `==` `!=`: two values of the same type; `x in xs`: see below |
+| 6 | `not x` | `bool` |
+| 7 | `and` | `bool`; the right side runs only if needed |
+| 8 | `or` | `bool`; the right side runs only if needed |
 
-Go through the code line by line; each question names the most frequent mistake.
+Traps that follow from it: `-5.to_str()` means `-(5.to_str())`, write `(-5).to_str()`. `try f().trim()` means `try (f().trim())`, write
+`(try f()).trim()`. `not a == b` means `not (a == b)`.
 
-1. Is every statement inside a function? Is there one `fn main():` without parameters and result? Are the `use` lines first?
-2. Does every new variable have `let` or `var`, and is everything that changes a `var` (not a parameter or loop variable)?
-3. Do all `[]`, `{}`, `none` and `channel()` get a type from the declaration, a parameter, a field or the other side of `==`?
-4. In every `+ - * / == <`: do both sides have the same type? Floats written `2.0`? Text only joined with text?
-5. Does every condition give a `bool`?
-6. Is every `T?` opened with `if let`, `match` or `unwrap()`, and every `T!` used with `try`, `match` or `unwrap()`? Is each `try` in a function that returns `T!` or `!`?
-7. Do struct and enum values name all fields, function calls none? Do `match` arms use the bare variant name, with one name per field?
-8. Does every `match` cover everything, with `_:` last for `int` and `str`? Does every function with a result end in `return`?
-9. Is there no `end=`, no f-string, no single quote, no `is`? Is text that a list or struct holds printed with `join` or from the field where quotes would disturb?
-10. Is there a compound statement after a `:` on the same line (`for x in xs: if ...`)? Move it to its own line.
-11. Does the `)` after a block closure stand on its own line? Are closure parameters typed, and is there a `return`?
-12. Are all methods and functions in the tables of sections 8, 9 and 13? If one is not there, it does not exist.
-13. Can an index be -1 or past the end, a divisor 0, a list empty, a map key missing?
-14. Do parents and children point at each other? Then one direction is `weak`. Are all channels closed?
-15. In a window program: is `win.run()` the last line, no `print` for the user, drawing only in `on_draw`, `redraw()` after changes?
+- `==` compares lists, maps, structs, enums and optionals by content: `P(x: 1) == P(x: 1)` is `true`. Fields that are `weak` are equal if they point to the same object. Values that
+  contain functions, threads, channels, `ui` objects or errors cannot be compared. There is no operator for "the same object".
+- `x in c` asks whether the list `c` has the value, the map `c` has the key, or the text `c` contains the text `x`; `x not in c` the opposite.
+
+- Names: ASCII letters, digits and `_`, not starting with a digit. `_` is a throwaway: it may be declared again and cannot be read.
+- Keywords, never usable as names: `fn` `struct` `enum` `use` `weak` `let` `var` `if` `elif` `else` `while` `for` `in` `return` `break` `continue` `match`
+  `and` `or` `not` `true` `false` `none` `some` `try` `ok` `err`. Everything else is free: `type`, `end`, `class` and `list` are normal names.
+- `int` literals: digits only (`1000`, no `1_000`, no `0xff`). `float` literals: `1.5`, `2.0`, `1e5`, `2.5e-3`; not `1.` or `.5`.
+- `str` literals: `"..."` on one line with the escapes `\n` `\t` `\r` `\\` `\"` and no others. Any Unicode text may stand in them.
+
+## 12. Built-in functions and methods
+
+| Function | Behaviour |
+|---|---|
+| `print(a, b, ...)` | writes the values with one space between them and ends the line; `print()` writes an empty line |
+| `min(a, b)`, `max(a, b)` | two `int` or two `float`; exactly two |
+| `abs(x)` | `int` or `float` |
+| `error(message)` | an `error` with that `str`; return it from a `T!` function |
+| `copy(x)` | independent deep copy of a struct, list, map, enum or optional; shared and circular parts keep their shape |
+| `channel()`, `spawn(f)` | see Threads |
+
+Every value has `to_str()`, the text that `print` writes: `[1, 2]`, `{"a": 1.5}`, `P(x: 1, name: "Ada")`, `Shape.Circle(r: 2.0)`, `Shape.Empty`; a `T?` as its value or `none`; an error and a failed `T!` as
+`error("why")`; a `weak` field as `weak Node`; functions, threads, channels and `ui` objects as `fn`, `thread`, `channel`, `ui.Button`. Something inside itself is shown as `...`.
+
+Methods of `str` (positions are **byte** positions, from 0):
+
+| Method | Result | Behaviour |
+|---|---|---|
+| `len()` | `int` | number of bytes |
+| `slice(from, to)` | `str` | the bytes from `from` up to, not including, `to`; can cut a letter like `ż` in half; panics unless `0 <= from <= to <= len` |
+| `find(part)` | `int?` | position of the first occurrence |
+| `contains(part)`, `starts_with(part)`, `ends_with(part)` | `bool` | the empty text is in every text: `"" in s` is `true` |
+| `replace(old, new)` | `str` | every occurrence; an empty `old` panics |
+| `split(sep)` | `list[str]` | always at least one part; an empty `sep` panics; there is no `split()` for words |
+| `trim()` | `str` | without spaces, tabs and line ends at both ends |
+| `upper()`, `lower()` | `str` | ASCII and European Latin letters; other alphabets stay |
+| `to_int()` | `int?` | only digits with an optional `-`: not `"+1"`, `" 1"`, `"1.0"` |
+| `to_float()` | `float?` | like a literal or a whole number: `"-2.5"`, `"3"`, `"1e-3"` |
+
+<!-- check: values -->
+```ruster
+let s = "one,two,,three"
+s.split(",").len()                     # -> 4
+"".split(",").len()                    # -> 1
+s.find("two")                          # -> 4
+s.find("x")                            # -> none
+s.slice(4, 7)                          # -> two
+s.slice(4, s.len())                    # -> two,,three
+"a-b-c".replace("-", "")               # -> abc
+"  hi \n".trim() + "|"                 # -> hi|
+"Żółw".upper()                         # -> ŻÓŁW
+"Żółw".len()                           # -> 7
+" 12".trim().to_int()                  # -> 12
+"12a".to_int()                         # -> none
+"abc".slice(2, 9)                      # -> panic: index out of bounds
+"abc".split("")                        # -> panic: empty separator
+"abc".replace("", "x")                 # -> panic: cannot replace an empty str
+"x".to_int().unwrap()                  # -> panic: unwrapped a missing value
+```
+
+Methods of `list[T]`:
+
+| Method | Result | Behaviour |
+|---|---|---|
+| `len()` | `int` | |
+| `push(v)` | | adds at the end |
+| `pop()` | `T` | removes and gives the last item; panics if empty |
+| `insert(i, v)` | | before item `i`; `i == len` adds at the end |
+| `remove(i)` | `T` | removes and gives the item at **index** `i` |
+| `slice(from, to)` | `list[T]` | a new list; panics like the one of `str` |
+| `contains(v)` | `bool` | the same as `v in xs` |
+| `join(sep)` | `str` | only for `list[str]` |
+| `reverse()` | | in place |
+| `sort()` | | in place, smallest first; only `int`, `float`, `str`; text by character code: `"Z" < "a" < "ą"` |
+| `sort_by(f)` | | in place; `f: fn(T, T) -> bool` says whether the first belongs before the second; equal items keep their order |
+
+Lists have no `find`, `count`, `sum`, `map`, `filter`, `extend` or `clear`, and `+` does not join lists. The loops for them, with `xs` and `ys` of type `list[int]`:
+
+<!-- check: body -->
+```ruster
+let xs = [1, 2, 3, 4]
+let ys = [5, 6]
+for y in ys: xs.push(y)                  # extend
+var sum = 0
+for x in xs: sum += x                    # sum
+let even: list[int] = []
+for x in xs:                             # filter; map: push(f(x)) without the `if`
+    if x % 2 == 0: even.push(x)
+print(sum, even)                         # -> 21 [2, 4, 6]
+while ys.len() > 0: ys.pop()             # clear; for a `var`, `ys = []` is enough if nobody else holds the list
+print(ys)                                # -> []
+```
+
+<!-- check: values -->
+```ruster
+let xs = [5, 3, 9]
+xs.push(1)
+xs.sort()
+xs[0] * 1000 + xs[3]                   # -> 1009
+xs.remove(0)                           # -> 1
+xs.pop()                               # -> 9
+xs.insert(1, 4)
+xs.slice(1, xs.len()).len()            # -> 2
+xs.contains(4)                         # -> true
+["a", "b"].join(", ")                  # -> a, b
+let words = ["pear", "fig", "apple"]
+words.sort_by(fn(a: str, b: str) -> bool: return a.len() < b.len())
+words.join(" ")                        # -> fig pear apple
+xs[-1]                                 # -> panic: index out of bounds
+xs.remove(7)                           # -> panic: index out of bounds
+let grid = [[0, 0], [0, 0]]            # rows of columns; two rows made from one variable would be the same row
+grid[1][0] = 5
+grid[1][0] + grid[0][0]                # -> 5
+let empty: list[int] = []
+empty.pop()                            # -> panic: pop from empty list
+```
+
+Methods of `map[K, V]`, besides `m[k]` (panics `key not found` if the key is missing) and `m[k] = v` (adds or replaces):
+
+| Method | Result | Behaviour |
+|---|---|---|
+| `len()` | `int` | |
+| `contains(k)` | `bool` | |
+| `get(k)` | `V?` | not on a map whose values are `T?` or `T!` |
+| `keys()` | `list[K]` | a new list in order of insertion |
+| `remove(k)` | `bool` | whether the key was there |
+
+There is no `values()` or `items()`: `for k in m:` and `m[k]`. `m[k] += 1` needs the key to exist.
+
+<!-- check: values -->
+```ruster
+let stock = {"pen": 3, "cup": 1}
+stock["pen"] += 2
+stock["pen"]                           # -> 5
+stock.get("cup")                       # -> 1
+stock.get("bag")                       # -> none
+stock.keys().join(",")                 # -> pen,cup
+stock.remove("cup")                    # -> true
+stock.remove("cup")                    # -> false
+stock.len()                            # -> 1
+stock["bag"]                           # -> panic: key not found
+stock["bag"] += 1                      # -> panic: key not found
+```
+
+`int` also has `to_float()`, `float` has `to_int()`, optionals and results have `unwrap()`. No other methods.
+There is no `round`: `(x + 0.5).to_int()` for positive `x`; two decimals: `(x * 100.0 + 0.5).to_int().to_float() / 100.0`. No `sqrt`, `pow`, `sin`: copy the
+helpers of section 9.
+
+## 13. Modules of the standard library
+
+Each needs its `use` line at the top of the file.
+
+| Function | Behaviour |
+|---|---|
+| `io.read_line() -> str?` | next line of the input without its line end, `none` at the end |
+| `fs.read(path: str) -> str!` | the whole file; a file from Windows keeps its `\r`: `text.replace("\r\n", "\n")` before you split it |
+| `fs.write(path: str, text: str) -> !` | makes the file or replaces its content; in a folder that does not exist: `file not found` |
+| `fs.append(path: str, text: str) -> !` | adds at the end; makes the file if needed |
+| `fs.exists(path: str) -> bool` | file or folder |
+| `fs.delete(path: str) -> !` | a file; a folder is an error |
+| `fs.list(path: str) -> list[str]!` | sorted names in a folder, `"."` is the current one |
+| `time.now() -> float` | seconds since 1 January 1970, UTC; there are no dates or time zones |
+| `time.ticks() -> int` | milliseconds; only the difference of two values means something |
+| `time.sleep(ms: int)` | waits |
+| `random.int(lo: int, hi: int) -> int` | from `lo` to `hi`, **both included**; panics if `lo > hi` |
+| `random.float() -> float` | at least 0, less than 1 |
+| `random.seed(n: int)` | from here on the same numbers in every run |
+| `os.args() -> list[str]` | arguments of the program, without its name |
+| `os.env(name: str) -> str?` | environment variable |
+| `os.exit(code: int)` | ends the program at once with a code from 0 to 255; the compiler still wants a `return` after it |
+
+Folders cannot be made or removed; there is no network, no other programs, no dates. Paths are relative to the current folder; use `/`, which works on
+Windows too. File error messages: `<path>: file not found`, `: permission denied`, `: is a directory`, `: not a directory`.
+
+```ruster
+use fs
+use random
+
+fn save(path: str, lines: list[str]) -> !:
+    try fs.write(path, lines.join("\n") + "\n")
+    try fs.append(path, "end\n")
+
+fn main():
+    match save("out.txt", ["a", "b"]):
+        ok: print("saved")               # -> saved
+        err e: print(e.message)
+    let lines = fs.read("out.txt").unwrap().split("\n")
+    print(lines.len(), lines[2])         # -> 4 end
+    match fs.read("missing.txt"):
+        ok text: print(text)
+        err e: print(e.message)          # -> missing.txt: file not found
+    let roll = random.int(1, 6)
+    print(roll >= 1 and roll <= 6)       # -> true
+```
+
+## 14. Several files
+
+`use shapes` at the top of `app.rus` loads `shapes.rus` from the folder of `app.rus`. Everything in it is then written `shapes.name`: functions, structs and
+enums. There is no `from`, no `as`, no private names, no subfolders. Only the program needs a `main`. Modules may use each other. The name of a used
+module cannot be a variable name in that file.
+
+<!-- check: file shapes.rus -->
+```ruster
+struct Point:
+    x: int
+    y: int
+
+enum Turn:
+    Left
+    By(degrees: int)
+
+fn origin() -> Point:
+    return Point(x: 0, y: 0)
+```
+```ruster
+use shapes
+
+fn move(p: shapes.Point, t: shapes.Turn):
+    match t:
+        Left: p.x -= 1
+        By(d): p.y += d
+
+fn main():
+    let p = shapes.origin()
+    move(p, shapes.Turn.Left)
+    move(p, shapes.Turn.By(degrees: 90))
+    let q = shapes.Point(x: 5, y: 6)
+    print(p.x, p.y, q.x)                 # -> -1 90 5
+```
+
+## 15. Threads and channels
+
+`spawn(f)` runs a `fn()` on another thread and gives a `thread`; `t.join()` waits for it. Threads share nothing but channels: what a spawned closure
+captures and what `send` sends is **copied** deeply.
+
+| Method | Behaviour |
+|---|---|
+| `send(v)` | puts a copy in; never waits; panics `channel is closed` after `close()` |
+| `recv()` | `T?`: waits for the next value; `none` when the channel is closed and empty |
+| `try_recv()` | `T?`: `none` at once if nothing is there |
+| `close()` | no more values will come |
+| `join()` | on a `thread`: waits until it is finished |
+
+- A closure for `spawn` takes and returns nothing and cannot capture a `var`; make a `let` copy first (`let id = i`). A loop variable can be captured.
+- It cannot capture or send functions, threads or `ui` objects. A `channel[T?]` or `channel[T!]` is not allowed; use an enum or struct.
+- `main` waits at its end for all threads. A thread that waits in `recv()` on a channel nobody closes therefore hangs the program: always `close()`.
+- There are no locks, no shared variables, no `select`, no `async`. A panic in any thread ends the whole program.
+
+```ruster
+fn count_primes(from: int, to: int) -> int:
+    var n = 0
+    for x in from..to:
+        var prime = x > 1
+        var d = 2
+        while prime and d * d <= x:
+            if x % d == 0: prime = false
+            d += 1
+        if prime: n += 1
+    return n
+
+fn main():
+    let results: channel[int] = channel()
+    let workers: list[thread] = []
+    for i in 0..4:
+        workers.push(spawn(fn(): results.send(count_primes(i * 2500, (i + 1) * 2500))))
+    for t in workers: t.join()
+    results.close()
+    var total = 0
+    while true:
+        match results.recv():
+            some n: total += n
+            none: break                  # leaves the while loop
+    print(total)                         # -> 1229
+```
+
+## 16. Windows (`use ui`)
+
+The same source works on Windows and Linux (GTK 3). One window per program. Build it, set the handlers, then call `win.run()`, which returns when the
+window is closed. A handler is a closure; it runs while `run()` is running and must be quick (no `time.sleep`, no waiting `recv()`).
+
+Complete programs: Notes window, Treasure hunt and Paint window in section 10.
+
+| Type | Made by | Methods |
+|---|---|---|
+| `ui.Window`, `ui.Box` | `ui.window(title: str, w: int, h: int) -> ui.Window`; `row()`, `column()` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `label(text: str) -> ui.Label`, `input() -> ui.Input`, `checkbox(label: str) -> ui.CheckBox`, `listbox() -> ui.ListBox`, `dropdown(items: list[str]) -> ui.DropDown`, `row() -> ui.Box`, `column() -> ui.Box` |
+| `ui.Window` also | | `run()`, `close()`, `set_title(s: str)`, `menu(title: str) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))` |
+| `ui.TextBox` | `textbox()`: many lines | `text() -> str`, `set_text(s: str)` |
+| `ui.Input` | `input()`: one line | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `on_enter(f: fn())` |
+| `ui.Label` | `label(text)` | `text() -> str`, `set_text(s: str)` |
+| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()`, `set_text(s: str)`, `set_enabled(on: bool)` |
+| `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(on: bool)`, `on_change(f: fn())` |
+| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())` |
+| `ui.DropDown` | `dropdown(items)` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())` |
+| `ui.Menu` | `win.menu(title)` | `item(label: str, f: fn())`, `separator()` |
+| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r: int, g: int, b: int)`, `line(x1: int, y1: int, x2: int, y2: int)`, `rect(x: int, y: int, w: int, h: int)`, `fill_rect(x: int, y: int, w: int, h: int)`, `circle(x: int, y: int, r: int)`, `fill_circle(x: int, y: int, r: int)`, `text(x: int, y: int, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))` |
+
+Functions: `ui.alert(msg: str)` shows a message with OK; `ui.ask(msg: str) -> bool` asks Yes/No; `ui.open_file() -> str?` and `ui.save_file(name: str) -> str?` let the user
+choose a file (`none` = cancelled). They wait for the answer.
+
+- Layout: widgets of a window or `column()` stand below each other in the order they are made, at full width; text boxes, canvases and list boxes share the
+  free height. In a `row()` they stand side by side: buttons, labels and checkboxes as wide as their text, the others share the rest. Boxes can hold boxes. There is no way
+  to set positions, sizes, colours or fonts of widgets. A label may have several lines (`\n`).
+- Handlers may use and change the variables of `main`, close the window or make new widgets. Show errors with `ui.alert`.
+- `set_text`, `set_checked`, `select` and `set_items` called by the program do not run handlers. `button.click()` does.
+- `selected()` is `none` if nothing is selected. `select(i)` out of range panics `index out of bounds`. A drop-down starts at item 0, also after `set_items`; a list box
+  has nothing selected then. `set_items` copies the list: call it again after a change. `on_open` is a double click or Enter.
+- `on_key` gets the typed character (`"a"`, `"A"`, `" "`) or a name: `Left` `Right` `Up` `Down` `Home` `End` `PageUp` `PageDown` `Enter` `Escape` `Backspace` `Delete` `F1`..`F12`,
+  with Ctrl `Ctrl+S`. While the user types into a text box or input only `Escape`, `F1`..`F12` and Ctrl keys arrive (not Ctrl with C, V, X, A, Z).
+- `every(ms, f)` calls `f` again and again until the window closes: for animation and clocks, with `cv.redraw()`, and to ask a channel for news from a thread with `try_recv()`. `ms` must be at least 1.
+- Drawing works only inside `on_draw` (else panic `draw outside on_draw`). `on_draw` paints everything new each time on white, starting with black. To change
+  the picture change your variables and call `cv.redraw()`. `width()`, `height()` and coordinates are `int`, from the top left corner; colours 0 to 255. `on_drag` may give
+  coordinates outside the canvas.
+- After the window is closed every widget method panics `the window is closed`. A second `ui.window` panics `only one window is supported`. Only the main thread may use `ui`.
+- On Windows such a program has no console: `print` shows nothing. Use a label, a text box or `ui.alert`.
+
+## 17. Compile errors
+
+The compiler stops at the first error: `app.rus:3:11: error: unknown name 'cuont' (did you mean 'count'?)`. The numbers are line and column. The position is often the
+start of the whole expression, and with `expected X, found Y` the cause can stand just before it. Many messages say what to write: `(write 'x.len()')`, `(did you mean 'push'?)`, `(write 'elif' instead of 'else if')`.
+
+<!-- check: errors -->
+```ruster
+struct P:
+    x: int
+    act: fn()
+enum Shape:
+    Empty
+    Circle(r: int)
+fn half(n: int) -> int!:
+    if n % 2 == 1: return error("odd")
+    return n / 2
+fn hi(): print("hi")
+let xs = [1, 2]
+let p = P(x: 1, act: hi)
+let word = "abc"
+let o = "5".to_int()
+let s = Shape.Empty
+count = 1  # error: unknown name 'count'  # fix: let count = 1
+xs = [3]  # error: cannot assign to let variable 'xs'
+print("n: " + 5)  # error: expected str, found int (use '.to_str()' to make it text)  # fix: print("n: " + 5.to_str())
+print(p.x / 2.0)  # error: cannot divide int and float  # fix: print(p.x.to_float() / 2.0)
+let a: float = 1  # error: expected float, found int  # fix: let a: float = 1.0
+print(o + 1)  # error: cannot add int? and int  # fix: if let n = o: print(n + 1)
+if o == 5: hi()  # error: cannot compare int? and int
+if o is none: hi()  # error: expected `:`, found `is`  # fix: if o == none: hi()
+let b: int = o  # error: expected int, found int?  # fix: let b = o.unwrap()
+let d = none  # error: cannot infer the type of none  # fix: let d: int? = none
+let e = []  # error: cannot infer type of empty list  # fix: let e: list[int] = []
+let m = {}  # error: cannot infer type of empty map  # fix: let m: map[str, int] = {}
+let ch = channel()  # error: cannot infer the type of channel  # fix: let ch: channel[int] = channel()
+if xs: hi()  # error: expected bool, found list[int]  # fix: if xs.len() > 0: hi()
+if 1 < p.x < 5: hi()  # error: comparisons cannot be chained  # fix: if 1 < p.x and p.x < 5: hi()
+print(word[0])  # error: cannot index str  # fix: print(word.slice(0, 1))
+print(word.len)  # error: str has no fields  # fix: print(word.len())
+print(len(xs))  # error: unknown function 'len' (write 'x.len()')  # fix: print(xs.len())
+xs.append(3)  # error: no method 'append' on list[int] (did you mean 'push'?)  # fix: xs.push(3)
+let ys = xs.sort()  # error: cannot bind a void value  # fix: xs.sort()
+half(4)  # error: result is ignored (use try, match or unwrap)  # fix: half(4).unwrap()
+let h = try half(4)  # error: try needs a function that returns '!'
+let q = P(1, hi)  # error: unknown function 'P'  # fix: let q = P(x: 1, act: hi)
+p.act()  # error: no method 'act' on P  # fix: let act = p.act
+[hi][0]()  # error: can only call a function by name
+print(p == p)  # error: cannot compare P (there is fn() in it)
+let c = Shape.Circle(1)  # error: expected a name, found `1`  # fix: let c = Shape.Circle(r: 1)
+let t = 'a'  # error: unexpected character '''  # fix: let t = "a"
+let t = (1, 2)  # error: expected `)`, found `,`
+if true && false: hi()  # error: unexpected character '&'  # fix: if true and false: hi()
+print(fs.exists("a"))  # error: 'fs' is not imported (add 'use fs')
+let ok = 1  # error: expected a name, found `ok` (`ok` is a keyword)  # fix: let fine = 1
+let f = fn(n) -> int: return n  # error: expected `:`, found `)`  # fix: let f = fn(n: int) -> int: return n
+for i in xs: if i > 1: hi()  # error: expected a simple statement or end of line, found `if`
+fn add(n: int): n += 1  # error: cannot assign to 'n'
+fn greet(): return "hi"  # error: expected void, found str  # fix: fn greet() -> str: return "hi"
+fn sign(n: int) -> str:  # error: missing return
+    if n < 0: return "minus"
+match s:  # error: match is missing 'Circle'
+    Empty: hi()
+match s:
+    Shape.Empty: hi()  # error: expected `:`, found `.`  # fix: Empty: hi()
+    _: hi()
+match s:
+    Circle: hi()  # error: variant 'Circle' has 1 fields  # fix: Circle(r): print(r)
+    _: hi()
+match xs.len():  # error: match is missing '_' (add `_:` for all other values)
+    1: hi()
+match half(4):
+    ok: hi()  # error: variant 'ok' has 1 fields  # fix: ok v: print(v)
+    err e: hi()
+match half(4):
+    ok v: hi()
+    err: hi()  # error: expected a name, found `:`  # fix: err _: hi()
+let z: int  # error: expected `=`, found end of line  # fix: let z = 0
+let w = xs + xs  # error: cannot add list[int]
+var n = 0
+let th = spawn(fn(): n += 1)  # error: spawn closure cannot capture var 'n'
+```
+
+<!-- check: wrong -->
+```ruster
+fn go(f: fn()): f()
+
+fn main():
+    go(fn():
+        print(1))  # error: expected end of line, found `)`
+```
+
+Others: ``expected `fn`, `struct` or `enum`, found ...`` (a statement or variable at the left edge); `main must take no parameters and return nothing`; `inconsistent indentation`;
+`tabs are not allowed for indentation`; `expected an indented block, found ...` (an empty block); `use must be at the top of the file`; `cannot find module 'x' (looked for x.rus)`;
+`struct 'A' contains itself` (make the field `A?` or a list); `map key must be int or str`; `cannot sort list[P] (use sort_by)`; `cannot search list[fn()]` (functions cannot be compared);
+`sort_by needs a function with a bool result (write ...)`; `'x' is a module name`, `'X' is an enum name` (rename the variable);
+`expected an optional, found int` (`if let` needs a `T?`); `break outside loop`.
+
+## 18. Panics (errors while running)
+
+A panic prints `panic at app.rus:12: index out of bounds` to stderr and ends the program with exit code 101. It cannot be caught.
+
+| Message | Cause | Prevent |
+|---|---|---|
+| `index out of bounds` | `xs[i]`, `insert`, `remove`, `slice` | check `i >= 0 and i < xs.len()` |
+| `pop from empty list` | `pop()` | `if xs.len() > 0:` |
+| `key not found` | `m[k]`, `m[k] += v` | `k in m` or `m.get(k)` |
+| `unwrapped a missing value` | `.unwrap()` on `none` | `if let`, `match` |
+| `called unwrap on an error: <message>` | `.unwrap()` on an error | `match`, `try` |
+| `integer overflow` | `+ - * / abs`, unary `-`, results outside 64 bits | smaller numbers, `%`, `float` |
+| `division by zero` | `/` or `%` on `int` | test the divisor |
+| `float out of range` | `to_int()` of `inf`, `nan` or a huge number | test the divisor first |
+| `empty separator`, `cannot replace an empty str` | `split("")`, `replace("", x)` | `for c in s:` for characters |
+| `random.int needs lo <= hi` | `random.int(0, xs.len() - 1)` with an empty list | test the length |
+| `channel is closed` | `send` after `close()` | close after the last sender has finished |
+| `stack overflow` (without a line) | endless or very deep recursion | a loop with a list as a stack |
+| `the window is closed`, `draw outside on_draw`, `only one window is supported`, `ui can only be used on the main thread`, `timer needs at least 1 ms` | see Windows | |
+
+## 19. The typo fixer
+
+With the line `use autofix` in a file the compiler repairs small typos and words of other languages by itself and prints `app.rus:4:11: fixed 'string' -> 'str'`. It is for people who type: **do not add it to
+code you write, and do not rely on it.** If the user's file has it, keep it, and correct the reported words in the source.
+
+## 20. Checklist before you hand over code
+
+1. Go through every line with rules 1 to 26 beside you. Missed most often: `let`/`var` (2, 3), `int` with `float` (5), one statement after `:` (13), field names (15, 17), `_:` (18), `T?` and `T!` (19 to 21), types of empty values (22), the `)` below a closure block (25).
+2. Is every function and method you call in the tables of sections 12, 13, 15 and 16? If not, it does not exist.
+3. Can an index be -1 or past the end, a divisor 0, a list empty, a map key missing? Section 18 lists every panic.
+4. Memory and threads: `weak` for back links (28), no closure that uses the object holding it, every channel closed.
+5. Windows: `win.run()` last, no `print` for the user, drawing only in `on_draw`, `redraw()` after a change.

@@ -90,6 +90,10 @@ drops every function `_start` cannot reach. Our function in IR:
 **Executable**: `elf.rs::write_static` (console programs: two segments, no sections, no symbols), `elf.rs::write_dynamic` (programs with `use ui`: dynamic linking of GTK), or `pe.rs::write` for Windows.
 Code starts at 0x401000 in all three.
 
+Files not named above: `everyday.rs`, `map.rs`, `fs.rs`, `sys.rs`, `thread.rs` (runtime by topic), `show.rs` (`print` and `to_str` of whole values), `equal.rs` (`==` by content, `in`), `autofix.rs` (typo matching), `os_linux.rs`, `os_windows.rs` (section 8), `ui.rs`, `ui_linux.rs`, `ui_linux_widgets.rs`,
+`ui_windows.rs` (section 9). Outside `src`: `tools/wine.sh` runs Windows programs here, `tools/winpack.sh` builds the owner's test pack, `tools/vscode/` is the VS Code extension: plain JavaScript that calls `ruster check` and `ruster run` and reads the error lines, so their format is an interface (rule 8). Its tests:
+`node tools/vscode/test.js`.
+
 ## 2. The IR
 
 Definitions with comments: `ir.rs::Inst`. What matters:
@@ -122,7 +126,7 @@ Every heap object starts with the same 16 bytes. Offsets in bytes; every slot is
 | box of a captured variable | `[16]` the value | `rt_box_drop_ref` or 0 |
 | thread handle | `[16]` handle of the OS layer, 0 after `join` | `rt_thread_drop` |
 | channel | `[0]` -2, `[8]` drop, `[16]` atomic count, `[24]` mutex, `[32]` condition, `[40]` ring buffer, `[48]` capacity, `[56]` head, `[64]` len, `[72]` flags; see `thread.rs::OFF_BUF` and its neighbours | `rt_chan_drop` |
-| ui window and widgets <!-- MERGE-M9 --> | different per target: the head comments of `ui_windows.rs` and `ui_linux.rs` | `ui_window_drop`, `ui_widget_drop` |
+| ui window and widgets | different per target: the head comments of `ui_windows.rs` and `ui_linux.rs` | `ui_window_drop`, `ui_widget_drop` |
 
 - `T?` and `T!` are always heap objects or immortal ones, also `int?`. A tag at `[16]` and payload from `[24]` is what lets `lower.rs::match_stmt` treat enums, optionals and results alike.
 - Immortal objects live in rodata with count -1: string literals (`strlit_N`), `opt_none`, `res_ok_void`, `enum#..`, `clo#f`. `rt_inc`/`rt_dec` ignore them. **Never write to an object that may be immortal.** Build a
@@ -273,9 +277,13 @@ SRWLocks behind `os_mutex_lock` and `os_cond_wait`. `lower.rs::uses_threads` dec
 `ui.rs` is the contract: `ui.rs::signature`, `type_of`, `method` for the checker, and `ui.rs::RT` with every runtime function, its number of parameters (with `loc`) and whether it returns a value. `lower.rs::ui_call` calls `rt_ui_<name>(recv, args.., loc)`. Each backend
 implements all of `RT`; the unit test `every_ui_function_is_implemented` in both files checks it.
 
-<!-- MERGE-M9: nested boxes, menus, timers, more handler slots -->
-The life of a widget: the window object owns a list of its widgets, a widget owns its handler closure, and closures often capture the window: a cycle on purpose. Closing the window breaks it (`ui_linux.rs::ui_on_destroy`, the `WM_NCDESTROY` part of `ui_windows.rs::ui_wndproc`) in a fixed
-order: first mark the window and every widget closed, then take the handlers out and release them, because a release can run code that uses the widgets. `ui_check_open` at the start of every method panics after that.
+Linux: `ui_linux.rs` has the window, text box, button, canvas and the life cycle; `ui_linux_widgets.rs` everything else (boxes, labels, inputs, lists, menus, timers, dialogs, mouse, keys). Windows: `ui_windows.rs`. The object layouts and how rows and columns share space are in their head comments.
+
+The life of a widget: the window object owns a flat list of everything in it, nested parts, boxes, menu items and timers too. A widget owns its handler closures (up to three slots on Linux: `HANDLER`, `HANDLER2`, `HANDLER3`), the window its `on_key`. Closures often capture the window: a cycle on purpose. Closing the window
+breaks it (`ui_linux.rs::ui_on_destroy`, the `WM_NCDESTROY` part of `ui_windows.rs::ui_wndproc`) in a fixed order: first mark the window and every widget closed, then take the handlers out and release them and stop the timers, because a release can run code that uses the widgets. `ui_check_open` at the start of every method
+panics after that. A new handler slot, timer or dialog must be in this clean-up.
+
+Changes made by the program must not call handlers, but GTK emits its signals for them too: wrap such a call in `ui_linux_widgets.rs::quietly`.
 
 Calling a handler: load the closure, `rt_inc` it, `CallInd(code, [closure, args..])`, `rt_dec` it. The handler may replace itself or close the window, which releases it, while it runs.
 
@@ -325,12 +333,12 @@ fn rt_os_pid() -> Func {                                  // os_windows.rs
 4. A test program for both targets if the output is fixed, else a test in `tests/run.rs` next to `run.rs::args_env_and_exit_code`. `run.rs::std_modules_import_only_what_they_call` lists the Windows imports.
 
 ### A method of a ui widget
-<!-- MERGE-M9 -->
 
 As done for `ui.Button.text() -> str`:
 
 1. `ui.rs::method`: `(UiKind::Button, "text") => (vec![], Str, "rt_ui_button_text"),`; `ui.rs::RT`: `("rt_ui_button_text", 2, true)`; a name no widget had before also goes into `ui.rs::METHODS`. A new widget type: `types.rs::UiKind`, `ui.rs::TYPES`, `type_of`, `type_name`.
-2. `ui_linux.rs`: write `rt_ui_button_text`, add it to the list in `ui_linux.rs::add_ui_linux`. Pattern: `ui_check_open`, load the GTK widget from the object, `sysv(..)`, copy C strings into a `str`, free with `g_free` only what GTK says you own.
+2. `ui_linux_widgets.rs`: one line in `ui_linux_widgets.rs::add_widgets`: `text_getter("rt_ui_button_text", "gtk_button_get_label"),`. There are such builders for the common shapes: `text_getter`, `text_setter`, `bool_setter`, `set_handler`, `canvas_handler`. By hand: `ui_linux_widgets.rs::method` (it checks for a closed window),
+   load the GTK widget from the object, `sysv(..)`, `ui_str` to copy a C string into a `str`, `g_free` only for what GTK says you own.
 3. `ui_windows.rs`: the same in `ui_windows.rs::add_ui_windows`. Strings go through `ui_wstr` (UTF-16) and come back like in `ui_windows.rs::rt_ui_text`.
 4. Lowering needs nothing. A handler (`fn(..)` parameter) moves in: store it, release the one it replaces, and release it when the window closes (both `ui_on_destroy` and `WM_NCDESTROY`, if it has its own slot).
 5. A self-test `tools/winpack/ui_<name>.rus` that needs no person: it writes `ok` or what went wrong into a file. One line in `tools/winpack.sh`, one test like `run.rs::linux_ui_click`. Run it on Linux under xvfb and on Windows through Wine (section 11), and look at a screenshot.
@@ -364,7 +372,7 @@ printf '\x49\xf7\xd4' > n.bin && objdump -D -b binary -mi386:x86-64 -Mintel n.bi
 
 ### A panic
 
-Text in rodata (`runtime.rs::lp`; `everyday.rs::add_rodata` if only one function uses it), `panic_if` in the runtime or `lower.rs::panic_block` in lowering, a file in `tests/panics`, the text in README and in section 17 of the other guide. Existing texts are part of the
+Text in rodata (`runtime.rs::lp`; `everyday.rs::add_rodata` if only one function uses it), `panic_if` in the runtime or `lower.rs::panic_block` in lowering, a file in `tests/panics`, the text in README and in section 18 of the other guide. Existing texts are part of the
 language (rule 8).
 
 ### A compile error or hint
@@ -372,7 +380,7 @@ language (rule 8).
 1. `tests/errors/x.rus` with the first line `# error: <text>`.
 2. In the parser `err(line, col, "..")` or `self.unexpected("a name")` ("expected a name, found ..."). In the checker `err(..)`, with types shown through `types.rs::show`. For an unknown name use `types.rs::unknown` with the pool of names that would be valid: it adds "did you mean" and the autofix.
 3. Say what to write, not only what is wrong: `(write 'x.len()')`. Hints for foreign functions such as `len(x)` are the table `autofix.rs::CALL_HINTS`.
-4. New lines in section 16 of the other guide are compiled and compared exactly.
+4. New lines in section 17 of the other guide are compiled and compared exactly.
 
 ### A typo-fixer alias
 
@@ -447,7 +455,7 @@ EOF
 xvfb-run -a -s "-screen 0 800x600x24" bash drive.sh ./click
 ```
 
-**Windows programs** run under Wine: `tools/wine.sh app.exe`, with a window `xvfb-run -a tools/wine.sh app.exe`. Set `WINEPREFIX` to a folder of your own; the first start makes it. Wine is not Windows: report "works under Wine".
+**Windows programs** run under Wine: `tools/wine.sh app.exe`, with a window `xvfb-run -a tools/wine.sh app.exe`. Always use the script: it removes environment variables that make this Wine crash. Set `WINEPREFIX` to a folder of your own; the first start makes it. Wine is not Windows: report "works under Wine".
 
 **The Windows pack**: `bash tools/winpack.sh` (needs the target `x86_64-pc-windows-gnu`) writes the zip for the owner; only their run of it proves that something works on Windows. New files in `tests/programs` and `tests/panics` join by themselves; a new `tools/winpack/ui_*.rus` needs a line in the
 script. `bash tools/winpack.sh linux` builds the same pack with Linux programs. After changing `tools/winpack/run.ps1` run its self-test, `PWSH=<path to pwsh> bash tools/winpack/selftest.sh`; "Testing" in `instructions-ai.md` says where to get PowerShell and what the owner sends back.
@@ -546,6 +554,8 @@ Each of these happened here (see `git log --grep=fix`):
 - **Win32.** 32-bit results with garbage in the upper half; messages that arrive during `CreateWindowExW`; ids like `IDCANCEL` from keys, taken for a button; Esc closing the window through a multi-line edit; `WM_QUIT` eaten by a message box; invalid UTF-8 giving an empty string.
 - **GTK.** Floating references need `g_object_ref_sink`; destroying a window inside its own draw callback must wait (`ui_linux.rs::ui_close_idle_cb`).
 - **Fixer.** Fixes that changed what a program did (`names = []` for a new variable `name`). Hence rule 12.
+- **The environment, not the compiler.** `xvfb-run` sometimes cannot delete its temporary folder and exits with 5 although the program was fine: write the program's own exit code to a file, as `run.rs::run_xvfb` does. `wineserver` died with `free(): invalid pointer` whenever `XDG_RUNTIME_DIR` or `TMPDIR` was set; for a long time
+  that was taken for "Wine does not work here". When a tool fails for every program, also for `hello.rus`, look at the environment first.
 - **Tests.** Never name a test program after a std module (see `modules.rs` in the table of `instructions-ai.md`).
 
 ## 14. Known limits
