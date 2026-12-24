@@ -1169,13 +1169,13 @@ fn rt_int_to_str(threaded: bool) -> Func {
 
 fn kf(f: &mut FnBuilder, x: f64) -> V { k(f, x.to_bits() as i64) }
 
-fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
+pub(crate) fn fbin(f: &mut FnBuilder, op: FOp, a: V, b: V) -> V {
     let v = f.vreg();
     f.push(FBin(op, v, a, b));
     v
 }
 
-fn fcmp(f: &mut FnBuilder, c: FCond, a: V, b: V) -> V {
+pub(crate) fn fcmp(f: &mut FnBuilder, c: FCond, a: V, b: V) -> V {
     let v = f.vreg();
     f.push(FCmp(c, v, a, b));
     v
@@ -1221,7 +1221,7 @@ fn rt_put_zeros() -> Func {
 }
 
 /// `pow10 + 8 * kk`, loaded: 10^kk as a float (kk in 0..=22, all exactly representable).
-fn pow10(f: &mut FnBuilder, kk: V) -> V {
+pub(crate) fn pow10(f: &mut FnBuilder, kk: V) -> V {
     let (t, three) = (data(f, "pow10"), k(f, 3));
     let off = bin(f, BinOp::Shl, kk, three);
     let p = bin(f, BinOp::Add, t, off);
@@ -1508,7 +1508,7 @@ pub(crate) fn panic_if(f: &mut FnBuilder, bad: V, msg: &str, line: V) {
 }
 
 /// Address of element i of list l, panicking at `line` unless 0 <= i < len.
-fn elem_addr(f: &mut FnBuilder, l: V, i: V, line: V) -> V {
+pub(crate) fn elem_addr(f: &mut FnBuilder, l: V, i: V, line: V) -> V {
     let (zero, len) = (k(f, 0), load(f, l, 16));
     let (neg, past) = (cmp(f, Cond::L, i, zero), cmp(f, Cond::Ge, i, len));
     let bad = bin(f, BinOp::Or, neg, past);
@@ -1683,7 +1683,7 @@ fn rt_list_len() -> Func {
 // ---- str and list methods ----
 
 /// Return an `int?` holding n when `ok` is nonzero, else the shared none (ends the function).
-fn ret_int_opt(f: &mut FnBuilder, n: V, ok: V) {
+pub(crate) fn ret_int_opt(f: &mut FnBuilder, n: V, ok: V) {
     let (some, none) = (f.block(), f.block());
     f.push(Branch(ok, some, none));
     f.switch_to(none);

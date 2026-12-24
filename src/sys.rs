@@ -161,7 +161,7 @@ fn start_with_args() -> Func {
 }
 
 /// rt_cstr_to_str(p) -> new str with the bytes up to the NUL.
-fn rt_cstr_to_str() -> Func {
+pub(crate) fn rt_cstr_to_str() -> Func {
     let mut f = FnBuilder::new("rt_cstr_to_str", 1);
     let (p, end, one) = (f.param(0), f.vreg(), k(&mut f, 1));
     let (head, step, done, c) = (f.block(), f.block(), f.block(), f.vreg());

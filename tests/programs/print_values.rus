@@ -1,0 +1,40 @@
+struct P:
+    name: str
+
+fn say(n: int) -> int:
+    print("say", n)
+    return n * 2
+
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        return error("odd " + n.to_str())
+    return n / 2
+
+fn shares(n: int) -> !:
+    # the text made for the first value is released when `try` returns
+    print("n" + n.to_str(), n.to_str() + "!", try half(n), "end")
+
+fn main():
+    let n = 3
+    print("n =", n)
+    print(1, 2.5, true, false, "x" + "y", -0.0, 1.0 / 0.0)
+    print()
+    print("")
+    print("", "")
+    print("a", "", "b")
+    print("żółw", -9223372036854775808, "日本")
+    # every value is worked out first, from left to right
+    print(say(1), "then", say(2), say(3))
+    let ps = [P(name: "Ada" + "!"), P(name: "Bob")]
+    print(ps[0].name, ps.len(), ps[1].name)
+    var x = 1
+    let bump = fn() -> int:
+        x += 1
+        return x
+    print(x, bump(), x, bump())
+    for i in 4..6:
+        match shares(i):
+            ok: print("ok", i)
+            err e: print("err", e.message)
+    if n > 2: print()
+    print("done")

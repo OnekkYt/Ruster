@@ -458,16 +458,20 @@ pub fn resolve<'t>(prog: &Program, t: &'t TypeExpr) -> Result<Type, (String, Opt
     }
 }
 
+/// Built-in functions on int or float, with their number of arguments; a function of the program with that name wins.
+pub const NUMBER_FNS: &[(&str, usize)] = &[("min", 2), ("max", 2), ("abs", 1)];
+
 /// Names of the methods a value of type `t` has, as `C::expr` accepts them.
 fn methods(t: &Type) -> Vec<&'static str> {
     match t {
         Type::List(e) => {
-            let mut v = vec!["len", "pop", "push", "slice"];
+            let mut v = vec!["len", "pop", "push", "slice", "insert", "remove", "reverse", "sort_by"];
+            if matches!(**e, Type::Int | Type::Float | Type::Str) { v.push("sort"); }
             if matches!(**e, Type::Int | Type::Bool | Type::Float | Type::Str) { v.push("contains"); }
             if **e == Type::Str { v.push("join"); }
             v
         }
-        Type::Str => vec!["len", "slice", "contains", "find", "to_int", "split"],
+        Type::Str => vec!["len", "slice", "contains", "find", "to_int", "to_float", "split", "upper", "lower", "trim", "replace", "starts_with", "ends_with"],
         Type::Bool => vec!["to_str"],
         Type::Int => vec!["to_float", "to_str"],
         Type::Float => vec!["to_int", "to_str"],
@@ -1105,7 +1109,7 @@ impl<'a> C<'a> {
                         Type::Bool
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        if ta != Type::Float { self.want(&Type::Int, &ta, a.line, a.col)?; }
+                        if !matches!(ta, Type::Float | Type::Str) { self.want(&Type::Int, &ta, a.line, a.col)?; }
                         Type::Bool
                     }
                     BinOp::And | BinOp::Or => {
@@ -1122,12 +1126,11 @@ impl<'a> C<'a> {
                     self.args(&ps, args, l, c)?;
                     *ret
                 } else if name == "print" {
-                    if args.len() != 1 {
-                        return err(l, c, arg_count(1, args.len()));
-                    }
-                    let t = self.expr(&args[0], None)?;
-                    if !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str) {
-                        return err(args[0].line, args[0].col, format!("cannot print {}", self.show(&t)));
+                    for a in args {
+                        let t = self.expr(a, None)?;
+                        if !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str) {
+                            return err(a.line, a.col, format!("cannot print {}", self.show(&t)));
+                        }
                     }
                     Type::Void
                 } else if name == "error" {
@@ -1187,6 +1190,21 @@ impl<'a> C<'a> {
                         }
                         _ => return err(args[0].line, args[0].col, "spawn needs a fn(): ... closure or top-level function"),
                     }
+                } else if NUMBER_FNS.iter().any(|(n, _)| n == name) && !self.fns.contains_key(name.as_str()) {
+                    let want = NUMBER_FNS.iter().find(|(n, _)| n == name).unwrap().1;
+                    if args.len() != want {
+                        return err(l, c, arg_count(want, args.len()));
+                    }
+                    let ts = args.iter().map(|a| self.expr(a, None)).collect::<R<Vec<_>>>()?;
+                    for (t, a) in ts.iter().zip(args) {
+                        if !matches!(t, Type::Int | Type::Float) {
+                            return err(a.line, a.col, format!("{} needs int or float, found {}", name, self.show(t)));
+                        }
+                        if *t != ts[0] {
+                            return err(l, c, format!("cannot compare {} and {}", self.show(&ts[0]), self.show(t)));
+                        }
+                    }
+                    ts[0].clone()
                 } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name))
                     .or_else(|| crate::sys::signature(name).filter(|_| crate::sys::is_std(self.prog, name))) {
                     self.args(&ps, args, l, c)?;
@@ -1203,14 +1221,20 @@ impl<'a> C<'a> {
                             pool.extend(self.declared(name, crate::sys::FNS.iter().copied().filter(|n| crate::sys::is_std(self.prog, n))));
                         } else {
                             pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
+                            pool.extend(plain(NUMBER_FNS.iter().filter(|(_, n)| *n == args.len()).map(|(n, _)| *n)));
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
                         let mut hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));
                         if crate::sys::signature(name).is_some() {
                             hint = format!(" (this is the file {}rus; rename it to use the std module)", prefix_of(name));
                         }
-                        return self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name))
-                            .map_err(|e| CompileError { msg: e.msg + &hint, ..e });
+                        let r = self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name));
+                        // `mid(a, b)` may be a function still to be written, not the built-in `min`; `printf("%d", n)` has a format.
+                        self.edit.borrow_mut().take_if(|e| {
+                            let built_in = NUMBER_FNS.iter().any(|(n, _)| *n == e.to) && !self.fns.contains_key(e.to.as_str()) && self.lookup(&e.to).is_none();
+                            (built_in && !autofix::swapped(name, &e.to)) || (name == "printf" && e.to == "print" && args.len() > 1)
+                        });
+                        return r.map_err(|e| CompileError { msg: e.msg + &hint, ..e });
                     };
                     self.args(ps, args, l, c)?;
                     ret.clone()
@@ -1283,9 +1307,22 @@ impl<'a> C<'a> {
                     (Type::Str, "contains") => { self.args(&[Type::Str], args, l, c)?; Type::Bool }
                     (Type::Str, "find") => { self.args(&[Type::Str], args, l, c)?; Type::Option(Box::new(Type::Int)) }
                     (Type::Str, "to_int") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Int)) }
+                    (Type::Str, "to_float") => { self.args(&[], args, l, c)?; Type::Option(Box::new(Type::Float)) }
+                    (Type::Str, "upper" | "lower" | "trim") => { self.args(&[], args, l, c)?; Type::Str }
+                    (Type::Str, "replace") => { self.args(&[Type::Str, Type::Str], args, l, c)?; Type::Str }
+                    (Type::Str, "starts_with" | "ends_with") => { self.args(&[Type::Str], args, l, c)?; Type::Bool }
                     (Type::Str, "split") => { self.args(&[Type::Str], args, l, c)?; Type::List(Box::new(Type::Str)) }
                     (Type::List(t), "join") if **t == Type::Str => { self.args(&[Type::Str], args, l, c)?; Type::Str }
                     (Type::List(_), "join") => return err(l, c, "join needs list[str]"),
+                    (Type::List(_), "reverse") => { self.args(&[], args, l, c)?; Type::Void }
+                    (Type::List(t), "insert") => { self.args(&[Type::Int, (**t).clone()], args, l, c)?; Type::Void }
+                    (Type::List(t), "remove") => { self.args(&[Type::Int], args, l, c)?; (**t).clone() }
+                    (Type::List(t), "sort") if matches!(**t, Type::Int | Type::Float | Type::Str) => { self.args(&[], args, l, c)?; Type::Void }
+                    (Type::List(_), "sort") => return err(l, c, format!("cannot sort {} (use sort_by)", self.show(&tr))),
+                    (Type::List(t), "sort_by") => {
+                        self.args(&[Type::Fn(vec![(**t).clone(), (**t).clone()], Box::new(Type::Bool))], args, l, c)?;
+                        Type::Void
+                    }
                     (Type::List(_), "slice") => { self.args(&[Type::Int, Type::Int], args, l, c)?; tr.clone() }
                     (Type::List(t), "contains") if matches!(**t, Type::Int | Type::Bool | Type::Float | Type::Str) => {
                         self.args(&[(**t).clone()], args, l, c)?;
@@ -1311,7 +1348,12 @@ impl<'a> C<'a> {
                     (Type::Option(t) | Type::Result(t), "unwrap") => { self.args(&[], args, l, c)?; (**t).clone() }
                     _ => {
                         let (pool, msg) = (plain(methods(&tr)), format!("no method '{}' on {}", name, self.show(&tr)));
-                        return self.unknown(addr(name), name, pool, autofix::METHOD_ALIASES, (l, c, Place::Member), msg);
+                        let r = self.unknown(addr(name), name, pool, autofix::METHOD_ALIASES, (l, c, Place::Member), msg);
+                        // `xs.delete(3)` may mean the element 3, not the one at index 3: only a typo of `remove` itself is fixed.
+                        if matches!(tr, Type::List(_)) && autofix::distance(m, "remove") > 2 {
+                            self.edit.borrow_mut().take_if(|e| e.to == "remove");
+                        }
+                        return r;
                     }
                 }
             }
@@ -1371,7 +1413,7 @@ mod tests {
         let prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![vec![]] };
         let types = [
             Type::Int, Type::Float, Type::Bool, Type::Str, Type::Error, Type::Thread, Type::Channel(b(Type::Int)),
-            Type::List(b(Type::Int)), Type::List(b(Type::Str)), Type::List(b(Type::Error)), Type::Option(b(Type::Int)), Type::Result(b(Type::Int)),
+            Type::List(b(Type::Int)), Type::List(b(Type::Float)), Type::List(b(Type::Str)), Type::List(b(Type::Error)), Type::Option(b(Type::Int)), Type::Result(b(Type::Int)),
             Type::Map(b(Type::Str), b(Type::Int)), Type::Map(b(Type::Str), b(Type::Option(b(Type::Int)))),
             Type::Ui(UiKind::Window), Type::Ui(UiKind::TextBox), Type::Ui(UiKind::Button), Type::Ui(UiKind::Canvas),
         ];

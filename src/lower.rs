@@ -161,9 +161,12 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     }
     let threaded = uses_threads(prog);
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
+    crate::everyday::add_everyday_runtime(&mut m);
     crate::sys::add_sys_runtime(&mut m, prog, target, threaded);
+    crate::fs::add_fs_list(&mut m, target);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
     crate::ir::retain_reachable(&mut m, "_start");
+    crate::everyday::add_rodata(&mut m);
     m
 }
 
@@ -1410,6 +1413,34 @@ impl<'a> Cx<'a> {
         b
     }
 
+    /// The int, float, bool or str `e` as a str.
+    fn text(&mut self, e: &Expr) -> V {
+        match ty(e) {
+            Type::Float => {
+                let x = self.val(e);
+                self.call("rt_float_to_str", vec![x])
+            }
+            Type::Int => {
+                let n = self.val(e);
+                self.call("rt_int_to_str", vec![n])
+            }
+            Type::Bool => {
+                let (r, t, end) = (self.f.vreg(), self.f.block(), self.f.block());
+                let (b, no) = (self.val(e), self.strlit("false"));
+                self.push(Copy(r, no));
+                self.push(Branch(b, t, end));
+                self.goto(t);
+                let yes = self.strlit("true");
+                self.push(Copy(r, yes));
+                self.push(Jump(end));
+                self.goto(end);
+                r
+            }
+            Type::Str => self.val(e),
+            t => unreachable!("checker rejects {t:?} as text"),
+        }
+    }
+
     fn expr_unwrapped(&mut self, e: &Expr) -> Option<V> {
         Some(match &e.kind {
             ExprKind::Int(n) => self.konst(*n),
@@ -1464,7 +1495,12 @@ impl<'a> Cx<'a> {
                         let (eq, zero) = (self.call_rt("rt_str_eq", vec![x, y]), self.konst(0));
                         self.cmp(Cond::E, eq, zero)
                     }
-                    _ => unreachable!("checker allows only + == != on str"),
+                    B::Lt | B::Le | B::Gt | B::Ge => {
+                        let (d, zero) = (self.call_rt("rt_str_cmp", vec![x, y]), self.konst(0));
+                        let c = match op { B::Lt => Cond::L, B::Le => Cond::Le, B::Gt => Cond::G, _ => Cond::Ge };
+                        self.cmp(c, d, zero)
+                    }
+                    _ => unreachable!("checker allows only + and comparisons on str"),
                 }
             }
             ExprKind::Binary(op, a, b) if ty(a) == Type::Float => {
@@ -1506,6 +1542,22 @@ impl<'a> Cx<'a> {
                 self.push(CallInd(dst, code, vs));
                 self.dec(c);
                 return dst;
+            }
+            ExprKind::Call { name, args } if name == "print" && args.len() != 1 => {
+                let (n, refs) = (self.konst(args.len() as i64), self.konst(1));
+                let l = self.call("rt_list_new", vec![n, refs]);
+                let mark = self.mark();
+                self.hold(l);
+                for a in args {
+                    let t = self.text(a);
+                    self.push(Call(None, "rt_list_push".into(), vec![l, t]));
+                }
+                self.unhold(mark);
+                let sep = self.strlit(" ");
+                let line = self.call_rt("rt_list_join", vec![l, sep]);
+                self.push(Call(None, "rt_print_str".into(), vec![line]));
+                self.dec(line);
+                return None;
             }
             ExprKind::Call { name, args } if name == "print" => {
                 let rt = match ty(&args[0]) {
@@ -1574,6 +1626,39 @@ impl<'a> Cx<'a> {
                 return Some(r);
             }
             ExprKind::Closure { params, ret, body } => self.closure(params, ret, body),
+            ExprKind::Call { name, args } if crate::types::NUMBER_FNS.iter().any(|(n, _)| n == name) && !self.prog.fns.iter().any(|f| f.name == *name) => {
+                let (vs, r, float) = (self.vals(&args.iter().collect::<Vec<_>>()), self.f.vreg(), ty(e) == Type::Float);
+                let a = vs[0];
+                if name == "abs" && float {
+                    let mask = self.konst(i64::MAX); // all but the sign bit
+                    return Some(self.bin(BinOp::And, a, mask));
+                }
+                let (other, end) = (self.f.block(), self.f.block());
+                self.push(Copy(r, a));
+                if name == "abs" {
+                    let (zero, ovf) = (self.konst(0), self.panic_block("msg_overflow", e.line));
+                    let neg = self.cmp(Cond::L, a, zero);
+                    self.push(Branch(neg, other, end));
+                    self.goto(other);
+                    self.push(NegO(r, a, ovf));
+                } else {
+                    let b = vs[1];
+                    let c = if float {
+                        let (c, nan) = (self.f.vreg(), self.f.vreg());
+                        self.push(FCmp(if name == "min" { FCond::Lt } else { FCond::Gt }, c, b, a));
+                        self.push(FCmp(FCond::Ne, nan, b, b));
+                        self.bin(BinOp::Or, c, nan)
+                    } else {
+                        self.cmp(if name == "min" { Cond::L } else { Cond::G }, b, a)
+                    };
+                    self.push(Branch(c, other, end));
+                    self.goto(other);
+                    self.push(Copy(r, b));
+                }
+                self.push(Jump(end));
+                self.goto(end);
+                r
+            }
             ExprKind::Call { name, args } => {
                 let vs = self.vals(&args.iter().collect::<Vec<_>>());
                 let dst = (ty(e) != Type::Void).then(|| self.f.vreg());
@@ -1595,26 +1680,7 @@ impl<'a> Cx<'a> {
                 self.push(FToInt(r, x, bad));
                 r
             }
-            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Float && name == "to_str" => {
-                let x = self.val(recv);
-                self.call("rt_float_to_str", vec![x])
-            }
-            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Int && name == "to_str" => {
-                let n = self.val(recv);
-                self.call("rt_int_to_str", vec![n])
-            }
-            ExprKind::Method { recv, name, .. } if ty(recv) == Type::Bool && name == "to_str" => {
-                let (r, t, end) = (self.f.vreg(), self.f.block(), self.f.block());
-                let (b, no) = (self.val(recv), self.strlit("false"));
-                self.push(Copy(r, no));
-                self.push(Branch(b, t, end));
-                self.goto(t);
-                let yes = self.strlit("true");
-                self.push(Copy(r, yes));
-                self.push(Jump(end));
-                self.goto(end);
-                r
-            }
+            ExprKind::Method { recv, name, .. } if name == "to_str" => self.text(recv),
             ExprKind::Method { recv, name, .. } if name == "unwrap" => {
                 let (o, ok, tag) = (self.val(recv), self.f.block(), self.f.vreg());
                 self.push(Load(tag, o, 16));
@@ -1685,6 +1751,20 @@ impl<'a> Cx<'a> {
                     "split" => self.call("rt_str_split", vec![vs[0], vs[1], line]),
                     "find" => self.call("rt_str_find", vs.clone()),
                     "to_int" => self.call("rt_str_to_int", vs.clone()),
+                    "to_float" => self.call("rt_str_to_float", vs.clone()),
+                    "upper" => self.call("rt_str_upper", vs.clone()),
+                    "lower" => self.call("rt_str_lower", vs.clone()),
+                    "trim" => self.call("rt_str_trim", vs.clone()),
+                    "replace" => self.call("rt_str_replace", vec![vs[0], vs[1], vs[2], line]),
+                    "starts_with" => {
+                        let from = self.konst(0);
+                        self.call("rt_str_has_at", vec![vs[0], vs[1], from])
+                    }
+                    "ends_with" => {
+                        let (ls, lt) = (self.call("rt_str_len", vec![vs[0]]), self.call("rt_str_len", vec![vs[1]]));
+                        let from = self.bin(BinOp::Sub, ls, lt);
+                        self.call("rt_str_has_at", vec![vs[0], vs[1], from])
+                    }
                     "contains" => {
                         let (from, zero) = (self.konst(0), self.konst(0));
                         let i = self.call("rt_str_find_from", vec![vs[0], vs[1], from]);
@@ -1771,6 +1851,33 @@ impl<'a> Cx<'a> {
                     }
                     "push" => {
                         self.push(Call(None, "rt_list_push".into(), vec![l, vs[1]])); // the element moves in
+                        None
+                    }
+                    "remove" => {
+                        let line = self.loc(e.line);
+                        Some(self.call("rt_list_remove", vec![l, vs[1], line])) // like pop
+                    }
+                    "insert" => {
+                        let line = self.loc(e.line);
+                        self.push(Call(None, "rt_list_insert".into(), vec![l, vs[1], vs[2], line])); // like push
+                        None
+                    }
+                    "reverse" => {
+                        self.push(Call(None, "rt_list_reverse".into(), vec![l]));
+                        None
+                    }
+                    "sort" | "sort_by" => {
+                        let Type::List(et) = ty(recv) else { unreachable!() };
+                        let before = match *et {
+                            _ if name == "sort_by" => if et.is_ref() { "rt_before_by_refs" } else { "rt_before_by" },
+                            Type::Str => "rt_before_str",
+                            Type::Float => "rt_before_float",
+                            _ => "rt_before_int",
+                        };
+                        let (code, f) = (self.f.vreg(), if name == "sort_by" { vs[1] } else { self.konst(0) });
+                        self.push(AddrFunc(code, before.into()));
+                        self.push(Call(None, "rt_list_sort".into(), vec![l, code, f]));
+                        if name == "sort_by" { self.dec(f); }
                         None
                     }
                     _ => unreachable!("checker rejects other list methods"),

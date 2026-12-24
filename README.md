@@ -15,7 +15,7 @@ A compiler written in Rust (std only) that emits Linux x86-64 ELF (static with n
 
 - Milestone 1: `int`, `bool`, `str`, `list[T]`, structs, functions, `if/elif/else`, `while`, `for`, reference-counted heap values, and checked arithmetic and indexing (panics exit 101 with `panic at file:line: msg`; stack overflow prints `panic: stack overflow`). Errors print `file:line:col: error: msg` and exit 1.
 - Milestone 2: `float`; enums and `match`; optionals `T?` (`none`, `if let`, `.unwrap()`); errors `T!` with `error(msg)`, `try` and `ok`/`err` arms; `map[K, V]` (int or str keys, insertion order); closures that capture variables; modules (`use helpers` loads `helpers.rus`); std modules `fs` and `io`, see [Std modules](#std-modules); `str` methods (`slice`, `split`, `find`, `contains`, `to_int`) and list `slice`/`contains`/`join`; `weak` struct fields (parent/child cycles do not leak); `copy(x)` for deep copies that keep shared and cyclic shapes.
-- Milestone 3: Windows `.exe` output (`--target windows`). Milestones 4 and 5: windows, text boxes, buttons and drawing with `use ui` on Windows and Linux, see [UI](#ui-windows-and-linux). Milestone 6: [threads and channels](#threads-and-channels). Milestone 7: the [typo fixer](#typo-fixer). Milestone 8: the std modules `time`, `random` and `os`, `fs.append` and `fs.delete`. Milestones 6 to 8 have not been run on a Windows PC yet.
+- Milestone 3: Windows `.exe` output (`--target windows`). Milestones 4 and 5: windows, text boxes, buttons and drawing with `use ui` on Windows and Linux, see [UI](#ui-windows-and-linux). Milestone 6: [threads and channels](#threads-and-channels). Milestone 7: the [typo fixer](#typo-fixer). Milestone 8: the [everyday library](#everyday-library), the [std modules](#std-modules) `time`, `random` and `os`, `fs.append`, `fs.delete` and `fs.list`. Milestones 6 to 8 have not been run on a Windows PC yet.
 - `+=`, `-=`, `*=` and `/=` work on `int` and `float`, `%=` on `int`, and `+=` also joins `str`.
 - `match` also works on `int`, `str` and `bool` values, with literal arms such as `1:`, `-5:`, `"Ada":` or `true:`. For `int` and `str` the last arm must be `_:`, which takes all other values; for `bool` it can be left out if both `true:` and `false:` are there.
 - `for x in xs:` goes over a list, over the keys of a map in insertion order (the keys the map had when the loop started, even if the loop changes the map), or over the characters of a `str`: each one is a `str` with one Unicode character, so `"żółw"` gives 4. In text that is not valid UTF-8 (possible in a file), each byte that belongs to no valid character comes as a `str` of that one byte. `len`, `slice` and `find` still count bytes.
@@ -54,6 +54,40 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
                 notes = text.split("\n")
         return notes
 
+## Everyday library
+
+    fn main():
+        let names = " Zoe, ada,Łukasz ".split(",")
+        let clean: list[str] = []
+        for n in names: clean.push(n.trim().upper())
+        clean.sort()
+        print(clean.len(), "names:", clean.join(" "))    # 3 names: ADA ZOE ŁUKASZ
+        print(max(3, 7), abs(-2.5), 1e3)                 # 7 2.5 1000.0
+
+`print(a, b, ...)` writes its values (`int`, `float`, `bool`, `str`) on one line with a space between them; `print()` writes
+an empty line. Lists, maps, structs and optionals cannot be printed: use `xs.join(" ")` or print their parts.
+
+| On | Methods |
+|---|---|
+| `str` | `len()`, `slice(a, b)`, `split(sep)`, `find(s) -> int?`, `contains(s)`, `starts_with(s)`, `ends_with(s)`, `replace(old, new)`, `trim()`, `upper()`, `lower()`, `to_int() -> int?`, `to_float() -> float?` |
+| `list[T]` | `len()`, `push(v)`, `pop()`, `insert(i, v)`, `remove(i) -> T`, `reverse()`, `sort()`, `sort_by(f)`, `slice(a, b)`, `contains(v)`, `join(sep)` (`list[str]`) |
+| `map[K, V]` | `len()`, `keys()`, `contains(k)`, `get(k) -> V?`, `remove(k) -> bool` |
+| `int`, `float`, `bool` | `to_str()`; `int.to_float()`, `float.to_int()` |
+| `int`, `float` | functions `min(a, b)`, `max(a, b)`, `abs(x)`; a function or variable of yours with such a name is used instead |
+
+- `upper` and `lower` change ASCII letters and the letters from `À` to `ž` (U+00C0 to U+017F: Polish, Czech, German, French,
+  Spanish, Nordic, Baltic, ...). `ß`, `ı`, `İ`, `ŉ`, `ſ` and `ĸ` have no single counterpart there and stay, like all other alphabets.
+- `trim` removes spaces, tabs and line ends at both ends. `replace` changes every occurrence; an empty `old` panics.
+- `<`, `<=`, `>` and `>=` on `str` compare by character code: `"Z" < "a" < "ą"`. That is not the order of a dictionary: `sort()`
+  puts `Łukasz` after `Zoe`.
+- `to_float` takes what a float literal looks like, or a whole number: `"-2.5"`, `"3"`, `"1e-3"`, but not `"+1"`, `" 1"` or `".5"`.
+- `list.remove(i)` takes an **index** and gives the item back; it does not look for a value as in Python.
+- `sort()` works on `int`, `float` and `str`, in place, smallest first; NaNs go last. For anything else, or another order, say
+  what comes first: `people.sort_by(fn(a: Person, b: Person) -> bool: return a.age < b.age)`. Equal items keep their order. Changes that the function
+  makes to the list while it is being sorted are lost.
+- `min` and `max` of two floats give NaN if either is NaN.
+- `1e5` and `2.5e-3` are `float` literals.
+
 ## Std modules
 
     use time
@@ -73,6 +107,7 @@ An excerpt of [tests/programs/notes.rus](tests/programs/notes.rus), a small note
 | `fs.read(path) -> str!`, `fs.write(path, text) -> !` | the whole file; `write` makes it or starts it again |
 | `fs.append(path, text) -> !` | adds to the end, makes the file if needed |
 | `fs.delete(path) -> !`, `fs.exists(path) -> bool` | `delete` is for files: a folder is an error |
+| `fs.list(path) -> list[str]!` | the names of the files and folders in a folder (`"."` is the current one), sorted like `sort()` does, without `.` and `..` |
 | `io.read_line() -> str?` | the next line of input, `none` at its end |
 | `time.now() -> float` | seconds since 1 January 1970 (UTC) |
 | `time.ticks() -> int` | milliseconds for measuring: subtract two values. The clock never goes back; a single value means nothing |
@@ -228,7 +263,9 @@ A fix must not change what your program does, so these stay errors with a sugges
 | `jj` when only `j` exists, `boxes` when only `box` exists | Too many changed letters for a name that short. |
 | `tree` for `true`, `one` for `none` | It may be a variable you forgot to declare. For `true`, `false` and `none` only two swapped letters (`ture`) and the words of other languages (`True`, `null`) are fixed. |
 | `a xor b`, `xs.top()`, `s.splice(..)`, `s.substr(..)`, `eprintln(x)`, `retry`, ... | They mean something else in other languages (`substr` takes a length, `slice` an end). |
-| `len(x)`, `str(x)`, `int(x)`, `input()`, `range(n)` | The error says what to write instead, such as `x.len()`. |
+| `xs.sorted()`, `s.lstrip()`, `s.isupper()`, `xs.delete(1)` on a list, ... | They are close to `sort`, `trim`, `upper` and `remove`, but do something else (`delete` may mean the item or its index). |
+| `mid(a, b)`, `tax(a, b)` | Close to `min` and `max`, but probably a function you forgot to write. |
+| `len(x)`, `str(x)`, `int(x)`, `float(x)`, `sorted(xs)`, `input()`, `range(n)` | The error says what to write instead, such as `x.len()`. |
 | `fn mian():` without a `main` | Which function starts the program is your choice. |
 
 Limits: the fixer compares letters, not meaning. If you forget to declare `dy` and there is a `dx`, or call `decode` when

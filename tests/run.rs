@@ -2020,6 +2020,7 @@ mod pe_tests {
             ("os", "os.exit(1)", &[]),
             ("fs", "fs.append(\"a\", \"b\").unwrap()", &["kernel32.dll!CloseHandle", "kernel32.dll!CreateFileW", "kernel32.dll!GetFileAttributesW"]),
             ("fs", "fs.delete(\"a\").unwrap()", &["kernel32.dll!DeleteFileW", "kernel32.dll!GetFileAttributesW"]),
+            ("fs", "fs.list(\"a\").unwrap()", &["kernel32.dll!FindClose", "kernel32.dll!FindFirstFileW", "kernel32.dll!FindNextFileW", "kernel32.dll!GetFileAttributesW", "kernel32.dll!WideCharToMultiByte"]),
         ] {
             let imports = |src: String| -> std::collections::BTreeSet<String> {
                 std::fs::write(dir.join("main.rus"), src).unwrap();
@@ -3963,7 +3964,7 @@ fn unsafe_fixes_are_only_suggested() {
         ("eprintln(\"x\")", "3:5: error: unknown function 'eprintln' (did you mean 'print'?)"),
         ("retry", "3:5: error: unknown name 'retry' (did you mean 'return'?)"),
         // `main` is no function to call
-        ("min()", "3:5: error: unknown function 'min'"),
+        ("min()", "3:5: error: expected 2 arguments, found 0"),
         ("mian()", "3:5: error: unknown function 'mian'"),
     ] {
         for head in ["# plain", "use autofix"] {
@@ -4003,6 +4004,87 @@ fn keyword_hints_wait_for_earlier_errors() {
     // with autofix a blocked word waits too, and later words are fixed
     let src = "use autofix\nfn main():\n    let x: int = \"s\"\n    retry\n    while true: braek\n";
     assert_eq!(build_files("hint_order", &[("main.rus", src)]).1, "main.rus:5:17: fixed 'braek' -> 'break'\nmain.rus:3:18: error: expected int, found str\n");
+}
+
+/// `print` of several values from many threads: every line arrives whole.
+#[test]
+fn printed_values_of_many_threads_stay_on_their_line() {
+    let src = "fn work(id: int):\n    for i in 0..200:\n        print(\"thread\", id, \"line\", i, i.to_float() / 2.0, true)\n\nfn main():\n    let ts: list[thread] = []\n    for id in 0..8:\n        ts.push(spawn(fn(): work(id)))\n    for t in ts:\n        t.join()\n";
+    let dir = temp_project("print_threads", &[("main.rus", src)]);
+    let (code, out, err) = run_program(&dir.join("main.rus"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let mut got: Vec<&str> = out.lines().collect();
+    let mut want: Vec<String> = (0..8).flat_map(|t| (0..200).map(move |i| format!("thread {t} line {i} {:?} true", i as f64 / 2.0))).collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+/// New everyday names: offered where they fit, fixed only when the word means the same.
+#[test]
+fn everyday_names_in_the_typo_fixer() {
+    // (statement, error without autofix, word -> fix or "" if it stays an error with autofix)
+    for (body, want, to) in [
+        ("print(mni(1, 2))", "3:11: error: unknown function 'mni' (did you mean 'min'?)", "min"),
+        ("print(asb(-1))", "3:11: error: unknown function 'asb' (did you mean 'abs'?)", "abs"),
+        // functions you may have forgotten to write
+        ("print(mid(1, 2))", "3:11: error: unknown function 'mid' (did you mean 'min'?)", ""),
+        ("print(tax(1, 2))", "3:11: error: unknown function 'tax' (did you mean 'max'?)", ""),
+        ("print(fabs(1.5))", "3:11: error: unknown function 'fabs' (did you mean 'abs'?)", ""),
+        ("print(mx(1))", "3:11: error: unknown function 'mx'", ""), // not with one value
+        ("let mins = 5\n    print(min)", "4:11: error: unknown name 'min' (did you mean 'mins'?)", ""),
+        // aliases with the same meaning
+        ("print(\" a \".strip())", "3:11: error: no method 'strip' on str (did you mean 'trim'?)", "trim"),
+        ("print(\"a\".startswith(\"a\"))", "3:11: error: no method 'startswith' on str (did you mean 'starts_with'?)", "starts_with"),
+        ("print(\"a\".endsWith(\"a\"))", "3:11: error: no method 'endsWith' on str (did you mean 'ends_with'?)", "ends_with"),
+        ("print(\"a\".toUpperCase())", "3:11: error: no method 'toUpperCase' on str (did you mean 'upper'?)", "upper"),
+        ("print(\"a\".to_lower())", "3:11: error: no method 'to_lower' on str (did you mean 'lower'?)", "lower"),
+        ("print(\"a\".replaceAll(\"a\", \"b\"))", "3:11: error: no method 'replaceAll' on str (did you mean 'replace'?)", "replace"),
+        ("print(\"1\".to_f().unwrap())", "3:11: error: no method 'to_f' on str (did you mean 'to_float'?)", "to_float"),
+        ("print(\"1\".parse_float().unwrap())", "3:11: error: no method 'parse_float' on str (did you mean 'to_float'?)", "to_float"),
+        ("let xs = [2, 1]\n    xs.srot()", "4:5: error: no method 'srot' on list[int] (did you mean 'sort'?)", "sort"),
+        ("let xs = [2, 1]\n    xs.revers()", "4:5: error: no method 'revers' on list[int] (did you mean 'reverse'?)", "reverse"),
+        ("let xs = [2, 1]\n    xs.isnert(0, 3)", "4:5: error: no method 'isnert' on list[int] (did you mean 'insert'?)", "insert"),
+        ("let xs = [2, 1]\n    xs.remvoe(0)", "4:5: error: no method 'remvoe' on list[int] (did you mean 'remove'?)", "remove"),
+        ("let m = {1: 2}\n    m.delete(1)", "4:5: error: no method 'delete' on map[int, int] (did you mean 'remove'?)", "remove"),
+        // near, but something else: one end only, a question, a new list, room for more, by value
+        ("print(\" a \".lstrip())", "3:11: error: no method 'lstrip' on str (did you mean 'trim'?)", ""),
+        ("print(\" a \".rtrim())", "3:11: error: no method 'rtrim' on str (did you mean 'trim'?)", ""),
+        ("print(\"a\".isupper())", "3:11: error: no method 'isupper' on str (did you mean 'upper'?)", ""),
+        ("print(\"a\".islower())", "3:11: error: no method 'islower' on str (did you mean 'lower'?)", ""),
+        ("print(\"a\".is_upper())", "3:11: error: no method 'is_upper' on str (did you mean 'upper'?)", ""),
+        ("print(\"a\".isLowerCase())", "3:11: error: no method 'isLowerCase' on str (did you mean 'lower'?)", ""),
+        ("printf(\"%d\", 5)", "3:5: error: unknown function 'printf' (did you mean 'print'?)", ""),
+        ("let xs = [2, 1]\n    xs.sorted()", "4:5: error: no method 'sorted' on list[int] (did you mean 'sort'?)", ""),
+        ("let xs = [2, 1]\n    xs.reversed()", "4:5: error: no method 'reversed' on list[int] (did you mean 'reverse'?)", ""),
+        ("let xs = [2, 1]\n    xs.reserve()", "4:5: error: no method 'reserve' on list[int] (did you mean 'reverse'?)", ""),
+        ("let xs = [2, 1]\n    xs.delete(1)", "4:5: error: no method 'delete' on list[int] (did you mean 'remove'?)", ""),
+        ("let xs = [2, 1]\n    xs.del(1)", "4:5: error: no method 'del' on list[int] (did you mean 'remove'?)", ""),
+        // functions of Python that are methods here
+        ("print(float(\"1\"))", "3:11: error: unknown function 'float' (write 'x.to_float()')", ""),
+        ("let xs = sorted([2, 1])", "3:14: error: unknown function 'sorted' (write 'xs.sort()', which sorts the list itself)", ""),
+        ("let xs = reversed([2, 1])", "3:14: error: unknown function 'reversed' (write 'xs.reverse()', which turns the list itself around)", ""),
+    ] {
+        let build = |head: &str| build_files("everyday", &[("main.rus", &format!("{head}\nfn main():\n    {body}\n"))]);
+        let (code, err, _) = build("# plain");
+        assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{body}");
+        let (code, err, _) = build("use autofix");
+        if to.is_empty() {
+            assert_eq!((code, err), (1, format!("main.rus:{want}\n")), "{body}");
+        } else {
+            assert!(code == 0 && err.ends_with(&format!("' -> '{to}'\n")) && err.lines().count() == 1, "{body}: {err}");
+        }
+    }
+    // a function of the program keeps its name, and a typo of it is no typo of a built-in one
+    let src = "use autofix\nfn mix(a: int, b: int) -> int:\n    return a + b\nfn main():\n    print(mix(1, 2), mixx(1, 2))\n";
+    let (code, err, _) = build_files("everyday", &[("main.rus", src)]);
+    assert_eq!((code, err.as_str()), (0, "main.rus:5:22: fixed 'mixx' -> 'mix'\n"));
+    // typos of a program's own min, max and abs are typos like any other
+    let src = "use autofix\nstruct R:\n    max: int\n    abs: int\nfn min(a: int, b: int) -> int:\n    return a + b\nfn main():\n    let max = fn(a: int, b: int) -> int: return a\n    print(maxx(1, 2))\n    print(minn(1, 2))\n    print(R(max: 1, abss: 2).mx)\n    let abs = 3\n    print(ab)\n";
+    let (code, err, _) = build_files("everyday", &[("main.rus", src)]);
+    let fixes = [("9:11", "maxx", "max"), ("10:11", "minn", "min"), ("11:21", "abss", "abs"), ("11:30", "mx", "max"), ("13:11", "ab", "abs")];
+    assert_eq!((code, err), (0, fixes.map(|(at, from, to)| format!("main.rus:{at}: fixed '{from}' -> '{to}'\n")).concat()));
 }
 
 /// Runs `main.rus` of `files` with --leak-check: stdout, or the compile error.
@@ -4106,4 +4188,24 @@ fn exit_codes() {
 fn use_os_is_not_a_typo() {
     let src = "use autofix\nuse os\n\nfn main():\n    print(os.args().len())\n";
     assert_eq!(project_output("useos", "main.rus", &[("main.rus", src)]).as_deref(), Ok("0\n"));
+}
+
+/// `fs.list` of an empty folder, of one that needs several system calls, and of ones that cannot be read; no folder stays open.
+#[test]
+fn list_folders() {
+    let src = "use fs\nuse os\n\nfn count(p: str) -> int:\n    match fs.list(p):\n        ok v: return v.len()\n        err e: print(e.message)\n    return -1\n\nfn main():\n    let open = count(\"/proc/self/fd\")\n    let dir = os.args()[0]\n    print(count(dir + \"/empty\"))\n    print(fs.list(dir + \"/full/\").unwrap().join(\"/\"))\n    print(count(dir + \"/full/f1\"), count(\"/proc/none\"), count(\"/proc/self/fd\") == open)\n";
+    let dir = temp_project("list_folders", &[("main.rus", src)]);
+    for d in ["empty", "full", "full/sub"] { std::fs::create_dir(dir.join(d)).unwrap(); }
+    let mut want: Vec<String> = (0..2000).map(|i| format!("f{i}")).chain([".hidden".into(), "ż".into(), "x".repeat(255)]).collect();
+    for n in &want { std::fs::write(dir.join("full").join(n), "").unwrap(); }
+    want.push("sub".into());
+    want.sort();
+    for threads in ["", "\nfn unused(t: thread):\n    t.join()\n"] {
+        std::fs::write(dir.join("main.rus"), format!("{src}{threads}")).unwrap();
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "main.rus", "--leak-check", "--", "."]).current_dir(&dir).output().unwrap();
+        let out = format!("0\n{}\n./full/f1: not a directory\n/proc/none: file not found\n-1 -1 true\n", want.join("/"));
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(0), ""));
+        assert!(String::from_utf8_lossy(&r.stdout) == out, "{}", String::from_utf8_lossy(&r.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

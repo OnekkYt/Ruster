@@ -1,0 +1,4 @@
+# panic: :4: index out of bounds
+fn main():
+    let xs = ["b" + "1", "a" + "1"]
+    xs.sort_by(fn(a: str, b: str) -> bool: return a < xs[2])

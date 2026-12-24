@@ -1,0 +1,4 @@
+# panic: :4: index out of bounds
+fn main():
+    let xs = [1]
+    xs.insert(-1, 2)

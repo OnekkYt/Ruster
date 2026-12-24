@@ -595,6 +595,52 @@ pub fn add_std_os(m: &mut Module) {
     ]);
 }
 
+/// os_list(cpath, len, list) -> 0 or -errno: adds the names in the folder to the list.
+fn os_list() -> Func {
+    let mut f = FnBuilder::new("os_list", 3);
+    let (path, list, zero, flags, size) = (f.param(0), f.param(2), k(&mut f, 0), k(&mut f, 0x10000), k(&mut f, 1 << 15));
+    let (opened, bad, read, chk, some, entry, close) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    let fd = sys(&mut f, 2, &[path, flags, zero]); // O_RDONLY | O_DIRECTORY
+    let failed = cmp(&mut f, Cond::L, fd, zero);
+    f.push(Branch(failed, bad, opened));
+    f.switch_to(bad);
+    f.push(Ret(Some(fd)));
+    f.switch_to(opened);
+    let (buf, off) = (call(&mut f, "rt_mem_alloc", vec![size]), f.vreg());
+    f.push(Jump(read));
+    f.switch_to(read);
+    let (n, eintr) = (sys(&mut f, 217, &[fd, buf, size]), k(&mut f, -4)); // getdents64
+    f.push(Copy(off, zero));
+    let again = cmp(&mut f, Cond::E, n, eintr);
+    f.push(Branch(again, read, chk));
+    f.switch_to(chk);
+    let more = cmp(&mut f, Cond::G, n, zero);
+    f.push(Branch(more, some, close));
+    f.switch_to(some);
+    let more = cmp(&mut f, Cond::L, off, n);
+    f.push(Branch(more, entry, read));
+    f.switch_to(entry); // struct linux_dirent64 { u64 ino; i64 off; u16 reclen; u8 type; char name[] }
+    let (p, reclen, mask, at) = (bin(&mut f, BinOp::Add, buf, off), f.vreg(), k(&mut f, 0xffff), k(&mut f, 19));
+    f.push(Load32(reclen, p, 16));
+    let reclen = bin(&mut f, BinOp::And, reclen, mask);
+    let name = bin(&mut f, BinOp::Add, p, at);
+    let s = call(&mut f, "rt_cstr_to_str", vec![name]);
+    f.push(Call(None, "rt_fs_add_name".into(), vec![list, s]));
+    f.push(Bin(BinOp::Add, off, off, reclen));
+    f.push(Jump(some));
+    f.switch_to(close);
+    f.push(Call(None, "os_close".into(), vec![fd]));
+    f.push(Call(None, "rt_mem_free".into(), vec![buf]));
+    f.push(Ret(Some(n)));
+    f.finish()
+}
+
+/// `os_list` and, unless `use os` brought it, the string conversion it needs.
+pub fn add_os_list(m: &mut Module) {
+    m.funcs.push(os_list());
+    if !m.funcs.iter().any(|f| f.name == "rt_cstr_to_str") { m.funcs.push(crate::sys::rt_cstr_to_str()); }
+}
+
 pub fn add_os_linux(m: &mut Module, gui: bool, threaded: bool) {
     m.funcs.extend([
         wrap("os_write", 3, 1, &[]),

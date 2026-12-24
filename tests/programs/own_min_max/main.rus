@@ -1,0 +1,17 @@
+# a program's own min, max and abs win over the built-in ones, in the entry and in a module
+use mine
+
+fn min(xs: list[int]) -> int:
+    var m = xs[0]
+    for x in xs:
+        if x < m: m = x
+    return m
+
+fn max(a: str, b: str, c: str) -> str:
+    return a + b + c
+
+fn main():
+    print(min([3, 1, 2]), max("a", "b", "c"), abs(-1))
+    print(mine.go(), mine.max(1, 2))
+    let f = min
+    print(f([8, 7]))

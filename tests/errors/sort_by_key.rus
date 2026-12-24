@@ -1,0 +1,4 @@
+# error: expected fn(str, str) -> bool, found fn(str) -> int
+fn main():
+    let xs = ["a"]
+    xs.sort_by(fn(s: str) -> int: return s.len())

@@ -1,0 +1,4 @@
+# panic: :4: integer overflow
+fn main():
+    let x = -9223372036854775808
+    print(abs(x))

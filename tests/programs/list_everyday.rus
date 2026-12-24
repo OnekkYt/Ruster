@@ -1,0 +1,131 @@
+struct P:
+    name: str
+    age: int
+
+enum E:
+    A(n: int)
+    B
+
+fn ints(xs: list[int]) -> str:
+    let out: list[str] = []
+    for x in xs: out.push(x.to_str())
+    return out.join(" ")
+
+fn names(ps: list[P]) -> str:
+    let out: list[str] = []
+    for p in ps: out.push(p.name)
+    return out.join(" ")
+
+fn younger(a: P, b: P) -> bool:
+    return a.age < b.age
+
+fn main():
+    # reverse, insert, remove
+    let xs = [1, 2, 3]
+    xs.reverse()
+    xs.insert(0, 9)
+    xs.insert(4, 0)
+    xs.insert(2, 7)
+    print(ints(xs), "removed", xs.remove(0), xs.remove(4), xs.remove(1), "left", ints(xs))
+    let ss = ["b" + "1", "c" + "1"]
+    ss.insert(0, "a" + "1")
+    ss.insert(ss.len(), "d" + "1")
+    ss.reverse()
+    print(ss.join(" "), ss.remove(1), ss.join(" "))
+    ss.remove(0)
+    print(ss.len(), ss.remove(1) + ss.remove(0), ss.len())
+    ss.reverse()
+    ss.insert(0, "x")
+    let grow: list[int] = []
+    for i in 0..20: grow.insert(i / 2, i)
+    print(ints(grow))
+    let one = [5]
+    one.reverse()
+    print(one[0])
+    let opt: list[int?] = [1, none]
+    opt.insert(1, 3)
+    print(opt.remove(1).unwrap(), opt.len())
+
+    # sort
+    let ys = [3, -1, 9223372036854775807, 0, -9223372036854775808, 3, 2]
+    ys.sort()
+    print(ints(ys))
+    let none_yet: list[str] = []
+    none_yet.sort()
+    print(none_yet.len())
+    let words = "the quick żółw jumps Over a lazy dog the".split(" ")
+    words.sort()
+    print(words.join(" "))
+    let nan = 0.0 / 0.0
+    let fs = [2.5, nan, -1.0, 1.0 / 0.0, nan, 0.0, -1.0 / 0.0, 1e-300]
+    fs.sort()
+    for x in fs: print(x)
+
+    # sort_by keeps equal items in order
+    let ps = [P(name: "Ada", age: 41), P(name: "Bob", age: 20), P(name: "Cid", age: 41), P(name: "Dan", age: 7), P(name: "Eve", age: 20)]
+    ps.sort_by(younger)
+    print(names(ps))
+    ps.sort_by(fn(a: P, b: P) -> bool: return a.name > b.name)
+    print(names(ps))
+    var calls = 0
+    ys.sort_by(fn(a: int, b: int) -> bool:
+        calls += 1
+        return a > b
+    )
+    print(ints(ys), calls > 5)
+    let es = [E.B, E.A(n: 2), E.B, E.A(n: 1)]
+    es.sort_by(fn(a: E, b: E) -> bool: return rank(a) < rank(b))
+    for e in es: print(rank(e))
+    let ls = [[3, 1], [2], [1, 1, 1]]
+    ls.sort_by(fn(a: list[int], b: list[int]) -> bool: return a.len() < b.len())
+    print(ls[0].len(), ls[1].len(), ls[2].len())
+
+    # functions that contradict themselves lose nothing
+    let zs = [5, 4, 3, 2, 1]
+    zs.sort_by(fn(a: int, b: int) -> bool: return true)
+    var sum = 0
+    for z in zs: sum += z
+    zs.sort_by(fn(a: int, b: int) -> bool: return false)
+    print(sum, zs.len())
+
+    # the function changes the list: it sees the old one, and the sorted one replaces it
+    let ms = ["d" + "!", "b" + "!", "a" + "!", "c" + "!"]
+    var seen = 0
+    ms.sort_by(fn(a: str, b: str) -> bool:
+        ms.push("new" + a)
+        seen = ms.len()
+        ms.remove(0)
+        ms[0] = "other" + b
+        return a < b
+    )
+    print(ms.join(" "), seen)
+    ms.sort_by(fn(a: str, b: str) -> bool:
+        while ms.len() > 0: ms.pop()
+        return b < a
+    )
+    print(ms.join(" "))
+    ms.sort_by(fn(a: str, b: str) -> bool:
+        ms.sort()
+        return ms[0] == a
+    )
+    print(ms.len(), ms[0])
+
+    # a big one, against a plain check
+    let big: list[int] = []
+    var r = 12345
+    for i in 0..20000:
+        r = (r * 1103515245 + 12345) % 2147483648
+        big.push(r % 1000)
+    let text: list[str] = []
+    for b in big: text.push(b.to_str())
+    big.sort()
+    text.sort()
+    var bad = 0
+    for i in 1..big.len():
+        if big[i - 1] > big[i] or text[i - 1] > text[i]: bad += 1
+    print(bad, big.len(), text.len(), big[0], big[19999], text[19999])
+
+fn rank(e: E) -> int:
+    match e:
+        A(n): return n
+        B: return 0

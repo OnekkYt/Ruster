@@ -878,6 +878,97 @@ pub fn add_std_os(m: &mut Module) {
     m.funcs.extend([rt_time_now(), rt_time_ticks(), rt_time_sleep(), os_random_seed(), os_win_str(), rt_os_args(), rt_os_env()]);
 }
 
+/// Size of WIN32_FIND_DATAW and the place of its cFileName.
+const FIND_DATA: i64 = 592;
+const FIND_NAME: i64 = 44;
+
+/// os_list(cpath, len, list) -> 0 or -errno: adds the names in the folder to the list; -20 (ENOTDIR) for a file.
+fn os_list() -> Func {
+    let mut f = FnBuilder::new("os_list", 3);
+    let (path, len, list, zero, one, einval) = (f.param(0), f.param(1), f.param(2), k(&mut f, 0), k(&mut f, 1), k(&mut f, -22));
+    let p = call(&mut f, "rt_utf8_to_utf16", vec![path]);
+    ret_if(&mut f, Cond::E, p, zero, einval);
+    let a = imp(&mut f, "GetFileAttributesW", vec![p]);
+    let (a, missing) = (dword(&mut f, a), k(&mut f, 0xffff_ffff));
+    let (gone, found, r) = (f.block(), f.block(), f.vreg());
+    let no = cmp(&mut f, Cond::E, a, missing);
+    f.push(Copy(r, zero));
+    f.push(Branch(no, gone, found));
+    f.switch_to(gone);
+    f.push(Call(Some(r), "os_win_error".into(), vec![])); // before rt_mem_free, which may call VirtualFree
+    f.push(Jump(found));
+    f.switch_to(found);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    ret_if(&mut f, Cond::L, r, zero, r);
+    let (dir_bit, enotdir) = (k(&mut f, 0x10), k(&mut f, -20));
+    let dir = bin(&mut f, BinOp::And, a, dir_bit);
+    ret_if(&mut f, Cond::E, dir, zero, enotdir);
+
+    // `path\*`, but `path*` after a separator, and after `C:`, which is the current folder of that drive. The path is not empty.
+    let extra = k(&mut f, 3);
+    let size = bin(&mut f, BinOp::Add, len, extra);
+    let pat = call(&mut f, "rt_mem_alloc", vec![size]); // zeroed
+    f.push(Call(None, "rt_memcpy".into(), vec![pat, path, len]));
+    let (end, last, sep) = (bin(&mut f, BinOp::Add, pat, len), f.vreg(), k(&mut f, b'\\' as i64));
+    f.push(Load8(last, end, -1));
+    let (add, star) = (f.block(), f.block());
+    for ch in *b"\\/:" {
+        let (next, ch) = (f.block(), k(&mut f, ch as i64));
+        let is = cmp(&mut f, Cond::E, last, ch);
+        f.push(Branch(is, star, next));
+        f.switch_to(next);
+    }
+    f.push(Jump(add));
+    f.switch_to(add);
+    f.push(Store8(end, 0, sep));
+    f.push(Bin(BinOp::Add, end, end, one));
+    f.push(Jump(star));
+    f.switch_to(star);
+    let ch = k(&mut f, b'*' as i64);
+    f.push(Store8(end, 0, ch));
+    let p = call(&mut f, "rt_utf8_to_utf16", vec![pat]);
+    f.push(Call(None, "rt_mem_free".into(), vec![pat]));
+
+    let size = k(&mut f, FIND_DATA);
+    let info = call(&mut f, "rt_mem_alloc", vec![size]);
+    let (h, invalid) = (imp(&mut f, "FindFirstFileW", vec![p, info]), k(&mut f, -1));
+    let (bad, entry, out) = (f.block(), f.block(), f.block());
+    let failed = cmp(&mut f, Cond::E, h, invalid);
+    f.push(Branch(failed, bad, entry));
+    f.switch_to(bad);
+    f.push(Call(Some(r), "os_win_error".into(), vec![]));
+    f.push(Jump(out));
+    f.switch_to(entry);
+    let at = k(&mut f, FIND_NAME);
+    let name = bin(&mut f, BinOp::Add, info, at);
+    let s = call(&mut f, "os_win_str", vec![name]);
+    f.push(Call(None, "rt_fs_add_name".into(), vec![list, s]));
+    let next = imp(&mut f, "FindNextFileW", vec![h, info]);
+    let next = dword(&mut f, next);
+    let end = f.block();
+    f.push(Branch(next, entry, end));
+    f.switch_to(end);
+    f.push(Call(Some(r), "os_win_error".into(), vec![])); // before FindClose
+    f.push(CallImport(None, K32, "FindClose", vec![h]));
+    f.push(Jump(out));
+    f.switch_to(out);
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    f.push(Call(None, "rt_mem_free".into(), vec![info]));
+    // The end: ERROR_NO_MORE_FILES, or ERROR_FILE_NOT_FOUND for the root of an empty drive, which has no `.`
+    for code in [-1018, -2] {
+        let code = k(&mut f, code);
+        ret_if(&mut f, Cond::E, r, code, zero);
+    }
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// `os_list` and, unless a std module brought it, the string conversion it needs.
+pub fn add_os_list(m: &mut Module) {
+    m.funcs.push(os_list());
+    if !m.funcs.iter().any(|f| f.name == "os_win_str") { m.funcs.push(os_win_str()); }
+}
+
 pub fn add_os_windows(m: &mut Module, threaded: bool) {
     m.funcs.extend([
         os_write(threaded),
@@ -919,5 +1010,21 @@ pub fn add_os_windows(m: &mut Module, threaded: bool) {
     } else {
         m.data.push(("os_win_count".into(), 8));
         m.data.push(("os_win_guarantee".into(), 8));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    /// WIN32_FIND_DATAW as declared in minwinbase.h.
+    #[repr(C)]
+    struct FindData { attributes: u32, created: [u32; 2], accessed: [u32; 2], written: [u32; 2], size_high: u32, size_low: u32,
+        reserved0: u32, reserved1: u32, file_name: [u16; 260], alternate: [u16; 14] }
+
+    #[test]
+    fn find_data_layout() {
+        assert_eq!((FIND_DATA as usize, FIND_NAME as usize), (size_of::<FindData>(), offset_of!(FindData, file_name)));
     }
 }
