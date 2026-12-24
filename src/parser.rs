@@ -29,9 +29,16 @@ struct P<'a> {
     restart: bool,
     /// The error just returned is final; look for no other typo.
     stop: bool,
+    /// How many levels enclose the current token, and the height of what the innermost one holds so far.
+    depth: usize,
+    height: usize,
     /// Without autofix: the first word that parses as a name but looks like a keyword typo.
     hint: Option<CompileError>,
 }
+
+/// Most levels a declaration may nest. The parser, the checker and lowering recurse once per level or more: `main`
+/// gives them the stack for this many, with room to spare.
+const MAX_DEPTH: usize = 6000;
 
 /// Names declared by one of the keywords `kws` in a file.
 fn declared(tokens: &[Token], kws: &[&str]) -> Vec<String> {
@@ -98,7 +105,7 @@ impl<'a> P<'a> {
         let decls = declared(t, &["fn", "struct", "enum"]).into_iter().collect();
         P {
             t, i: 0, enums, modules: vec![], inline: false, stmt: 0, binds: vec![], decls, autofix, fixes: vec![],
-            restart: false, stop: false, hint: None,
+            restart: false, stop: false, depth: 0, height: 0, hint: None,
         }
     }
 
@@ -128,7 +135,7 @@ impl<'a> P<'a> {
     /// Parse the declaration at token `s`, again after each word replaced on the way.
     fn decl_at(&mut self, s: usize, prog: &mut Program) -> R<()> {
         loop {
-            (self.i, self.stmt, self.inline, self.stop) = (s, s, false, false);
+            (self.i, self.stmt, self.inline, self.stop, self.depth, self.height) = (s, s, false, false, 0, 0);
             self.binds.clear();
             let r = self.decl(prog);
             if !std::mem::take(&mut self.restart) {
@@ -147,6 +154,32 @@ impl<'a> P<'a> {
             _ => return self.unexpected("`fn`, `struct` or `enum`"),
         }
         Ok(())
+    }
+
+    /// Parse a part that is one level deeper.
+    fn deeper<T>(&mut self, part: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let before = std::mem::take(&mut self.height);
+        self.depth += 1;
+        self.check_depth()?;
+        let v = part(self)?;
+        self.depth -= 1; // after an error `decl_at` starts again from 0
+        self.height = before.max(self.height + 1);
+        Ok(v)
+    }
+
+    /// What was parsed on this level becomes a part of a new node: `a + b` in `a + b + c`.
+    fn wrap(&mut self) -> R<()> {
+        self.height += 1;
+        self.check_depth()
+    }
+
+    fn check_depth(&mut self) -> R<()> {
+        if self.depth + self.height <= MAX_DEPTH {
+            return Ok(());
+        }
+        self.stop = true;
+        let (l, c) = self.pos();
+        err(l, c, format!("nested too deeply (more than {MAX_DEPTH} levels)"))
     }
 
     /// The word at token `w`, if it is a name.
@@ -420,7 +453,9 @@ impl<'a> P<'a> {
         }
     }
 
-    fn type_expr(&mut self) -> R<TypeExpr> {
+    fn type_expr(&mut self) -> R<TypeExpr> { self.deeper(Self::type_level) }
+
+    fn type_level(&mut self) -> R<TypeExpr> {
         if self.eat_kw("fn") {
             self.expect_op("(")?;
             let mut ps = vec![];
@@ -451,13 +486,14 @@ impl<'a> P<'a> {
             TypeExpr::Name(n)
         };
         loop {
-            if self.eat_op("?") {
-                t = TypeExpr::Option(Box::new(t));
+            t = if self.eat_op("?") {
+                TypeExpr::Option(Box::new(t))
             } else if self.eat_op("!") {
-                t = TypeExpr::Result(Box::new(t));
+                TypeExpr::Result(Box::new(t))
             } else {
                 return Ok(t);
-            }
+            };
+            self.wrap()?;
         }
     }
 
@@ -548,7 +584,7 @@ impl<'a> P<'a> {
     fn block(&mut self, binds: &[String]) -> R<Vec<Stmt>> {
         let n = self.binds.len();
         self.binds.extend_from_slice(binds);
-        let b = self.block_body()?;
+        let b = self.deeper(Self::block_body)?;
         self.binds.truncate(n);
         Ok(b)
     }
@@ -752,18 +788,19 @@ impl<'a> P<'a> {
         Ok(Pattern::Variant { name, binds })
     }
 
-    fn expr(&mut self) -> R<Expr> { self.or() }
+    fn expr(&mut self) -> R<Expr> { self.deeper(Self::or) }
 
-    fn bin(&self, op: BinOp, l: Expr, r: Expr) -> Expr {
-        let (line, col) = (l.line, l.col);
-        mk(ExprKind::Binary(op, Box::new(l), Box::new(r)), line, col)
+    /// `l op r`, with `r` still to be parsed by `right`.
+    fn bin(&mut self, op: BinOp, l: Expr, right: fn(&mut Self) -> R<Expr>) -> R<Expr> {
+        let (line, col, r) = (l.line, l.col, self.deeper(right)?);
+        self.wrap()?;
+        Ok(mk(ExprKind::Binary(op, Box::new(l), Box::new(r)), line, col))
     }
 
     fn or(&mut self) -> R<Expr> {
         let mut l = self.and()?;
         while self.eat_kw("or") {
-            let r = self.and()?;
-            l = self.bin(BinOp::Or, l, r);
+            l = self.bin(BinOp::Or, l, Self::and)?;
         }
         Ok(l)
     }
@@ -771,8 +808,7 @@ impl<'a> P<'a> {
     fn and(&mut self) -> R<Expr> {
         let mut l = self.not()?;
         while self.eat_kw("and") {
-            let r = self.not()?;
-            l = self.bin(BinOp::And, l, r);
+            l = self.bin(BinOp::And, l, Self::not)?;
         }
         Ok(l)
     }
@@ -780,7 +816,7 @@ impl<'a> P<'a> {
     fn not(&mut self) -> R<Expr> {
         let (line, col) = self.pos();
         if self.eat_kw("not") {
-            let e = self.not()?;
+            let e = self.deeper(Self::not)?;
             return Ok(mk(ExprKind::Unary(UnOp::Not, Box::new(e)), line, col));
         }
         self.cmp()
@@ -802,12 +838,12 @@ impl<'a> P<'a> {
         let l = self.add()?;
         let Some(op) = self.cmp_op() else { return Ok(l) };
         self.i += 1;
-        let r = self.add()?;
+        let e = self.bin(op, l, Self::add)?;
         if self.cmp_op().is_some() {
             let (line, col) = self.pos();
             return err(line, col, "comparisons cannot be chained");
         }
-        Ok(self.bin(op, l, r))
+        Ok(e)
     }
 
     /// The expression ends with a closure's block: a `[`, `(` or `-` after it starts the next line's statement.
@@ -821,8 +857,7 @@ impl<'a> P<'a> {
             if self.block_ended() { return Ok(l); }
             let op = match self.peek() { Tok::Op("+") => BinOp::Add, Tok::Op("-") => BinOp::Sub, _ => return Ok(l) };
             self.i += 1;
-            let r = self.mul()?;
-            l = self.bin(op, l, r);
+            l = self.bin(op, l, Self::mul)?;
         }
     }
 
@@ -836,8 +871,7 @@ impl<'a> P<'a> {
                 _ => return Ok(l),
             };
             self.i += 1;
-            let r = self.unary()?;
-            l = self.bin(op, l, r);
+            l = self.bin(op, l, Self::unary)?;
         }
     }
 
@@ -851,11 +885,11 @@ impl<'a> P<'a> {
                     return self.postfix(mk(ExprKind::Int(i64::MIN), line, col));
                 }
             }
-            let e = self.unary()?;
+            let e = self.deeper(Self::unary)?;
             return Ok(mk(ExprKind::Unary(UnOp::Neg, Box::new(e)), line, col));
         }
         if self.eat_kw("try") {
-            let e = self.unary()?;
+            let e = self.deeper(Self::unary)?;
             return Ok(mk(ExprKind::Try(Box::new(e)), line, col));
         }
         let e = self.primary()?;
@@ -894,6 +928,7 @@ impl<'a> P<'a> {
             } else {
                 return Ok(e);
             }
+            self.wrap()?;
         }
     }
 

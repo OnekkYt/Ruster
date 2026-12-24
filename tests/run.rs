@@ -3210,3 +3210,29 @@ fn nested_literals_check_fast() {
     let (code, err, _) = build_files("nested_literals", &[("main.rus", &src)]);
     assert_eq!((code, err.as_str()), (0, ""));
 }
+
+/// Source nested deeper than the compiler's stack allows is an ordinary error, and what is just below the limit builds.
+#[test]
+fn too_deep_nesting_is_an_error() {
+    let shape = |n: usize, open: &str, mid: &str, close: &str| format!("{}{mid}{}", open.repeat(n), close.repeat(n));
+    let print = |e: String| format!("fn main():\n    print({e})\n");
+    for (name, make) in [
+        ("brackets", &(|n| print(shape(n, "(", "1", ")"))) as &dyn Fn(usize) -> String),
+        ("calls", &|n| format!("fn f(x: int) -> int:\n    return x\n{}", print(shape(n, "f(", "1", ")")))),
+        ("minus", &|n| print(shape(n, "-", "1", ""))),
+        ("not", &|n| print(shape(n, "not ", "true", ""))),
+        ("sum", &|n| print(shape(n, "", "1", " + 1"))),
+        ("methods", &|n| print(shape(n, "", "\"a\"", ".slice(0, 1)"))),
+        ("type", &|n| format!("fn f(x: {}):\n    print(1)\nfn main():\n    print(1)\n", shape(n, "list[", "int", "]"))),
+        ("blocks", &|n| format!("fn main():\n{}{}print(1)\n", (1..=n).map(|k| format!("{}if true:\n", " ".repeat(k))).collect::<String>(), " ".repeat(n + 1))),
+    ] {
+        let (code, err, _) = build_files("deep", &[("main.rus", &make(5900))]);
+        assert_eq!((code, err.as_str()), (0, ""), "{name}");
+        if name == "blocks" { continue } // 100000 lines, each longer than the one before
+        for head in ["", "use autofix\n"] {
+            let (code, err, _) = build_files("deep", &[("main.rus", &(head.to_string() + &make(100_000)))]);
+            assert_eq!(code, 1, "{name}: {err}");
+            assert!(err.starts_with("main.rus:") && err.ends_with(": error: nested too deeply (more than 6000 levels)\n"), "{name}: {err}");
+        }
+    }
+}
