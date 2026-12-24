@@ -204,7 +204,7 @@ fn frequency(f: &mut Func, order: &[BlockId]) -> Vec<f32> {
         let b = order[k];
         if cold(f, b) { continue }
         p[k] = p[k].min(1.0);
-        freq[b as usize] = p[k] * 8f32.powi(depth[k].min(8));
+        freq[b as usize] = p[k] * (1u32 << (3 * depth[k].min(8))) as f32;
         let splits = ts.len() == 2 && ts.iter().all(|&t| !cold(f, t) && depth[idx[t as usize]] >= depth[k]);
         for t in ts { let t = idx[*t as usize]; if t > k { p[t] += if splits { p[k] / 2.0 } else { p[k] } } }
     }
