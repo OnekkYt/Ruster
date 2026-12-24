@@ -1497,6 +1497,17 @@ mod tests {
         }
     }
 
+    /// The exception handler of a GUI program lets access violations outside our image (below 4 GiB) pass: Windows handles
+    /// some of its own, e.g. in file dialogs. Console programs load no such code.
+    #[test]
+    fn access_violations_of_windows_pass() {
+        for gui in [false, true] {
+            let m = windows_module(gui);
+            let h = m.funcs.iter().find(|f| f.name == "os_overflow_handler").unwrap();
+            assert_eq!(h.blocks.iter().flatten().any(|i| matches!(i, Load(_, _, 16))), gui); // ExceptionAddress
+        }
+    }
+
     /// Threads that fail together take turns through rt_panic_enter, which the owner may enter twice: ui_panic_box
     /// allocates, so rt_panic can end in rt_oom. Programs without threads have none of it.
     #[test]
