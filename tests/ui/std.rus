@@ -1,0 +1,35 @@
+use ui
+use time
+use random
+use os
+
+# The std modules in a window program, on the main thread and on another. Arguments: `exit` ends inside a click handler.
+fn work(ch: channel[str]):
+    let start = time.ticks()
+    time.sleep(60)
+    let n = random.int(1, 6)
+    ch.send((time.ticks() - start >= 40 and n >= 1 and n <= 6).to_str())
+    ch.send(os.env("RUSTER_TEST").unwrap())
+    ch.close()
+
+fn main():
+    let args = os.args()
+    print(args.join("|"))
+    let ch: channel[str] = channel()
+    spawn(fn(): work(ch))
+    let win = ui.window("std", 200, 100)
+    let b = win.button("End")
+    b.on_click(fn():
+        while true:
+            match ch.recv():
+                some s: print(s)
+                none: break
+        if args.contains("exit"):
+            print("exit")
+            os.exit(5)
+        win.close()
+    )
+    b.click()
+    win.run()
+    random.seed(1)
+    print(time.now() > 1.0 and random.float() < 1.0)

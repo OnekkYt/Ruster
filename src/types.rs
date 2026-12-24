@@ -1205,7 +1205,8 @@ impl<'a> C<'a> {
                         }
                     }
                     ts[0].clone()
-                } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name)) {
+                } else if let Some((ps, ret)) = crate::fs::signature(name).or_else(|| crate::ui::signature(name))
+                    .or_else(|| crate::sys::signature(name).filter(|_| crate::sys::is_std(self.prog, name))) {
                     self.args(&ps, args, l, c)?;
                     ret
                 } else {
@@ -1217,12 +1218,16 @@ impl<'a> C<'a> {
                         let mut pool = self.fn_pool(name, |_| true);
                         if name.contains('.') {
                             pool.extend(self.declared(name, crate::fs::FNS.iter().chain(crate::ui::FNS).copied()));
+                            pool.extend(self.declared(name, crate::sys::FNS.iter().copied().filter(|n| crate::sys::is_std(self.prog, n))));
                         } else {
                             pool.extend(plain(["print", "error", "copy", "channel", "spawn"]));
                             pool.extend(plain(NUMBER_FNS.iter().filter(|(_, n)| *n == args.len()).map(|(n, _)| *n)));
                             pool.extend(self.locals(|t, _| matches!(t, Type::Fn(..))));
                         }
-                        let hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));
+                        let mut hint = autofix::CALL_HINTS.iter().find(|(n, _)| n == name).map_or(String::new(), |(_, h)| format!(" (write {h})"));
+                        if crate::sys::signature(name).is_some() {
+                            hint = format!(" (this is the file {}rus; rename it to use the std module)", prefix_of(name));
+                        }
                         let r = self.unknown(addr(name), name, pool, autofix::BUILTIN_FN_ALIASES, (l, c, Place::Here), format!("unknown function '{}'", name));
                         // `mid(a, b)` may be a function still to be written, not the built-in `min`; `printf("%d", n)` has a format.
                         self.edit.borrow_mut().take_if(|e| {
@@ -1282,7 +1287,10 @@ impl<'a> C<'a> {
             }
             ExprKind::Method { recv, name, args } => {
                 if let ExprKind::Name(m) = &recv.kind {
-                    if crate::modules::STD.contains(&m.as_str()) && self.lookup(m).is_none() {
+                    let std = crate::modules::STD.contains(&m.as_str());
+                    // `time` may also be a typo of a variable
+                    let std = std && (!crate::sys::MODULES.contains(&m.as_str()) || crate::sys::signature(&format!("{m}.{name}")).is_some());
+                    if std && self.lookup(m).is_none() {
                         return err(recv.line, recv.col, format!("'{}' is not imported (add 'use {}')", m, m));
                     }
                 }
@@ -1425,6 +1433,7 @@ mod tests {
             }
         }
         for f in crate::fs::FNS { assert!(crate::fs::signature(f).is_some(), "{f}"); }
+        for f in crate::sys::FNS { assert!(crate::sys::signature(f).is_some(), "{f}"); }
         for f in crate::ui::FNS { assert!(crate::ui::signature(f).is_some(), "{f}"); }
         for t in crate::ui::TYPES { assert!(crate::ui::type_of(t).is_some(), "{t}"); }
     }

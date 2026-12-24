@@ -50,13 +50,13 @@ fn main() {
 fn real_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: ruster build|run <file.rus> [-o <out>] [--leak-check] [--target windows|linux]");
+        eprintln!("usage: ruster build|run <file.rus> [-o <out>] [--leak-check] [--target windows|linux] [-- <arguments of the program>]");
         exit(2)
     };
     let Some(cmd) = args.first().map(|c| c.as_str()).filter(|c| *c == "build" || *c == "run") else { usage() };
     let host = if cfg!(windows) { Target::Windows } else { Target::Linux };
     let (mut file, mut out, mut leak, mut target) = (None, None, false, host);
-    let mut it = args[1..].iter();
+    let (mut it, mut rest) = (args[1..].iter(), vec![]);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--leak-check" => leak = true,
@@ -66,6 +66,8 @@ fn real_main() {
                 Some("linux") => Target::Linux,
                 _ => usage(),
             },
+            "--" if cmd == "run" => rest = it.by_ref().collect(),
+            "--" => usage(),
             f if file.is_none() => file = Some(f.to_string()),
             _ => usage(),
         }
@@ -105,7 +107,7 @@ fn real_main() {
     }
     if run {
         // "./" keeps a bare `-o name` from being looked up on PATH; joining an absolute path keeps it as is
-        let status = std::process::Command::new(std::path::Path::new(".").join(&out)).status();
+        let status = std::process::Command::new(std::path::Path::new(".").join(&out)).args(rest).status();
         if !keep {
             let _ = std::fs::remove_file(&out);
         }

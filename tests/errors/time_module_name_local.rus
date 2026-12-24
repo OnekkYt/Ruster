@@ -1,0 +1,5 @@
+# error: 5:5: error: 'time' is a module name
+use time
+
+fn main():
+    let time = 1

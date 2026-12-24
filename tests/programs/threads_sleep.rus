@@ -1,0 +1,22 @@
+use time
+
+# Only the calling thread sleeps: ten sleeps at once take about as long as one.
+fn main():
+    let start = time.ticks()
+    let ch: channel[str] = channel()
+    var ts: list[thread] = []
+    for i in 0..10:
+        ts.push(spawn(fn():
+            time.sleep(300)
+            ch.send("woke up")
+        ))
+    ch.send("main runs")
+    for i in 0..11:
+        match ch.recv():
+            some s: print(s)
+            none: print("closed")
+    for t in ts:
+        t.join()
+    let ms = time.ticks() - start
+    print(ms >= 250)
+    print(ms < 2500)

@@ -52,7 +52,7 @@ add uipanic 5 "$mine/ui_panic_in_worker.rus"
 
 # What run.ps1 needs for its own tests: ruster.exe, sources for it, 100,000 lines of output.
 cp "$ruster_exe" "$pack/files/ruster.exe"
-cp "$mine"/{tour,panic,autofix}.rus "$mine"/{tour,autofix}.expected "$mine/autofix.fixes" "$pack/files/src/"
+cp "$mine"/{tour,panic,autofix,args}.rus "$mine"/{tour,autofix}.expected "$mine/autofix.fixes" "$pack/files/src/"
 cp "$mine"/sub/*.rus "$pack/files/src/sub/"
 for n in big_output count_input; do
   (cd "$mine" && "$rus" build --target "$target" --leak-check $n.rus -o "$pack/files/tests/$n.exe")

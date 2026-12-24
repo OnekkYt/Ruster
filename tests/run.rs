@@ -1554,13 +1554,15 @@ mod pe_tests {
     }
 
     /// `ruster build --target windows` on every test program: a well-formed PE (strict walk and `objdump -x`),
-    /// kernel32 imports only, every import call 16-aligned.
+    /// kernel32 imports only (and the one DLL that `random` and `os` need), every import call 16-aligned.
     #[test]
     fn programs_build_for_windows() {
         for p in super::rus_files("programs").into_iter().chain(super::rus_files("panics")) {
             let bin = build_windows(&p);
             let pe = parse(bin.clone());
-            assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll"), "{}: {:?}", p.display(), pe.imports);
+            let src = std::fs::read_to_string(&p).unwrap();
+            let extra = |d: &str| (d == "bcrypt.dll" && src.contains("use random")) || (d == "shell32.dll" && src.contains("use os"));
+            assert!(pe.imports.iter().all(|(d, _)| d == "kernel32.dll" || extra(d)), "{}: {:?}", p.display(), pe.imports);
             assert_eq!(pe.subsystem, 3, "{}: console programs stay console programs", p.display());
             let path = tmp_exe(&format!("{}.exe", p.file_stem().unwrap().to_string_lossy()), &bin);
             let (x, d) = (objdump("-x", &path), objdump("-d", &path));
@@ -1664,6 +1666,45 @@ mod pe_tests {
         for s in ["GetConsoleMode", "ReadConsoleW", "WideCharToMultiByte", "ReadFile"] {
             assert!(io.contains(&s.to_string()), "nul_path.rus lacks {s}: {io:?}");
         }
+    }
+
+    /// Each function of `time`, `random` and `os` brings its own imports and no others, each from the DLL that exports it.
+    #[test]
+    fn std_modules_import_only_what_they_call() {
+        let dir = std::env::temp_dir().join(format!("ruster_stdimp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (module, call, want) in [
+            ("time", "print(time.now())", &["kernel32.dll!GetSystemTimePreciseAsFileTime"][..]),
+            ("time", "print(time.ticks())", &["kernel32.dll!QueryPerformanceCounter", "kernel32.dll!QueryPerformanceFrequency"]),
+            ("time", "time.sleep(1)", &["kernel32.dll!Sleep"]),
+            ("random", "print(random.int(1, 6))", &["bcrypt.dll!BCryptGenRandom", "kernel32.dll!QueryPerformanceCounter"]),
+            ("random", "print(random.float())", &["bcrypt.dll!BCryptGenRandom", "kernel32.dll!QueryPerformanceCounter"]),
+            ("random", "random.seed(1)", &[]),
+            ("os", "print(os.args().len())", &["kernel32.dll!GetCommandLineW", "kernel32.dll!LocalFree", "kernel32.dll!WideCharToMultiByte", "shell32.dll!CommandLineToArgvW"]),
+            ("os", "print(os.env(\"A\").unwrap().len())", &["kernel32.dll!GetEnvironmentVariableW", "kernel32.dll!WideCharToMultiByte"]),
+            ("os", "os.exit(1)", &[]),
+            ("fs", "fs.append(\"a\", \"b\").unwrap()", &["kernel32.dll!CloseHandle", "kernel32.dll!CreateFileW", "kernel32.dll!GetFileAttributesW"]),
+            ("fs", "fs.delete(\"a\").unwrap()", &["kernel32.dll!DeleteFileW", "kernel32.dll!GetFileAttributesW"]),
+        ] {
+            let imports = |src: String| -> std::collections::BTreeSet<String> {
+                std::fs::write(dir.join("main.rus"), src).unwrap();
+                parse(build_windows(&dir.join("main.rus"))).imports.into_iter().flat_map(|(d, s)| s.into_iter().map(move |(n, _)| format!("{d}!{n}"))).collect()
+            };
+            // the program without the call has everything else it needs: memory, printing numbers
+            let base = "fn main():\n    print([1.5, 2.0].len())\n    print(1.5)\n";
+            let plain = imports(base.into());
+            let with = imports(format!("use {module}\n\n{base}    {call}\n"));
+            assert_eq!(with.difference(&plain).map(String::as_str).collect::<Vec<_>>(), want, "{call}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // all of them in a window program with a thread
+        let pe = parse(build_windows_with(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/std.rus"), &["--leak-check"]));
+        assert_eq!(pe.subsystem, 2);
+        for dll in ["bcrypt.dll", "shell32.dll"] { assert!(pe.imports.iter().any(|(d, _)| d == dll), "{dll}: {:?}", pe.imports); }
+        let path = tmp_exe("ui_std.exe", &pe.bin);
+        let d = objdump("-d", &path);
+        let _ = std::fs::remove_file(&path);
+        assert!(import_calls_aligned(&d) > 0);
     }
 
     #[test]
@@ -2564,6 +2605,23 @@ mod linux_ui_tests {
     }
 
     /// A worker panics while the main thread paints in run(): one message, exit code 101.
+    /// `time`, `random` and `os` in a window program with a thread; `os.exit` from a handler is no leak.
+    #[test]
+    fn linux_ui_std_modules() {
+        let dir = temp_dir("std");
+        let app = dir.join("app");
+        std::fs::write(&app, build_linux_ui(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/std.rus"), true)).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (args, want, code) in [("'a b' ''", "a b|\ntrue\nżółw\ntrue\n", "0"), ("x exit", "x|exit\ntrue\nżółw\nexit\n", "5")] {
+            let _guard = XVFB_LOCK.lock().unwrap();
+            let out = Command::new("xvfb-run").args(["-a", "sh", "-c", &format!("./app {args} 2>err.txt; echo $? >code.txt")])
+                .current_dir(&dir).env("RUSTER_TEST", "żółw").stdin(Stdio::null()).output().unwrap();
+            let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+            assert_eq!((String::from_utf8_lossy(&out.stdout).as_ref(), read("err.txt").as_str(), read("code.txt").trim()), (want, "", code), "{args}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn linux_ui_panic_in_worker() {
         let (out, _) = run_winpack_self_test("ui_panic_in_worker");
@@ -3691,4 +3749,107 @@ fn everyday_names_in_the_typo_fixer() {
     let (code, err, _) = build_files("everyday", &[("main.rus", src)]);
     let fixes = [("9:11", "maxx", "max"), ("10:11", "minn", "min"), ("11:21", "abss", "abs"), ("11:30", "mx", "max"), ("13:11", "ab", "abs")];
     assert_eq!((code, err), (0, fixes.map(|(at, from, to)| format!("main.rus:{at}: fixed '{from}' -> '{to}'\n")).concat()));
+}
+
+/// Runs `main.rus` of `files` with --leak-check: stdout, or the compile error.
+fn project_output(tag: &str, entry: &str, files: &[(&str, &str)]) -> Result<String, String> {
+    let dir = temp_project(tag, files);
+    let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", entry, "--leak-check"]).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (out, err) = (String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap());
+    if r.status.code() == Some(0) && err.is_empty() { Ok(out) } else { Err(err) }
+}
+
+/// A file `time.rus` in the folder is what `use time` means, as before there was a std module of that name; the entry
+/// file itself is not, and `fs`, `io` and `ui` are always the std modules.
+#[test]
+fn files_named_like_new_std_modules() {
+    let own = ("time.rus", "fn now() -> str:\n    return \"mine\"\n\nfn main():\n    print(now())\n");
+    let main = "use time\n\nfn main():\n    print(time.now())\n";
+    assert_eq!(project_output("ownmod", "main.rus", &[("main.rus", main), own]).as_deref(), Ok("mine\n"));
+    // the std functions are not mixed in, and the error says why
+    let ticks = "use time\n\nfn main():\n    print(time.ticks())\n";
+    assert_eq!(project_output("ownmod2", "main.rus", &[("main.rus", ticks), own]).unwrap_err(),
+        "main.rus:4:11: error: unknown function 'time.ticks' (this is the file time.rus; rename it to use the std module)\n");
+    let fixed = format!("use autofix\n{ticks}");
+    assert_eq!(project_output("ownmod3", "main.rus", &[("main.rus", &fixed), own]).unwrap_err(),
+        "main.rus:5:11: error: unknown function 'time.ticks' (this is the file time.rus; rename it to use the std module)\n");
+    // a program saved as time.rus may use the std module
+    let this = "use time\n\nfn main():\n    print(time.now() > 1.0)\n";
+    assert_eq!(project_output("ownmod4", "time.rus", &[("time.rus", this)]).as_deref(), Ok("true\n"));
+    // a file with only types counts
+    let types = ("time.rus", "struct Span:\n    ms: int\n");
+    let span = "use time\n\nfn main():\n    let s = time.Span(ms: 3)\n    print(s.ms)\n";
+    assert_eq!(project_output("ownmod5", "main.rus", &[("main.rus", span), types]).as_deref(), Ok("3\n"));
+    // a file next to the program that it does not `use` changes nothing
+    let plain = "fn main():\n    let time = \"t\"\n    print(time.len())\n";
+    assert_eq!(project_output("ownmod6", "main.rus", &[("main.rus", plain), own]).as_deref(), Ok("1\n"));
+}
+
+/// Names of the std modules and their functions are suggested and fixed.
+#[test]
+fn std_module_typos() {
+    let fix = |tag: &str, src: &str| project_output(tag, "main.rus", &[("main.rus", src)]).unwrap_err();
+    assert_eq!(fix("stdtypo1", "use autofix\nuse tmie\nfn main():\n    time.slepe(1)\n"),
+        "main.rus:2:5: fixed 'tmie' -> 'time'\nmain.rus:4:5: fixed 'time.slepe' -> 'time.sleep'\n");
+    assert_eq!(fix("stdtypo2", "use time\nfn main():\n    print(time.tick())\n"),
+        "main.rus:3:11: error: unknown function 'time.tick' (did you mean 'time.ticks'?)\n");
+    // not a use of the std module: the variable is meant
+    assert_eq!(fix("stdtypo3", "fn main():\n    let times = [1]\n    print(time.len())\n"),
+        "main.rus:3:11: error: unknown name 'time' (did you mean 'times'?)\n");
+}
+
+/// Without `random.seed` every run draws other numbers.
+#[test]
+fn unseeded_random_differs_between_runs() {
+    let src = "use random\n\nfn main():\n    print(random.int(-9223372036854775808, 9223372036854775807))\n    print(random.float())\n";
+    let runs = ["rnd1", "rnd2"].map(|tag| project_output(tag, "main.rus", &[("main.rus", src)]).unwrap());
+    let (a, b): (Vec<&str>, Vec<&str>) = (runs[0].lines().collect(), runs[1].lines().collect());
+    assert!(a.len() == 2 && b.len() == 2 && a[0] != b[0] && a[1] != b[1], "{runs:?}");
+}
+
+/// `os.args`, `os.env` and `os.exit`, through `ruster run x.rus -- ...`, static and with threads.
+#[test]
+fn args_env_and_exit_code() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack/args.rus")).unwrap();
+    // a string kept alive, so an exit that ran the leak check would report it
+    let in_thread = src.replace("fn main():\n", "fn main():\n    let t = spawn(show)\n    t.join()\n    print(\"not reached\")\n\nfn show():\n    let kept = \"a\" + os.args().len().to_str()\n")
+        .replace("os.exit(7)", "os.exit(7)\n    print(kept)");
+    let dir = temp_project("osargs", &[("args.rus", &src), ("thread.rus", &in_thread)]);
+    let args = ["a", "b c", "", "--leak-check", "-o", "--", "\"q\\\"", "zażółć"];
+    let shown: String = args.iter().map(|a| format!("[{a}]\n")).collect();
+    for file in ["args.rus", "thread.rus"] {
+        let run = |env: &[(&str, &str)], args: &[&str]| {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_ruster"));
+            c.args(["run", file, "--leak-check"]).args(args).current_dir(&dir).env_remove("RUSTER_TEST").envs(env.iter().copied());
+            let r = c.output().unwrap();
+            (r.status.code(), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+        };
+        let env = [("RUSTER_TEST", "x=1 żółw"), ("RUSTER_TEST_2", "no"), ("RUSTER_EMPTY", "")];
+        assert_eq!(run(&env, &[&["--"], &args[..]].concat()), (Some(7), format!("{shown}RUSTER_TEST=x=1 żółw\n0\n"), String::new()), "{file}");
+        assert_eq!(run(&[], &[]), (Some(7), "RUSTER_TEST is not set\nRUSTER_EMPTY is not set\n".into(), String::new()), "{file}");
+    }
+    let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["build", "args.rus", "--", "a"]).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r.stderr).starts_with("usage: "));
+}
+
+/// The exit code is the low 8 bits on every system.
+#[test]
+fn exit_codes() {
+    let dir = temp_project("exitcodes", &[]);
+    for (code, want) in [("0", 0), ("3", 3), ("255", 255), ("256", 0), ("-1", 255)] {
+        std::fs::write(dir.join("main.rus"), format!("use os\n\nfn main():\n    let x = [1]\n    os.exit({code})\n    print(x)\n").replace("print(x)", "print(x.len())")).unwrap();
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "main.rus", "--leak-check"]).current_dir(&dir).output().unwrap();
+        assert_eq!((r.status.code(), r.stdout.len(), r.stderr.len()), (Some(want), 0, 0), "{code}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `os` was fixed to `fs` before it was a module.
+#[test]
+fn use_os_is_not_a_typo() {
+    let src = "use autofix\nuse os\n\nfn main():\n    print(os.args().len())\n";
+    assert_eq!(project_output("useos", "main.rus", &[("main.rus", src)]).as_deref(), Ok("0\n"));
 }

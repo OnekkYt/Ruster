@@ -7,14 +7,15 @@ A compiler written in Rust (std only) that emits Linux x86-64 ELF (static with n
     cargo build --release
     ./target/release/ruster build app.rus      # writes ./app
     ./target/release/ruster run app.rus        # build and run
+    ./target/release/ruster run app.rus -- a b # the same with arguments for the program
     ./target/release/ruster build --target windows app.rus   # writes ./app.exe
     # options: -o <out>, --leak-check (exit 102 and report if objects leak), --target linux|windows
 
 ## Supported now
 
 - Milestone 1: `int`, `bool`, `str`, `list[T]`, structs, functions, `if/elif/else`, `while`, `for`, reference-counted heap values, and checked arithmetic and indexing (panics exit 101 with `panic at file:line: msg`; stack overflow prints `panic: stack overflow`). Errors print `file:line:col: error: msg` and exit 1.
-- Milestone 2: `float`; enums and `match`; optionals `T?` (`none`, `if let`, `.unwrap()`); errors `T!` with `error(msg)`, `try` and `ok`/`err` arms; `map[K, V]` (int or str keys, insertion order); closures that capture variables; modules (`use helpers` loads `helpers.rus`); std modules `fs` (`read`, `write`, `exists`) and `io` (`read_line`); `str` methods (`slice`, `split`, `find`, `contains`, `to_int`) and list `slice`/`contains`/`join`; `weak` struct fields (parent/child cycles do not leak); `copy(x)` for deep copies that keep shared and cyclic shapes.
-- Milestone 3: Windows `.exe` output (`--target windows`). Milestones 4 and 5: windows, text boxes, buttons and drawing with `use ui` on Windows and Linux, see [UI](#ui-windows-and-linux). Milestone 6: [threads and channels](#threads-and-channels). Milestone 7: the [typo fixer](#typo-fixer). Milestone 8: the [everyday library](#everyday-library). Milestones 6 to 8 have not been run on a Windows PC yet.
+- Milestone 2: `float`; enums and `match`; optionals `T?` (`none`, `if let`, `.unwrap()`); errors `T!` with `error(msg)`, `try` and `ok`/`err` arms; `map[K, V]` (int or str keys, insertion order); closures that capture variables; modules (`use helpers` loads `helpers.rus`); std modules `fs` and `io`, see [Std modules](#std-modules); `str` methods (`slice`, `split`, `find`, `contains`, `to_int`) and list `slice`/`contains`/`join`; `weak` struct fields (parent/child cycles do not leak); `copy(x)` for deep copies that keep shared and cyclic shapes.
+- Milestone 3: Windows `.exe` output (`--target windows`). Milestones 4 and 5: windows, text boxes, buttons and drawing with `use ui` on Windows and Linux, see [UI](#ui-windows-and-linux). Milestone 6: [threads and channels](#threads-and-channels). Milestone 7: the [typo fixer](#typo-fixer). Milestone 8: the [everyday library](#everyday-library), the [std modules](#std-modules) `time`, `random` and `os`, `fs.append` and `fs.delete`. Milestones 6 to 8 have not been run on a Windows PC yet.
 - `+=`, `-=`, `*=` and `/=` work on `int` and `float`, `%=` on `int`, and `+=` also joins `str`.
 - `match` also works on `int`, `str` and `bool` values, with literal arms such as `1:`, `-5:`, `"Ada":` or `true:`. For `int` and `str` the last arm must be `_:`, which takes all other values; for `bool` it can be left out if both `true:` and `false:` are there.
 - `for x in xs:` goes over a list, over the keys of a map in insertion order (the keys the map had when the loop started, even if the loop changes the map), or over the characters of a `str`: each one is a `str` with one Unicode character, so `"żółw"` gives 4. In text that is not valid UTF-8 (possible in a file), each byte that belongs to no valid character comes as a `str` of that one byte. `len`, `slice` and `find` still count bytes.
@@ -86,6 +87,43 @@ an empty line. Lists, maps, structs and optionals cannot be printed: use `xs.joi
   makes to the list while it is being sorted are lost.
 - `min` and `max` of two floats give NaN if either is NaN.
 - `1e5` and `2.5e-3` are `float` literals.
+
+## Std modules
+
+    use time
+    use random
+    use os
+
+    fn main():
+        for name in os.args():                 # ruster run app.rus -- Ada Bob
+            print(name + " rolls " + random.int(1, 6).to_str())
+            time.sleep(500)
+        if os.args().len() == 0:
+            print("give me some names")
+            os.exit(1)
+
+| Function | What it does |
+|---|---|
+| `fs.read(path) -> str!`, `fs.write(path, text) -> !` | the whole file; `write` makes it or starts it again |
+| `fs.append(path, text) -> !` | adds to the end, makes the file if needed |
+| `fs.delete(path) -> !`, `fs.exists(path) -> bool` | `delete` is for files: a folder is an error |
+| `io.read_line() -> str?` | the next line of input, `none` at its end |
+| `time.now() -> float` | seconds since 1 January 1970 (UTC) |
+| `time.ticks() -> int` | milliseconds for measuring: subtract two values. The clock never goes back; a single value means nothing |
+| `time.sleep(ms: int)` | waits; 0 or less does not. Other threads go on. On Windows it may wake a few milliseconds early |
+| `random.int(lo, hi) -> int` | a number from `lo` to `hi`, both included, each equally likely; panics if `lo > hi` |
+| `random.float() -> float` | from 0 up to, but never, 1 |
+| `random.seed(n: int)` | from here on the same numbers for the same `n`, on Windows and Linux |
+| `os.args() -> list[str]` | the arguments of the program, without its name |
+| `os.env(name) -> str?` | an environment variable, `none` if it is not set. Windows ignores upper and lower case in the name |
+| `os.exit(code: int)` | ends the program at once, all threads too; only the low 8 bits of `code` count (0 to 255). There is no `--leak-check` report then |
+
+- Without `random.seed` every run gets other numbers. Threads share one sequence, so a seeded one repeats only if a
+  single thread draws. Do not use `random` for passwords or keys.
+- The compiler does not know that `os.exit` never returns: a function with a result still needs its `return`.
+- Without `use`, `time`, `random` and `os` are ordinary names. If the program's folder has a file `time.rus`,
+  `random.rus` or `os.rus`, `use` of that name means the file, not the std module (only inside that file itself, when it
+  is the program, it means the std module). `fs`, `io` and `ui` always are the std modules.
 
 ## UI (Windows and Linux)
 

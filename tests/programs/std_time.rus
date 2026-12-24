@@ -1,0 +1,29 @@
+use time
+
+fn main():
+    let now = time.now()
+    print(now > 1700000000.0)
+    print(now < 10000000000.0)
+    let start = time.ticks()
+    time.sleep(200)
+    let ms = time.ticks() - start
+    print(ms >= 150)
+    print(ms < 30000)
+    let s = time.now() - now
+    print(s > 0.15)
+    print(s < 30.0)
+    # no wait
+    let t = time.ticks()
+    time.sleep(0)
+    time.sleep(-1)
+    time.sleep(-9223372036854775808)
+    print(time.ticks() - t < 30000)
+    # ticks never go back
+    var last = time.ticks()
+    var back = 0
+    for i in 0..20000:
+        let n = time.ticks()
+        if n < last:
+            back += 1
+        last = n
+    print(back)
