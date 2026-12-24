@@ -1923,7 +1923,7 @@ mod pe_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((pe.subsystem, pe.manifest.as_deref()), (2, Some(ruster::pe::MANIFEST)), "ui_only.rus");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let self_tests = ["ui_click.rus", "ui_reentry.rus", "ui_closed.rus", "ui_text.rus", "ui_layout.rus", "ui_widgets.rus", "ui_timer.rus"].map(|n| root.join("tools/winpack").join(n));
+        let self_tests = ["ui_click.rus", "ui_reentry.rus", "ui_closed.rus", "ui_text.rus", "ui_layout.rus", "ui_widgets.rus", "ui_timer.rus", "ui_close_focus.rus"].map(|n| root.join("tools/winpack").join(n));
         for p in ["example.rus", "notes.rus", "copy.rus"].map(|n| root.join("tests/ui").join(n)).into_iter().chain(self_tests) {
             let name = p.file_name().unwrap().to_str().unwrap();
             let pe = parse(build_windows_with(&p, &["--leak-check"])); // as the Windows test pack builds them
@@ -2717,7 +2717,7 @@ mod linux_ui_tests {
     /// The self-tests of the milestone 9 widgets, layout and timers.
     #[test]
     fn linux_ui_widget_self_tests() {
-        for name in ["ui_layout", "ui_widgets", "ui_timer"] {
+        for name in ["ui_layout", "ui_widgets", "ui_timer", "ui_close_focus"] {
             let (out, txt) = run_winpack_self_test(name);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!((out.status.code(), &*err, &*txt), (Some(0), "", "ok"), "{name}");
@@ -2753,6 +2753,28 @@ mod linux_ui_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let want = "click 20 20; drag 30 40; key w; key Down; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
             key  ; check true; key Enter; button; button; key Left; beside; key Escape; ";
+        assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
+    }
+
+    /// The keyboard goes where focus() says, the key that did it does not; the cursor stands behind what set_text wrote;
+    /// a text box reports what the user types once, and its handler may change it; "no" to the question keeps the window.
+    #[test]
+    fn linux_ui_focus_and_close() {
+        if Command::new("xdotool").arg("version").output().is_err() {
+            eprintln!("skipped: no xdotool");
+            return;
+        }
+        let bin = build_linux_ui(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/focus.rus"), true);
+        let dir = temp_dir("focus");
+        let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_focus$' | tail -1)
+            sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3
+            xdotool key --delay 80 c F1 x F2 ctrl+a y exclam F3 space k z Escape
+            q=$(xdotool search --sync --onlyvisible --name '^ui_focus$' | grep -v $w | tail -1)
+            xdotool windowfocus $q sleep 0.3 key alt+n sleep 0.5; xdotool windowfocus $w sleep 0.3 key F4 sleep 0.3 key Escape");
+        let txt = std::fs::read_to_string(dir.join("ui_focus.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let want = "key F1; key F2; text y; text y!; text by code; key F3; click; key k; key Escape; close? false; \
+            key F4; xz abc by code; key Escape; close? true; ";
         assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
     }
 

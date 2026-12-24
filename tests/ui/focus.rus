@@ -1,0 +1,45 @@
+use ui
+use fs
+
+# Driven by xdotool (tests/run.rs, linux_ui_focus_and_close): every event goes into ui_focus.txt.
+fn main():
+    let win = ui.window("ui_focus", 400, 400)
+    let first = win.input()
+    let second = win.input()
+    let text = win.textbox()
+    let button = win.button("button")
+    second.set_text("ab")
+    second.focus()                  # not the first input
+    text.set_text("old")
+    var log = ""
+    var no = true
+    let add = fn(s: str): log = log + s + "; "
+    text.on_change(fn():
+        add("text " + text.text())
+        if text.text() == "y!":
+            text.set_text("by code")
+            add("text " + text.text())
+    )
+    button.on_click(fn(): add("click"))
+    win.on_key(fn(key: str):
+        add("key " + key)
+        match key:
+            "F1": first.focus()
+            "k": first.focus()
+            "F2": text.focus()
+            "F3": button.focus()
+            "F4": add(first.text() + " " + second.text() + " " + text.text())
+            "Escape": win.close()
+            _: return
+    )
+    win.on_close(fn() -> bool:
+        var yes = true
+        if no: yes = ui.ask("Close?")
+        no = false
+        add("close? " + yes.to_str())
+        return yes
+    )
+    win.run()
+    match fs.write("ui_focus.txt", log):
+        ok: return
+        err e: ui.alert("cannot write ui_focus.txt")
