@@ -584,6 +584,14 @@ impl<'a> P<'a> {
         })
     }
 
+    fn else_block(&mut self) -> R<Vec<Stmt>> {
+        if self.is_kw("if") {
+            let (l, c) = self.pos();
+            return err(l, c, "expected `:`, found `if` (write 'elif' instead of 'else if')");
+        }
+        self.block(&[])
+    }
+
     /// A block with `binds` in scope.
     fn block(&mut self, binds: &[String]) -> R<Vec<Stmt>> {
         let n = self.binds.len();
@@ -648,7 +656,7 @@ impl<'a> P<'a> {
                         let c = self.expr()?;
                         branches.push((c, self.block(&[])?));
                     } else if self.eat_kw("else") {
-                        els = Some(self.block(&[])?);
+                        els = Some(self.else_block()?);
                         break;
                     } else {
                         break;
