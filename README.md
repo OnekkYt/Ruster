@@ -203,14 +203,29 @@ programs that `use ui` dynamically link GTK 3 (`libgtk-3.so.0`), while console p
 
 | Type | Made by | Methods |
 |---|---|---|
-| `ui.Window` | `ui.window(title: str, w: int, h: int)` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `run()`, `close()`, `set_title(s: str)` |
-| `ui.TextBox` | `win.textbox()` | `text() -> str`, `set_text(s: str)` |
-| `ui.Button` | `win.button(label)` | `on_click(f: fn())`, `click()` (presses it from code) |
-| `ui.Canvas` | `win.canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r, g, b)`, `line(x1, y1, x2, y2)`, `rect(x, y, w, h)`, `fill_rect(x, y, w, h)`, `text(x, y, s: str)` |
-| — | `ui.alert(msg: str)` | a message box with OK |
+| `ui.Window` | `ui.window(title: str, w: int, h: int)` | `run()`, `close()`, `set_title(s)`, `menu(title) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))`, and everything a box makes |
+| `ui.Box` | `row()`, `column()` of a window or box | makes parts inside itself: `textbox()`, `button(label)`, `canvas()`, `label(text)`, `input()`, `checkbox(label)`, `listbox()`, `dropdown(items: list[str])`, `row()`, `column()` |
+| `ui.Label` | `label(text)` | `text()`, `set_text(s)` |
+| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()` (presses it from code), `set_text(s)`, `set_enabled(b: bool)` |
+| `ui.Input` | `input()`, one line of text | `text()`, `set_text(s)`, `on_change(f: fn())`, `on_enter(f: fn())` |
+| `ui.TextBox` | `textbox()`, many lines | `text()`, `set_text(s)` |
+| `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(b: bool)`, `on_change(f: fn())` |
+| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())` (double click or Enter) |
+| `ui.DropDown` | `dropdown(items)` | `set_items(items)`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())` |
+| `ui.Menu` | `win.menu(title)` | `item(label, f: fn())`, `separator()` |
+| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width()`, `height()`, `color(r, g, b)`, `line(x1, y1, x2, y2)`, `rect(x, y, w, h)`, `fill_rect(x, y, w, h)`, `circle(x, y, r)`, `fill_circle(x, y, r)`, `text(x, y, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))` |
+| — | `ui.alert(msg)`, `ui.ask(msg) -> bool`, `ui.open_file() -> str?`, `ui.save_file(name: str) -> str?` | a message; a Yes/No question; the file the user picked, `none` if they cancelled |
 
-- Widgets stack top to bottom in the order they are made, full width; buttons keep their height, text boxes and
-  canvases share the rest. Tab moves between the text box and the buttons.
+- A window and a `column()` stack their parts top to bottom, full width, in the order they are made; text boxes, canvases and
+  lists share the free height. A `row()` puts its parts side by side: buttons, labels and checkboxes are as wide as their
+  text, the rest shares the free width. Boxes can hold boxes. `tools/winpack/widgets_demo.rus` shows every part.
+- Changes made by code (`set_text`, `set_checked`, `select`, `set_items`) do not call the handlers. `set_items` copies the list
+  and clears a list's selection; a drop-down then shows its first item. `select(i)` out of range panics.
+- `on_key` gets the typed character (`"a"`, `"ż"`, `" "`), a name (`Left Right Up Down Home End PageUp PageDown Enter Escape
+  Backspace Delete F1`..`F12`) or `Ctrl+S`. While the user types into a text box or input, only `Escape`, `F1`..`F12` and Ctrl
+  combinations other than C, V, X, A, Z arrive. Tab moves between the parts.
+- `every(ms, f)` runs `f` again and again until the window closes; that is also how to look for messages from a thread
+  (`try_recv()`), since only the main thread may touch the window.
 - On Windows, a program that uses `ui` is a GUI program with no console, so `print` output is not visible; a panic,
   running out of memory and a `--leak-check` report also show a message box (a stack overflow only ends the
   program with exit code 101 and no box). On Linux, `use ui` programs still have stdout and stderr, so `print`,
