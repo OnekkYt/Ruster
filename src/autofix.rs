@@ -218,7 +218,7 @@ pub fn best_match(word: &str, candidates: &[&str], aliases: &[(&str, &str)]) -> 
         let letters = |s: &str| s.chars().collect::<BinaryHeap<_>>().into_sorted_vec();
         // `one`, `tree` or `value` may be a forgotten variable, so a literal must have two neighbours swapped.
         let swapped = d == 1 && letters(word) == letters(probe);
-        !foreign && !other(probe) && d <= max_dist(probe) && digits(word) == digits(probe)
+        !foreign && (probe == target || !other(probe)) && d <= max_dist(probe) && digits(word) == digits(probe)
             && (swapped || !["true", "false", "none"].contains(&target))
     };
 
@@ -429,6 +429,8 @@ mod tests {
         for w in ["splice", "substr", "subtsr"] { suggests(w, &["len", "slice"], METHOD_ALIASES, "slice"); }
         suggests("eprintln", &["print"], BUILTIN_FN_ALIASES, "print");
         for w in ["len", "input"] { suggests(w, &["lens", "inputs"], &[], &format!("{w}s")); }
+        // but a declared `sum` is just a name
+        assert_eq!(best_match("smu", &["sum"], &[]), Match::Fix("sum".into()));
         // `to_f` is known, but a str has no `to_float`
         suggests("to_f", &["split", "to_int"], METHOD_ALIASES, "to_int");
         assert_eq!(best_match("to_s", &["to_float", "to_str"], METHOD_ALIASES), Match::Fix("to_str".into()));
