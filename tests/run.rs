@@ -1685,6 +1685,7 @@ mod pe_tests {
             ("os", "os.exit(1)", &[]),
             ("fs", "fs.append(\"a\", \"b\").unwrap()", &["kernel32.dll!CloseHandle", "kernel32.dll!CreateFileW", "kernel32.dll!GetFileAttributesW"]),
             ("fs", "fs.delete(\"a\").unwrap()", &["kernel32.dll!DeleteFileW", "kernel32.dll!GetFileAttributesW"]),
+            ("fs", "fs.list(\"a\").unwrap()", &["kernel32.dll!FindClose", "kernel32.dll!FindFirstFileW", "kernel32.dll!FindNextFileW", "kernel32.dll!GetFileAttributesW", "kernel32.dll!WideCharToMultiByte"]),
         ] {
             let imports = |src: String| -> std::collections::BTreeSet<String> {
                 std::fs::write(dir.join("main.rus"), src).unwrap();
@@ -3852,4 +3853,24 @@ fn exit_codes() {
 fn use_os_is_not_a_typo() {
     let src = "use autofix\nuse os\n\nfn main():\n    print(os.args().len())\n";
     assert_eq!(project_output("useos", "main.rus", &[("main.rus", src)]).as_deref(), Ok("0\n"));
+}
+
+/// `fs.list` of an empty folder, of one that needs several system calls, and of ones that cannot be read; no folder stays open.
+#[test]
+fn list_folders() {
+    let src = "use fs\nuse os\n\nfn count(p: str) -> int:\n    match fs.list(p):\n        ok v: return v.len()\n        err e: print(e.message)\n    return -1\n\nfn main():\n    let open = count(\"/proc/self/fd\")\n    let dir = os.args()[0]\n    print(count(dir + \"/empty\"))\n    print(fs.list(dir + \"/full/\").unwrap().join(\"/\"))\n    print(count(dir + \"/full/f1\"), count(\"/proc/none\"), count(\"/proc/self/fd\") == open)\n";
+    let dir = temp_project("list_folders", &[("main.rus", src)]);
+    for d in ["empty", "full", "full/sub"] { std::fs::create_dir(dir.join(d)).unwrap(); }
+    let mut want: Vec<String> = (0..2000).map(|i| format!("f{i}")).chain([".hidden".into(), "ż".into(), "x".repeat(255)]).collect();
+    for n in &want { std::fs::write(dir.join("full").join(n), "").unwrap(); }
+    want.push("sub".into());
+    want.sort();
+    for threads in ["", "\nfn unused(t: thread):\n    t.join()\n"] {
+        std::fs::write(dir.join("main.rus"), format!("{src}{threads}")).unwrap();
+        let r = Command::new(env!("CARGO_BIN_EXE_ruster")).args(["run", "main.rus", "--leak-check", "--", "."]).current_dir(&dir).output().unwrap();
+        let out = format!("0\n{}\n./full/f1: not a directory\n/proc/none: file not found\n-1 -1 true\n", want.join("/"));
+        assert_eq!((r.status.code(), String::from_utf8_lossy(&r.stderr).as_ref()), (Some(0), ""));
+        assert!(String::from_utf8_lossy(&r.stdout) == out, "{}", String::from_utf8_lossy(&r.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

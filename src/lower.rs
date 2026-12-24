@@ -163,6 +163,7 @@ pub fn lower(prog: &Program, files: &[String], leak_check: bool, target: Target)
     crate::runtime::add_runtime(&mut m, leak_check, target, uses_ui(prog), threaded);
     crate::everyday::add_everyday_runtime(&mut m);
     crate::sys::add_sys_runtime(&mut m, prog, target, threaded);
+    crate::fs::add_fs_list(&mut m, target);
     // Keep only what the program can reach: smaller files, and only the imports it needs.
     crate::ir::retain_reachable(&mut m, "_start");
     crate::everyday::add_rodata(&mut m);

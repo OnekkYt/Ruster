@@ -1,0 +1,27 @@
+use fs
+
+# the files of this test in the current folder; other tests put theirs there too
+fn mine() -> !:
+    let found: list[str] = []
+    for n in try fs.list("."):
+        if n == "." or n == "..": print("wrong:", n)
+        if n.starts_with("ruster_list "): found.push(n)
+    print(found.len(), found.join(", "))
+
+fn show(path: str):
+    match fs.list(path):
+        ok names: print("ok", names.len() > 0)
+        err e: print(e.message)
+
+fn main():
+    let names = ["ruster_list żółw.txt", "ruster_list b", "ruster_list .a", "ruster_list Z"]
+    for n in names: fs.write(n, "x").unwrap()
+    mine().unwrap()
+    for n in names: fs.delete(n).unwrap()
+    mine().unwrap()
+    show("./")
+    show("ruster_no_such_dir")
+    show("")
+    fs.write("ruster_list_file", "x").unwrap()
+    show("ruster_list_file")
+    fs.delete("ruster_list_file").unwrap()

@@ -31,7 +31,7 @@
 - **os.exit** keeps the low 8 bits of the code on both targets (Linux has no more). No leak report: the program did not end by itself. With threads it takes `panic_lock` first, so it cannot cut off another thread's panic.
 - **os.env** ignores case on Windows, as Windows does. A name with a NUL is never set.
 - `ruster run x.rus -- a b` passes what follows `--`; `ruster build` refuses it.
-- **Dropped: `fs.list`.** It needs its own directory walk per target, a string order and a sort in IR, more than all the rest of `fs` here. Easy to add once `list[str]` can be sorted by the runtime.
+- **fs.list** (added after the everyday library, whose sort it uses): names only, sorted by bytes, without `.` and `..`. A path that is a file: `not a directory`; otherwise the errors of `fs.read`. Linux getdents64, Windows FindFirstFileW with `path\*`. Half a surrogate pair in a Windows name becomes U+FFFD.
 - Not added: `os.exit` as the end of a function with a result (`missing return` still wants a `return`), dates, `random.choice`.
 
 ## Tasks (test first, one commit each)

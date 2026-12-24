@@ -1,0 +1,6 @@
+4 ruster_list .a, ruster_list Z, ruster_list b, ruster_list żółw.txt
+0 
+ok true
+ruster_no_such_dir: file not found
+: file not found
+ruster_list_file: not a directory

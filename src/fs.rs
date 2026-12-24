@@ -1,12 +1,13 @@
 //! `fs` and `io` std modules: the checker signatures and the runtime (IR) behind them.
 //! shortcut: file contents are not UTF-8 validated, add validation if strings gain character-level operations.
+use crate::codegen::Target;
 use crate::ir::{BinOp, FnBuilder, Func, Inst::*, Module, V};
 use crate::runtime::{bin, bytes, call, cmp, data, k, load, lp, str_new};
 use crate::types::Type;
 use crate::x86::Cond;
 
 /// Every name `signature` knows, for typo suggestions.
-pub const FNS: &[&str] = &["fs.read", "fs.write", "fs.exists", "fs.append", "fs.delete", "io.read_line"];
+pub const FNS: &[&str] = &["fs.read", "fs.write", "fs.exists", "fs.append", "fs.delete", "fs.list", "io.read_line"];
 
 /// Parameter and result types of std function `name` (`fs.read`, ...), if it is one.
 pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
@@ -15,6 +16,7 @@ pub fn signature(name: &str) -> Option<(Vec<Type>, Type)> {
         "fs.read" => (vec![Type::Str], Type::Result(Box::new(Type::Str))),
         "fs.write" | "fs.append" => (vec![Type::Str, Type::Str], Type::Result(Box::new(Type::Void))),
         "fs.delete" => (vec![Type::Str], Type::Result(Box::new(Type::Void))),
+        "fs.list" => (vec![Type::Str], Type::Result(Box::new(Type::List(Box::new(Type::Str))))),
         "fs.exists" => (vec![Type::Str], Type::Bool),
         "io.read_line" => (vec![], opt(Type::Str)),
         _ => return None,
@@ -453,6 +455,85 @@ fn rt_io_read_line(threaded: bool) -> Func {
     f.finish()
 }
 
+/// rt_fs_add_name(list, name): the owned `name` moves into the list, unless it is `.` or `..`.
+fn rt_fs_add_name() -> Func {
+    let mut f = FnBuilder::new("rt_fs_add_name", 2);
+    let (list, s) = (f.param(0), f.param(1));
+    let (len, one, two, dot, two_dots) = (load(&mut f, s, 16), k(&mut f, 1), k(&mut f, 2), k(&mut f, 0x2E), k(&mut f, 0x2E2E));
+    let (first, both, mask, low) = (f.vreg(), f.vreg(), k(&mut f, 0xFFFF), k(&mut f, 0xFF));
+    f.push(Load32(both, s, 24)); // inside the block, whose size is a multiple of 16
+    f.push(Bin(BinOp::And, first, both, low));
+    f.push(Bin(BinOp::And, both, both, mask));
+    let (l1, l2) = (cmp(&mut f, Cond::E, len, one), cmp(&mut f, Cond::E, len, two));
+    let (d1, d2) = (cmp(&mut f, Cond::E, first, dot), cmp(&mut f, Cond::E, both, two_dots));
+    let (a, b) = (bin(&mut f, BinOp::And, l1, d1), bin(&mut f, BinOp::And, l2, d2));
+    let (skip, add, any) = (f.block(), f.block(), bin(&mut f, BinOp::Or, a, b));
+    f.push(Branch(any, skip, add));
+    f.switch_to(skip);
+    f.push(Call(None, "rt_dec".into(), vec![s]));
+    f.push(Ret(None));
+    f.switch_to(add);
+    f.push(Call(None, "rt_list_push".into(), vec![list, s]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_fs_list(path) -> `list[str]!`: the names in a folder, sorted.
+fn rt_fs_list() -> Func {
+    let mut f = FnBuilder::new("rt_fs_list", 1);
+    let (path, zero, one) = (f.param(0), k(&mut f, 0), k(&mut f, 1));
+    let (go, fail, not_dir, other, done, r) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.vreg());
+    let (list, len) = (call(&mut f, "rt_list_new", vec![zero, one]), load(&mut f, path, 16));
+    let p = call(&mut f, "rt_fs_cpath", vec![path]);
+    f.push(Copy(r, p));
+    let bad_path = cmp(&mut f, Cond::L, p, zero);
+    f.push(Branch(bad_path, fail, go));
+    f.switch_to(go);
+    f.push(Call(Some(r), "os_list".into(), vec![p, len, list]));
+    f.push(Call(None, "rt_mem_free".into(), vec![p]));
+    let bad = cmp(&mut f, Cond::L, r, zero);
+    f.push(Branch(bad, fail, done));
+    f.switch_to(fail);
+    f.push(Call(None, "rt_dec".into(), vec![list]));
+    let enotdir = k(&mut f, -20);
+    let is_file = cmp(&mut f, Cond::E, r, enotdir);
+    f.push(Branch(is_file, not_dir, other));
+    f.switch_to(other);
+    let e = bin(&mut f, BinOp::Sub, zero, r);
+    let failed = call(&mut f, "rt_fs_fail", vec![path, e]);
+    f.push(Ret(Some(failed)));
+    f.switch_to(not_dir);
+    let suffix = data(&mut f, "fs_msg_notdir");
+    let msg = call(&mut f, "rt_str_concat", vec![path, suffix]);
+    let (size, drop) = (k(&mut f, 24), f.vreg());
+    f.push(AddrFunc(drop, "rt_error_drop".into()));
+    let err = call(&mut f, "rt_alloc", vec![size, drop]);
+    f.push(Store(err, 16, msg));
+    let failed = result(&mut f, 1, err);
+    f.push(Ret(Some(failed)));
+    f.switch_to(done);
+    let before = f.vreg();
+    f.push(AddrFunc(before, "rt_before_str".into()));
+    f.push(Call(None, "rt_list_sort".into(), vec![list, before, zero]));
+    let r = result(&mut f, 0, list);
+    f.push(Ret(Some(r)));
+    f.finish()
+}
+
+/// Added by `lower` like everyday.rs, whose sort it uses; its text comes from `everyday::add_rodata`.
+pub fn add_fs_list(m: &mut Module, target: Target) {
+    m.funcs.extend([rt_fs_list(), rt_fs_add_name()]);
+    match target {
+        Target::Linux => crate::os_linux::add_os_list(m),
+        Target::Windows => crate::os_windows::add_os_list(m),
+    }
+}
+
+/// An immortal str object, like a string literal.
+pub(crate) fn str_object(t: &str) -> Vec<u8> {
+    [(-1i64).to_le_bytes(), [0; 8]].concat().into_iter().chain(lp(t.as_bytes())).collect()
+}
+
 pub fn add_fs_runtime(m: &mut Module, threaded: bool) {
     m.funcs.extend([rt_fs_cpath(), rt_fs_fail(), rt_fs_read(), rt_fs_write("rt_fs_write", "os_open_write"), rt_fs_exists(), rt_io_append(), rt_io_read_line(threaded)]);
     m.funcs.extend([rt_fs_write("rt_fs_append", "os_open_append"), rt_fs_delete()]);
@@ -464,8 +545,7 @@ pub fn add_fs_runtime(m: &mut Module, threaded: bool) {
         ("fs_msg_long", ": path too long"),
         ("fs_msg_err", ": error "),
     ] {
-        // an immortal str object, like a string literal
-        m.rodata.push((n.into(), [(-1i64).to_le_bytes(), [0; 8]].concat().into_iter().chain(lp(t.as_bytes())).collect()));
+        m.rodata.push((n.into(), str_object(t)));
     }
     for (n, sz) in [("io_buf", IO_BUF), ("io_pos", 8), ("io_end", 8), ("io_acc", 8), ("io_cap", 8), ("io_len", 8)] {
         m.data.push((n.into(), sz as u64));
