@@ -10,6 +10,7 @@
 //! handler closures (owned, 0 for none): click/change/select/draw, enter/open/canvas click, drag; and what the layout
 //! needs (see `ui_layout`). A canvas also has DC, the device context while on_draw runs (else 0), its PEN and BRUSH
 //! (both made by the paint or color(), deleted when replaced and when the paint ends), and COLOR, its COLORREF.
+//! A timer object only has TIMER_ID.
 //! PARENT does not own the parent and is only used while the window is open, so window and widgets can outlive each
 //! other. The window -> widget -> closure -> window cycle is broken on WM_NCDESTROY, which releases every closure. The
 //! HWND of the window or a control leads back to its object through GWLP_USERDATA, and `ui_window` holds the current
@@ -78,7 +79,8 @@ const COLOR: i32 = 176;
 const POINT: i32 = 184; // the last mouse position it was told
 const SEL: i32 = 152; // list box and drop-down: the selection the program knows
 const QUIET: i32 = 152; // edits: 1 while set_text runs
-const WIDGET_SIZE: i64 = 240;
+const OWN_W: i32 = 240; // set_width in pixels, 0: none; its width in a row then
+const WIDGET_SIZE: i64 = 248;
 /// --leak-check: this many paints in a row that leave GDI objects behind are a leak (see `ui_canvas_proc`).
 const GDI_GROWN: i64 = 40;
 const NO_SELECTION: i64 = 0xffff_ffff;
@@ -94,6 +96,7 @@ const CHECKBOX: i64 = 8;
 const LISTBOX: i64 = 9;
 const DROPDOWN: i64 = 10;
 const MENU: i64 = 11;
+const TIMER_ID: i32 = 16;
 /// Ids of menu items and timers; controls have ids from here on too, but nothing uses those.
 const FIRST_ID: i64 = 100;
 // Win32 struct layouts, checked against the C declarations in the tests

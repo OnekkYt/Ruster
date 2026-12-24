@@ -31,6 +31,8 @@ const SWP_NOSIZE_NOMOVE: i64 = 0x3;
 const SWP_NOZORDER: i64 = 0x4;
 const SWP_NOACTIVATE: i64 = 0x10;
 const SWP_NOCOPYBITS: i64 = 0x100;
+/// More than any screen; its pixels, also added up, stay ints.
+const MAX_UNITS: i64 = 100_000;
 /// What a posted WM_APP says about the control in its lparam.
 const CHANGED: i64 = 1;
 const OPENED: i64 = 2;
@@ -87,6 +89,13 @@ fn pick(f: &mut FnBuilder, c: V, a: V, b: V) -> V {
 pub(super) fn is(f: &mut FnBuilder, c: Cond, v: V, n: i64) -> V {
     let n = k(f, n);
     cmp(f, c, v, n)
+}
+
+/// v clamped to lo..=hi
+fn clamp(f: &mut FnBuilder, v: V, lo: i64, hi: i64) -> V {
+    let (low, high, lo, hi) = (is(f, Cond::L, v, lo), is(f, Cond::G, v, hi), k(f, lo), k(f, hi));
+    let v = pick(f, low, lo, v);
+    pick(f, high, hi, v)
 }
 
 fn add_field(f: &mut FnBuilder, obj: V, off: i32, v: V) {
@@ -269,6 +278,12 @@ fn begin_box(f: &mut FnBuilder, b: V, margin: V) {
     }
 }
 
+/// (shares the width of a row, the width it needs in one) of widget w; set_width comes first.
+fn width_in_row(f: &mut FnBuilder, w: V) -> (V, V) {
+    let (own, flex, nat, zero) = (load(f, w, OWN_W), load(f, w, FLEX_W), load(f, w, NAT_W), k(f, 0));
+    (pick(f, own, zero, flex), pick(f, own, own, nat))
+}
+
 /// ui_layout(): places every widget of the (open) window. Two passes over the depth-first list instead of a recursion:
 /// backwards, each widget adds what it needs to its box; forwards, each takes its place from its box.
 /// Column: full width, one below the other; row: side by side. MARGIN between widgets and around the whole. What is
@@ -332,8 +347,8 @@ pub(super) fn ui_layout() -> Func {
         });
         let shown = load(f, w, SHOWN);
         when(f, shown, |f| {
-            let (p, flex_w, flex_h) = (load(f, w, PARENT), load(f, w, FLEX_W), load(f, w, FLEX_H));
-            let (nat_w, nat_h) = (load(f, w, NAT_W), load(f, w, NAT_H));
+            let (p, (flex_w, nat_w)) = (load(f, w, PARENT), width_in_row(f, w));
+            let (flex_h, nat_h) = (load(f, w, FLEX_H), load(f, w, NAT_H));
             let (width, height) = (pick(f, flex_w, zero, nat_w), pick(f, flex_h, zero, nat_h));
             for (off, v) in [(COUNT, one), (FLEX_WS, flex_w), (FLEX_HS, flex_h), (FIX_W, width), (FIX_H, height)] {
                 add_field(f, p, off, v);
@@ -362,7 +377,7 @@ pub(super) fn ui_layout() -> Func {
         let shown = load(f, w, SHOWN);
         when(f, shown, |f| {
             let (p, kind) = (load(f, w, PARENT), load(f, w, KIND));
-            let (flex_w, flex_h, nat_w, nat_h) = (load(f, w, FLEX_W), load(f, w, FLEX_H), load(f, w, NAT_W), load(f, w, NAT_H));
+            let ((flex_w, nat_w), flex_h, nat_h) = (width_in_row(f, w), load(f, w, FLEX_H), load(f, w, NAT_H));
             let (px, py, pw, ph) = (load(f, p, X), load(f, p, Y), load(f, p, W), load(f, p, H));
             let pkind = load(f, p, KIND);
             let row = is(f, Cond::E, pkind, ROW);
@@ -397,8 +412,11 @@ pub(super) fn ui_layout() -> Func {
             let (x, y) = (pick(f, row, at, px), pick(f, row, in_row, at));
             let (width, height) = (pick(f, row, len, pw), pick(f, row, own, len));
             let canvas = is(f, Cond::E, kind, CANVAS);
-            when(f, canvas, |f| for v in [width, height] { // whole canvas units, so that width() and height() are exact
-                let units = call(f, "ui_scale", vec![v, c96, dpi]);
+            when(f, canvas, |f| for v in [width, height] { // the most whole canvas units in v, so that width() and height() are exact
+                let above = bin(f, BinOp::Add, v, one);
+                let above = bin(f, BinOp::Mul, above, c96);
+                let (below, units) = (bin(f, BinOp::Sub, above, one), f.vreg());
+                f.push(Div(units, below, dpi)); // the last one with units * dpi / 96 < v + 1
                 f.push(Call(Some(v), "ui_scale".into(), vec![units, dpi, c96]));
             });
             let changed = f.vreg();
@@ -481,6 +499,20 @@ fn rt_ui_box(name: &str, kind: i64) -> Func {
     let (kind, zero) = (k(&mut f, kind), k(&mut f, 0));
     let b = call(&mut f, "ui_add", vec![parent, kind, zero]);
     f.push(Ret(Some(b)));
+    f.finish()
+}
+
+/// rt_ui_set_width(w, units, loc): 0 goes back to the normal rule, less than 0 counts as 1.
+fn rt_ui_set_width() -> Func {
+    let mut f = FnBuilder::new("rt_ui_set_width", 3);
+    let (w, units, loc) = (f.param(0), f.param(1), f.param(2));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let clamped = clamp(&mut f, units, 1, MAX_UNITS);
+    let units = pick(&mut f, units, clamped, units);
+    let width = call(&mut f, "ui_px", vec![units]); // at least 1: a scale is at least 96 DPI
+    f.push(Store(w, OWN_W, width));
+    f.push(Call(None, "ui_layout".into(), vec![]));
+    f.push(Ret(None));
     f.finish()
 }
 
@@ -858,6 +890,9 @@ fn new_call(f: &mut FnBuilder, cb: V) -> V {
     bin(f, BinOp::Add, n, first)
 }
 
+/// A stopped timer: an immortal object, so the list can release it like a handler.
+const STOPPED: &str = "opt_none";
+
 /// ui_call(id): runs the handler of a menu item or timer. While it runs it is out of the list, so a timer whose handler
 /// shows a message box is not called again until that returns. The list is held: closing the window releases it.
 pub(super) fn ui_call() -> Func {
@@ -869,31 +904,87 @@ pub(super) fn ui_call() -> Func {
     ret_when(&mut f, none, None);
     let a = elem_at(&mut f, calls, i);
     let cb = load(&mut f, a, 0);
-    let running = is(&mut f, Cond::E, cb, 0);
+    let (running, stopped) = (is(&mut f, Cond::E, cb, 0), data(&mut f, STOPPED));
     ret_when(&mut f, running, None);
+    let late = cmp(&mut f, Cond::E, cb, stopped); // its last WM_TIMER was on the way already
+    ret_when(&mut f, late, None);
     f.push(Store(a, 0, zero));
     f.push(Call(None, "rt_inc".into(), vec![calls]));
     let code = load(&mut f, cb, 16);
     f.push(CallInd(None, code, vec![cb]));
     let a = elem_at(&mut f, calls, i); // the handler may have made the list longer
-    f.push(Store(a, 0, cb));
+    let stopped = load(&mut f, a, 0); // or have stopped its timer
+    let back = is(&mut f, Cond::E, stopped, 0);
+    when(&mut f, back, |f| f.push(Store(a, 0, cb)));
+    when(&mut f, stopped, |f| f.push(Call(None, "rt_dec".into(), vec![cb])));
     f.push(Call(None, "rt_dec".into(), vec![calls]));
     f.push(Ret(None));
     f.finish()
 }
 
-/// rt_ui_every(win, ms, f, loc). Windows itself rounds up to about 10 ms and never queues more than one WM_TIMER.
+/// (Re)starts timer `id` of window hwnd. Windows itself rounds up to about 10 ms and never queues
+/// more than one WM_TIMER.
+fn set_timer(f: &mut FnBuilder, hwnd: V, id: V, ms: V) {
+    let (max, zero) = (k(f, 0x7fff_ffff), k(f, 0)); // USER_TIMER_MAXIMUM
+    let long = cmp(f, Cond::G, ms, max);
+    let ms = pick(f, long, max, ms);
+    f.push(CallImport(None, USER32, "SetTimer", vec![hwnd, id, ms, zero]));
+}
+
+/// rt_ui_every(win, ms, f, loc) -> timer
 fn rt_ui_every() -> Func {
     let mut f = FnBuilder::new("rt_ui_every", 4);
     let (win, ms, cb, loc) = (f.param(0), f.param(1), f.param(2), f.param(3));
     f.push(Call(None, "ui_check_open".into(), vec![win, loc]));
     let short = is(&mut f, Cond::L, ms, 1);
     panic_if(&mut f, short, "msg_ui_timer", loc);
-    let (max, zero, hwnd) = (k(&mut f, 0x7fff_ffff), k(&mut f, 0), load(&mut f, win, HWND)); // USER_TIMER_MAXIMUM
-    let long = cmp(&mut f, Cond::G, ms, max);
-    let ms = pick(&mut f, long, max, ms);
-    let id = new_call(&mut f, cb);
-    f.push(CallImport(None, USER32, "SetTimer", vec![hwnd, id, ms, zero]));
+    let (hwnd, id) = (load(&mut f, win, HWND), new_call(&mut f, cb));
+    set_timer(&mut f, hwnd, id, ms);
+    let (size, zero) = (k(&mut f, 24), k(&mut f, 0));
+    let t = call(&mut f, "rt_alloc", vec![size, zero]);
+    f.push(Store(t, TIMER_ID, id));
+    f.push(Ret(Some(t)));
+    f.finish()
+}
+
+/// (window, address of the timer's handler in CALLS); returns from the function when the window is closed or gone.
+fn timer_place(f: &mut FnBuilder, t: V) -> (V, V) {
+    let win = window(f);
+    let gone = is(f, Cond::E, win, 0);
+    ret_when(f, gone, None);
+    let closed = load(f, win, CLOSED);
+    ret_when(f, closed, None);
+    let (calls, id, first) = (load(f, win, CALLS), load(f, t, TIMER_ID), k(f, FIRST_ID));
+    let i = bin(f, BinOp::Sub, id, first);
+    (win, elem_at(f, calls, i))
+}
+
+/// rt_ui_timer_stop(t, loc): its handler is released now, or by ui_call when it is the one that runs.
+fn rt_ui_timer_stop() -> Func {
+    let mut f = FnBuilder::new("rt_ui_timer_stop", 2);
+    let t = f.param(0);
+    let (win, a) = timer_place(&mut f, t);
+    let (hwnd, id) = (load(&mut f, win, HWND), load(&mut f, t, TIMER_ID));
+    let (cb, stopped) = (load(&mut f, a, 0), data(&mut f, STOPPED));
+    f.push(CallImport(None, USER32, "KillTimer", vec![hwnd, id]));
+    f.push(Store(a, 0, stopped));
+    f.push(Call(None, "rt_dec".into(), vec![cb]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_timer_set_ms(t, ms, loc)
+fn rt_ui_timer_set_ms() -> Func {
+    let mut f = FnBuilder::new("rt_ui_timer_set_ms", 3);
+    let (t, ms, loc) = (f.param(0), f.param(1), f.param(2));
+    let (win, a) = timer_place(&mut f, t);
+    let short = is(&mut f, Cond::L, ms, 1);
+    panic_if(&mut f, short, "msg_ui_timer", loc);
+    let (cb, stopped) = (load(&mut f, a, 0), data(&mut f, STOPPED));
+    let over = cmp(&mut f, Cond::E, cb, stopped);
+    ret_when(&mut f, over, None);
+    let (hwnd, id) = (load(&mut f, win, HWND), load(&mut f, t, TIMER_ID));
+    set_timer(&mut f, hwnd, id, ms); // the same id: replaces the running one
     f.push(Ret(None));
     f.finish()
 }
@@ -1403,7 +1494,7 @@ pub(super) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_set_items("rt_ui_list_set_items", LB, false), rt_ui_set_items("rt_ui_drop_set_items", CB, true),
         rt_ui_selected("rt_ui_list_selected"), rt_ui_selected("rt_ui_drop_selected"),
         rt_ui_select("rt_ui_list_select", LB), rt_ui_select("rt_ui_drop_select", CB),
-        rt_ui_every(), rt_ui_menu(), rt_ui_menu_item(), rt_ui_menu_separator(),
+        rt_ui_set_width(), rt_ui_every(), rt_ui_timer_stop(), rt_ui_timer_set_ms(), rt_ui_menu(), rt_ui_menu_item(), rt_ui_menu_separator(),
         rt_ui_message("rt_ui_alert", 0, false, threaded), rt_ui_message("rt_ui_ask", 4, true, threaded), // MB_OK, MB_YESNO
         rt_ui_file("rt_ui_open_file", false, threaded), rt_ui_file("rt_ui_save_file", true, threaded),
         rt_ui_circle("rt_ui_circle", false), rt_ui_circle("rt_ui_fill_circle", true)]);
