@@ -1154,6 +1154,10 @@ impl<'a> C<'a> {
                     ret
                 } else {
                     let Some((ps, ret)) = self.fns.get(name.as_str()) else {
+                        // `m.Point()`: the parser cannot tell it from a call
+                        if let Some(i) = self.prog.structs.iter().position(|s| args.is_empty() && &s.name == name) {
+                            self.named_fields(&self.structs[i], &[], &format!("struct '{}'", name), l, c)?;
+                        }
                         let mut pool = self.fn_pool(name, |_| true);
                         if name.contains('.') {
                             pool.extend(self.declared(name, crate::fs::FNS.iter().chain(crate::ui::FNS).copied()));

@@ -951,7 +951,6 @@ impl<'a> P<'a> {
                 }
                 self.i += 1;
                 let name = self.qualified(name)?;
-                let upper = name.rsplit('.').next().unwrap().starts_with(|c: char| c.is_ascii_uppercase());
                 if self.enums.contains(&name) && self.is_op(".") && matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Ident(_))) {
                     self.i += 1;
                     let variant = self.ident()?;
@@ -972,7 +971,15 @@ impl<'a> P<'a> {
                 }
                 let named = matches!(self.peek(), Tok::Ident(_))
                     && matches!(self.t.get(self.i + 1).map(|t| &t.tok), Some(Tok::Op(":")));
-                if upper && (named || self.is_op(")")) {
+                let upper = name.rsplit('.').next().unwrap().starts_with(|c: char| c.is_ascii_uppercase());
+                let own = |kw| declared(self.t, &[kw]).contains(&name);
+                // Every struct has a field, so `Foo()` never is a valid literal; `func(x: int)` may be a typo of `fn`.
+                let lit = if named {
+                    upper || name.contains('.') || own("struct")
+                } else {
+                    upper && self.is_op(")") && !name.contains('.') && !self.binds.contains(&name) && !own("fn")
+                };
+                if lit {
                     let mut fields = vec![];
                     while !self.is_op(")") {
                         let f = self.ident()?;

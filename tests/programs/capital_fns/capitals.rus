@@ -1,0 +1,8 @@
+struct spot:
+    x: int
+
+fn Make() -> spot:
+    return Again()
+
+fn Again() -> spot:
+    return spot(x: 9)
