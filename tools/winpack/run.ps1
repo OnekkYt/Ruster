@@ -50,7 +50,7 @@ function Head([string]$name, [string]$text) {
 }
 
 # Where two outputs start to differ, with the next lines of both.
-function Diff([string]$name, [string]$want, [string]$got) {
+function Compare-Output([string]$name, [string]$want, [string]$got) {
     $w = $want.Split("`n")
     $g = $got.Split("`n")
     $n = [Math]::Min($w.Length, $g.Length)
@@ -174,8 +174,8 @@ function Check($r, [int]$code, $out, $err, [string[]]$panic = @()) {
     $bad = $r.Problems
     if ($r.Hung) { $bad += $r.Hung }
     elseif ($r.Code -ne $code) { $bad += "exit code $(Explain $r.Code), expected $(Explain $code)" }
-    if ($null -ne $out -and -not [string]::Equals($out, $r.Out, [StringComparison]::Ordinal)) { $bad += Diff 'stdout' $out $r.Out }
-    if ($null -ne $err -and -not [string]::Equals($err, $r.Err, [StringComparison]::Ordinal)) { $bad += Diff 'stderr' $err $r.Err }
+    if ($null -ne $out -and -not [string]::Equals($out, $r.Out, [StringComparison]::Ordinal)) { $bad += Compare-Output 'stdout' $out $r.Out }
+    if ($null -ne $err -and -not [string]::Equals($err, $r.Err, [StringComparison]::Ordinal)) { $bad += Compare-Output 'stderr' $err $r.Err }
     if ($panic.Length -gt 0 -and -not (IsPanic $r.Err $panic)) { $bad += "stderr is not one line `"panic... $($panic -join ' or ')`"" }
     if ($bad.Length -eq 0) { return }
     foreach ($b in $r.Boxes) { $bad += "message box: $(Show $b)" }
@@ -338,7 +338,7 @@ function Test-big-output-to-file {
     [IO.File]::Delete($file)
     Check (Shell '..\tests\big_output.exe > big.txt') 0 '' ''
     $got = ReadBytes $file
-    if (-not [string]::Equals($got, (& $big), [StringComparison]::Ordinal)) { Fail (Diff 'the file' (& $big) $got) }
+    if (-not [string]::Equals($got, (& $big), [StringComparison]::Ordinal)) { Fail (Compare-Output 'the file' (& $big) $got) }
 }
 function Test-big-output-to-program { Check (Shell '..\tests\big_output.exe | ..\tests\count_input.exe') 0 (Counted) '' }
 function Test-big-input-from-file {

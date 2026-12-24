@@ -11,7 +11,13 @@ tmp=$(mktemp -d)
 export TMPDIR=$tmp # `ruster run` leaves its program there when it is stopped
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "SELFTEST FAILED: $*" >&2; exit 1; }
-run() { timeout 600 xvfb-run -a "$pwsh" -NoProfile -File "$1/files/run.ps1" -Limit "$2" > "$tmp/console.txt" 2>&1 || true; }
+# With the aliases that only Windows has: an alias wins over a function of the same name.
+run() {
+  PACK=$1 LIMIT=$2 timeout 600 xvfb-run -a "$pwsh" -NoProfile -Command '
+    foreach ($a in "diff", "compare", "sort", "start", "sleep", "cat", "cp", "ls", "man", "mount", "mv", "ps", "rm", "rmdir", "tee", "write") {
+      Set-Alias $a Compare-Object -Scope Global -Force }
+    & "$env:PACK/files/run.ps1" -Limit $env:LIMIT' > "$tmp/console.txt" 2>&1 || true
+}
 
 "$pwsh" -NoProfile -Command "Add-Type -TypeDefinition ([IO.File]::ReadAllText('$here/boxes.cs')) -CompilerOptions '-langversion:5'; [RusterTests.Boxes].FullName" | grep Boxes > /dev/null
 
