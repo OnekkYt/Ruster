@@ -1,0 +1,170 @@
+# Notes: a list of notes on the left, the text of the open one on the right.
+# Every note is a text file: note-1.txt, note-2.txt, ... The first line of a note is its title.
+use fs
+use ui
+
+struct Note:
+    number: int
+    text: str                            # what is in the file; the text box may already hold something newer
+
+struct App:
+    search: ui.Input
+    list: ui.ListBox
+    box: ui.TextBox
+    status: ui.Label
+    notes: list[Note]                    # all notes, the newest first
+    shown: list[Note]                    # the notes in the list box: those that match the search
+    open: Note                           # the note in the text box
+    typed: str                           # a copy of the text box, see the end of main
+
+# Notes go into the folder "notes" if there is one. Programs cannot make folders, so without it
+# they go into the folder you started the program from.
+fn folder() -> str:
+    if fs.exists("notes"): return "notes"
+    return "."
+
+fn file_of(note: Note) -> str:
+    return folder() + "/note-" + note.number.to_str() + ".txt"
+
+fn title(note: Note) -> str:
+    for line in note.text.split("\n"):
+        if line.trim() != "": return line.trim()
+    return "(empty note)"
+
+# "note-12.txt" -> 12, and none for every other file.
+fn number_of(file: str) -> int?:
+    if not file.starts_with("note-") or not file.ends_with(".txt"): return none
+    return file.replace("note-", "").replace(".txt", "").to_int()
+
+fn load() -> list[Note]!:
+    let notes: list[Note] = []
+    for file in try fs.list(folder()):
+        if let number = number_of(file):
+            let text = try fs.read(folder() + "/" + file)
+            notes.push(Note(number: number, text: text.replace("\r\n", "\n")))
+    notes.sort_by(fn(a: Note, b: Note) -> bool: return a.number > b.number)
+    return notes
+
+# Puts a new, empty note at the top. It gets a file when it is saved.
+fn add_note(notes: list[Note]) -> Note:
+    var number = 1
+    if notes.len() > 0: number = notes[0].number + 1
+    let note = Note(number: number, text: "")
+    notes.insert(0, note)
+    return note
+
+# Fills the list box with the notes that contain the searched text.
+fn show_list(app: App):
+    let wanted = app.search.text().trim().lower()
+    let titles: list[str] = []
+    app.shown = []
+    for note in app.notes:
+        if note.text.lower().contains(wanted):
+            app.shown.push(note)
+            titles.push(title(note))
+    app.list.set_items(titles)
+    for i in 0..app.shown.len():
+        if app.shown[i].number == app.open.number: app.list.select(i)
+    app.status.set_text(app.shown.len().to_str() + " of " + app.notes.len().to_str() + " notes")
+
+fn show_note(app: App, note: Note):
+    app.open = note
+    app.typed = note.text
+    app.box.set_text(note.text)
+    show_list(app)
+
+# Writes a text to the file of the open note. Says whether that worked.
+fn save(note: Note, text: str) -> bool:
+    match fs.write(file_of(note), text):
+        ok:
+            note.text = text
+            return true
+        err e:
+            ui.alert("Could not save the note.\n" + e.message)
+            return false
+
+fn save_open(app: App):
+    if save(app.open, app.box.text()):
+        show_list(app)
+        app.status.set_text("Saved as " + file_of(app.open))
+
+# Call this before another note is opened. If it returns false, stay where you are.
+fn may_leave(app: App) -> bool:
+    let text = app.box.text()
+    if text == app.open.text: return true
+    if ui.ask("Save the changes in \"" + title(app.open) + "\"?"): return save(app.open, text)
+    return ui.ask("Really throw the changes away?")
+
+fn new_note(app: App):
+    if app.open.text == "" and app.box.text() == "": return          # there is an empty note already
+    if may_leave(app):
+        app.search.set_text("")
+        show_note(app, add_note(app.notes))
+
+fn delete_note(app: App):
+    if not ui.ask("Delete \"" + title(app.open) + "\"?"): return
+    let file = file_of(app.open)
+    if fs.exists(file):
+        match fs.delete(file):
+            ok: app.status.set_text("")
+            err e:
+                ui.alert("Could not delete the note.\n" + e.message)
+                return
+    for i in 0..app.notes.len():
+        if app.notes[i].number == app.open.number:
+            app.notes.remove(i)
+            break
+    if app.notes.len() == 0: add_note(app.notes)
+    show_note(app, app.notes[0])
+
+fn open_selected(app: App):
+    if let row = app.list.selected():
+        let note = app.shown[row]
+        if note.number == app.open.number: return
+        if may_leave(app): show_note(app, note)
+        else: show_list(app)                                         # selects the old note again
+
+fn main():
+    var notes: list[Note] = []
+    match load():
+        ok found: notes = found
+        err e:
+            ui.alert("Could not read the notes.\n" + e.message)
+            return
+    if notes.len() == 0: add_note(notes)
+
+    let win = ui.window("Notes", 720, 480)
+    let file = win.menu("File")
+    let top = win.row()
+    top.label("Search")
+    let search = top.input()
+    let new_button = top.button("New")
+    let save_button = top.button("Save")
+    let delete_button = top.button("Delete")
+    let middle = win.row()
+    let list = middle.listbox()
+    let box = middle.textbox()
+    let status = win.label("")
+
+    let app = App(search: search, list: list, box: box, status: status, notes: notes, shown: [], open: notes[0], typed: "")
+    show_note(app, notes[0])
+
+    search.on_change(fn(): show_list(app))
+    list.on_select(fn(): open_selected(app))
+    new_button.on_click(fn(): new_note(app))
+    save_button.on_click(fn(): save_open(app))
+    delete_button.on_click(fn(): delete_note(app))
+    file.item("New (Ctrl+N)", fn(): new_note(app))
+    file.item("Save (Ctrl+S)", fn(): save_open(app))
+    file.separator()
+    file.item("Quit", fn(): win.close())
+    win.on_key(fn(key: str):
+        if key == "Ctrl+S": save_open(app)
+        if key == "Ctrl+N": new_note(app)
+    )
+    # When run() returns the window is gone, and the text box with it. So keep a copy of its text.
+    win.every(100, fn(): app.typed = app.box.text())
+    win.run()
+
+    if app.typed != app.open.text:
+        if ui.ask("Save the changes in \"" + title(app.open) + "\"?"): save(app.open, app.typed)

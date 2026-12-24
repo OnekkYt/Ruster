@@ -1,0 +1,116 @@
+# To do: tasks with a check mark. Every change is saved at once in the file todo.txt.
+use fs
+use ui
+
+struct Task:
+    text: str
+    done: bool
+
+struct App:
+    list: ui.ListBox
+    filter: ui.DropDown
+    status: ui.Label
+    tasks: list[Task]
+    shown: list[int]                     # shown[row] is the place in `tasks` of a row of the list box
+
+fn file_name() -> str: return "todo.txt"
+
+# One line of the file, and also one row of the list box: "[x] Buy milk" or "[ ] Buy milk".
+fn to_line(task: Task) -> str:
+    if task.done: return "[x] " + task.text
+    return "[ ] " + task.text
+
+fn load() -> list[Task]!:
+    let tasks: list[Task] = []
+    if not fs.exists(file_name()): return tasks
+    let text = try fs.read(file_name())
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line.starts_with("[x] "): tasks.push(Task(text: line.slice(4, line.len()), done: true))
+        elif line.starts_with("[ ] "): tasks.push(Task(text: line.slice(4, line.len()), done: false))
+        elif line.trim() != "": tasks.push(Task(text: line.trim(), done: false))
+    return tasks
+
+fn save(app: App):
+    let lines: list[str] = []
+    for task in app.tasks: lines.push(to_line(task) + "\n")
+    match fs.write(file_name(), lines.join("")):
+        ok: return
+        err e: ui.alert("Could not save the tasks.\n" + e.message)
+
+# The filter: 0 shows all tasks, 1 those to do, 2 those that are done.
+fn is_shown(task: Task, filter: int) -> bool:
+    match filter:
+        1: return not task.done
+        2: return task.done
+        _: return true
+
+fn show(app: App):
+    let filter = app.filter.selected().unwrap()                      # a drop-down always has a selected item
+    let rows: list[str] = []
+    var left = 0
+    app.shown = []
+    for i in 0..app.tasks.len():
+        let task = app.tasks[i]
+        if not task.done: left += 1
+        if is_shown(task, filter):
+            rows.push(to_line(task))
+            app.shown.push(i)
+    app.list.set_items(rows)
+    if app.tasks.len() == 0: app.status.set_text("Nothing here yet: type a task and press Enter")
+    else: app.status.set_text(left.to_str() + " to do, " + (app.tasks.len() - left).to_str() + " done")
+
+# Shows the list again after a change, with the same row selected, and saves it.
+fn changed(app: App, row: int):
+    show(app)
+    if app.shown.len() > 0: app.list.select(min(row, app.shown.len() - 1))
+    save(app)
+
+fn toggle(app: App):
+    if let row = app.list.selected():
+        let task = app.tasks[app.shown[row]]
+        task.done = not task.done
+        changed(app, row)
+
+fn delete(app: App):
+    if let row = app.list.selected():
+        app.tasks.remove(app.shown[row])
+        changed(app, row)
+
+fn main():
+    var tasks: list[Task] = []
+    match load():
+        ok found: tasks = found
+        err e:
+            ui.alert("Could not read the tasks.\n" + e.message)      # do not go on: saving would replace the file
+            return
+
+    let win = ui.window("To do", 460, 480)
+    let top = win.row()
+    let input = top.input()
+    let add_button = top.button("Add")
+    let list = win.listbox()
+    let bottom = win.row()
+    let done_button = bottom.button("Done / not done")
+    let delete_button = bottom.button("Delete")
+    let filter = bottom.dropdown(["All tasks", "Only to do", "Only done"])
+    let status = win.label("")
+    let app = App(list: list, filter: filter, status: status, tasks: tasks, shown: [])
+    show(app)
+
+    let add = fn():
+        let text = input.text().trim()
+        if text == "": return
+        app.tasks.push(Task(text: text, done: false))
+        input.set_text("")
+        if filter.selected().unwrap() == 2: filter.select(0)                  # the new task is not done: make it visible
+        changed(app, app.tasks.len())
+    input.on_enter(add)
+    add_button.on_click(add)
+    list.on_open(fn(): toggle(app))      # a double click
+    done_button.on_click(fn(): toggle(app))
+    delete_button.on_click(fn(): delete(app))
+    filter.on_select(fn(): show(app))
+    win.on_key(fn(key: str):
+        if key == "Delete": delete(app)
+    )
+    win.run()

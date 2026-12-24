@@ -1,0 +1,49 @@
+# Download simulator: three pretended downloads at the same time. Each one runs on its own thread and
+# reports through a channel; the main thread is the only one that prints.
+use random
+use time
+
+struct Progress:
+    file: int                            # a place in the list `files`
+    percent: int
+
+fn download(file: int, news: channel[Progress]):
+    var percent = 0
+    while percent < 100:
+        time.sleep(random.int(50, 300))  # a real program would fetch a part of the file here
+        percent = min(100, percent + random.int(5, 20))
+        news.send(Progress(file: file, percent: percent))
+
+# 40 -> "[####......]"
+fn bar(percent: int) -> str:
+    var text = "["
+    for i in 0..10:
+        if i < percent / 10: text += "#"
+        else: text += "."
+    return text + "]"
+
+fn main():
+    let files = ["photo.jpg", "music.mp3", "film.mp4"]
+    let news: channel[Progress] = channel()
+    let percents: list[int] = []
+    let workers: list[thread] = []
+    let start = time.ticks()
+    for i in 0..files.len():
+        percents.push(0)
+        workers.push(spawn(fn(): download(i, news)))
+
+    # recv waits for the next report. The work is done when every file is at 100 percent.
+    var finished = 0
+    while finished < files.len():
+        let p = news.recv().unwrap()     # there is always news: nobody closes the channel before the end
+        percents[p.file] = p.percent
+        let parts: list[str] = []
+        for i in 0..files.len(): parts.push(files[i] + " " + bar(percents[i]))
+        var line = parts.join("   ")
+        if p.percent == 100:
+            finished += 1
+            line += "   " + files[p.file] + " is ready"
+        print(line)
+    for w in workers: w.join()
+    news.close()
+    print("All", files.len(), "files in", (time.ticks() - start) / 1000, "seconds")

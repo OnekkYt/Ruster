@@ -1,0 +1,58 @@
+# Word count: counts the lines, words and characters of a text file and shows its most frequent words.
+# Run it with the name of a file:  ruster run word_count.rus -- some-file.txt
+use fs
+use os
+
+struct Count:
+    word: str
+    times: int
+
+# The words of a text in small letters, without the punctuation around them.
+fn words(text: str) -> list[str]:
+    var clean = text.lower()
+    for mark in ["\n", "\t", ".", ",", ";", ":", "!", "?", "\"", "(", ")", "[", "]", "#", "`", "*", "|", "="]:
+        clean = clean.replace(mark, " ")
+    let found: list[str] = []
+    for word in clean.split(" "):
+        if word != "" and word != "-": found.push(word)
+    return found
+
+# How often every word is there, the most frequent first.
+fn count(all: list[str]) -> list[Count]:
+    let times: map[str, int] = {}
+    for word in all:
+        if word in times: times[word] += 1
+        else: times[word] = 1
+    let counts: list[Count] = []
+    for word in times: counts.push(Count(word: word, times: times[word]))
+    counts.sort_by(fn(a: Count, b: Count) -> bool:
+        if a.times != b.times: return a.times > b.times
+        return a.word < b.word
+    )
+    return counts
+
+fn report(path: str) -> !:
+    let text = (try fs.read(path)).replace("\r\n", "\n")
+    var characters = 0
+    for c in text: characters += 1
+    var lines = text.split("\n").len()
+    if text == "" or text.ends_with("\n"): lines -= 1                # nothing stands after the last line end
+    let all = words(text)
+    print("Lines:     ", lines)
+    print("Words:     ", all.len())
+    print("Characters:", characters)
+    let counts = count(all)
+    for i in 0..min(10, counts.len()):
+        print(counts[i].times, counts[i].word)
+
+fn main():
+    let args = os.args()
+    if args.len() != 1:
+        print("Which file? Give its name:  ruster run word_count.rus -- some-file.txt")
+        os.exit(1)
+        return
+    match report(args[0]):
+        ok: return
+        err e:
+            print("That did not work:", e.message)
+            os.exit(1)
