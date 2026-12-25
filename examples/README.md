@@ -9,6 +9,7 @@ Open them, run them, change them. Every program is one file, with comments that 
 | `paint.rus` | Drawing with the mouse: colours, brush sizes, undo, save and open. |
 | `snake.rus` | The game, with the arrow keys. The best score is kept in `snake-best.txt`. |
 | `calculator.rus` | A calculator with buttons, keyboard, brackets and a paper roll. |
+| `plot.rus` | Draws sin, cos and a formula of yours with axes. Click to zoom. |
 | `clock.rus` | A stopwatch and a countdown with big digits. |
 | `guess.rus` | Guess the number (console). |
 | `word_count.rus` | Counts the lines, words and characters of a file (console). |
@@ -53,6 +54,11 @@ On Linux: `./ruster run examples/notes.rus`. The window programs need GTK 3.
    end, because saved drawings remember the number of a colour.
 2. Add a bigger brush: a number in `sizes`, and a name in the list of the `Brush` drop-down.
 3. Put a button "Redo" next to "Undo". Hint: keep the strokes that undo takes away in a second list.
+
+**`plot.rus`**
+
+1. Draw another formula: change what `wave` returns, for example to `math.sqrt(x)` or `math.tan(x)`, and its name in `curves`.
+2. Add a fourth curve: one more `Curve(...)` line in `curves`.
 
 **`calculator.rus`**
 
