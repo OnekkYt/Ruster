@@ -34,13 +34,7 @@ fn colours() -> list[Colour]:
         Colour(name: "White (eraser)", r: 255, g: 255, b: 255),
     ]
 
-fn sizes() -> list[int]: return [2, 4, 8, 16, 32]
-
-# Lines are always thin, so a thick one is made of circles that are close together.
-fn draw_line(cv: ui.Canvas, a: Point, b: Point, size: int):
-    let steps = max(abs(b.x - a.x), abs(b.y - a.y)) / max(1, size / 4) + 1
-    for i in 1..steps + 1:
-        cv.fill_circle(a.x + (b.x - a.x) * i / steps, a.y + (b.y - a.y) * i / steps, size)
+fn sizes() -> list[int]: return [2, 4, 8, 16, 32]                # half as wide as the lines
 
 fn draw(cv: ui.Canvas, picture: Picture):
     let all = colours()
@@ -48,9 +42,10 @@ fn draw(cv: ui.Canvas, picture: Picture):
         let c = all[stroke.colour]
         cv.color(c.r, c.g, c.b)
         let first = stroke.points[0]
-        cv.fill_circle(first.x, first.y, stroke.size)
+        cv.fill_circle(first.x, first.y, stroke.size)                # a single click is a dot
+        cv.line_width(stroke.size * 2)
         for i in 1..stroke.points.len():
-            draw_line(cv, stroke.points[i - 1], stroke.points[i], stroke.size)
+            cv.line(stroke.points[i - 1].x, stroke.points[i - 1].y, stroke.points[i].x, stroke.points[i].y)
 
 # A stroke as text: colour, size, then x and y of every point: "1 8 100 50 101 52"
 fn to_line(stroke: Stroke) -> str:
@@ -103,21 +98,25 @@ fn main():
     let clear_button = bar.button("Clear")
     let cv = win.canvas()
 
+    var drawing = false                  # the mouse button is down and a stroke is growing
     let changed = fn():
         picture.saved = false
         cv.redraw()
     cv.on_draw(fn(): draw(cv, picture))
     cv.on_click(fn(x: int, y: int):      # the button goes down: a new stroke
+        drawing = true
         let brush = sizes()[size.selected().unwrap()]
         picture.strokes.push(Stroke(colour: colour.selected().unwrap(), size: brush, points: [Point(x: x, y: y)]))
         changed()
     )
     cv.on_drag(fn(x: int, y: int):       # the mouse moves: the last stroke gets longer
-        if picture.strokes.len() == 0: return
+        if not drawing: return
         picture.strokes[picture.strokes.len() - 1].points.push(Point(x: x, y: y))
         changed()
     )
+    cv.on_release(fn(x: int, y: int): drawing = false)
     let undo = fn():
+        drawing = false                  # else the stroke before would go on growing
         if picture.strokes.len() > 0:
             picture.strokes.pop()
             changed()

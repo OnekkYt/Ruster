@@ -91,8 +91,9 @@ fn save_open(app: App):
 fn may_leave(app: App) -> bool:
     let text = app.box.text()
     if text == app.open.text: return true
-    if ui.ask("Save the changes in \"" + title(text) + "\"?"): return save(app.open, text)
-    return ui.ask("Really throw the changes away?")
+    match ui.choose("Save the changes in \"" + title(text) + "\"?", ["Save", "Don't save", "Cancel"]):
+        some answer: return answer == 1 or answer == 0 and save(app.open, text)
+        none: return false               # the question was closed: the same as Cancel
 
 fn new_note(app: App):
     let empty = app.open.text == "" and app.box.text() == ""         # there is an empty note already
@@ -144,6 +145,7 @@ fn main():
     let delete_button = top.button("Delete")
     let middle = win.row()
     let list = middle.listbox()
+    list.set_width(200)
     let box = middle.textbox()
     let status = win.label("")
 

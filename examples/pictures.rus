@@ -1,0 +1,99 @@
+# Pictures: open a picture, go through all pictures of its folder with the arrow keys.
+use fs
+use ui
+
+struct Viewer:
+    folder: str                          # "photos/", or "" for the folder you started the program from
+    names: list[str]                     # the picture files in it
+    at: int                              # which of them is shown
+    image: ui.Image?                     # none: nothing opened yet, or it could not be read
+    message: str                         # what stands above the picture
+
+fn is_picture(name: str) -> bool:
+    for ending in [".png", ".jpg", ".jpeg", ".bmp", ".gif"]:
+        if name.lower().ends_with(ending): return true
+    return false
+
+# Splits "photos/cat.png" into "photos/" and "cat.png". On Windows it is a \ or a /.
+fn split_path(path: str) -> list[str]:
+    let parts = path.replace("\\", "/").split("/")
+    let name = parts[parts.len() - 1]
+    return [path.slice(0, path.len() - name.len()), name]
+
+fn show(v: Viewer):
+    v.image = none
+    let name = v.names[v.at]
+    match ui.load_image(v.folder + name):
+        ok image:
+            v.image = image
+            v.message = name + "    " + image.width().to_str() + " x " + image.height().to_str()
+        err _: v.message = name + " is not a picture I can read"
+    v.message = v.message + "    (" + (v.at + 1).to_str() + " of " + v.names.len().to_str() + ")"
+
+fn open(v: Viewer, path: str):
+    let parts = split_path(path)
+    v.folder = parts[0]
+    v.names = [parts[1]]                 # at least this one, if the folder cannot be read
+    var folder = v.folder
+    if folder == "": folder = "."
+    match fs.list(folder):
+        ok files:
+            v.names = []
+            for file in files:
+                if is_picture(file) or file == parts[1]: v.names.push(file)
+            v.names.sort()
+        err _: v.names = [parts[1]]
+    v.at = 0
+    for i in 0..v.names.len():
+        if v.names[i] == parts[1]: v.at = i
+    show(v)
+
+# The next picture, or with -1 the one before. After the last one comes the first.
+fn go(v: Viewer, step: int):
+    if v.names.len() == 0: return
+    v.at = (v.at + step + v.names.len()) % v.names.len()
+    show(v)
+
+# Draws the picture as large as it fits, in the middle, but never larger than it is.
+fn draw(cv: ui.Canvas, v: Viewer):
+    cv.color(40, 40, 40)
+    cv.fill_rect(0, 0, cv.width(), cv.height())
+    if let image = v.image:
+        var w = image.width()
+        var h = image.height()
+        if w > cv.width():
+            h = max(1, h * cv.width() / w)
+            w = cv.width()
+        if h > cv.height():
+            w = max(1, w * cv.height() / h)
+            h = cv.height()
+        cv.image_scaled(image, (cv.width() - w) / 2, (cv.height() - h) / 2, w, h)
+
+fn main():
+    let v = Viewer(folder: "", names: [], at: 0, image: none, message: "Open a picture to begin.")
+    let win = ui.window("Pictures", 720, 520)
+    let bar = win.row()
+    let open_button = bar.button("Open...")
+    let back = bar.button("<")
+    let next = bar.button(">")
+    back.set_width(40)
+    next.set_width(40)
+    let info = bar.label(v.message)
+    let cv = win.canvas()
+    cv.on_draw(fn(): draw(cv, v))
+    let turn = fn(step: int):
+        go(v, step)
+        info.set_text(v.message)
+        cv.redraw()
+    open_button.on_click(fn():
+        if let path = ui.open_file():
+            open(v, path)
+            turn(0)
+    )
+    back.on_click(fn(): turn(-1))
+    next.on_click(fn(): turn(1))
+    win.on_key(fn(key: str):
+        if key == "Left": turn(-1)
+        if key == "Right": turn(1)
+    )
+    win.run()
