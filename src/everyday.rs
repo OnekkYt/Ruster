@@ -613,6 +613,184 @@ fn rt_str_count() -> Func {
     f.finish()
 }
 
+/// rt_float_to_fixed(bits, n, line) -> str with n digits (0..=15) after the point: the exact value rounded, a tie to the
+/// even neighbour; `nan` and `inf` as `rt_float_to_str` writes them.
+fn rt_float_to_fixed() -> Func {
+    let mut f = FnBuilder::new("rt_float_to_fixed", 3);
+    let (bits, n, line) = (f.param(0), f.param(1), f.param(2));
+    let (zero, one, nine, ten, c15) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, 9), k(&mut f, 10), k(&mut f, 15));
+    let (low, high) = (cmp(&mut f, Cond::L, n, zero), cmp(&mut f, Cond::G, n, c15));
+    let bad = bin(&mut f, BinOp::Or, low, high);
+    panic_if(&mut f, bad, "msg_digits", line);
+    // value = m * 2^e
+    let (c52, c63, field, frac) = (k(&mut f, 52), k(&mut f, 63), k(&mut f, 0x7ff), k(&mut f, (1 << 52) - 1));
+    let sign = bin(&mut f, BinOp::Shr, bits, c63);
+    let e = bin(&mut f, BinOp::Shr, bits, c52);
+    f.push(Bin(BinOp::And, e, e, field));
+    let m = bin(&mut f, BinOp::And, bits, frac);
+    let (special, finite) = (f.block(), f.block());
+    let is = cmp(&mut f, Cond::E, e, field);
+    f.push(Branch(is, special, finite));
+    f.switch_to(special);
+    let s = call(&mut f, "rt_float_to_str", vec![bits]);
+    f.push(Ret(Some(s)));
+    f.switch_to(finite);
+    let normal = cmp(&mut f, Cond::Ne, e, zero); // else the first bit is missing, and the exponent is that of field 1
+    let first = bin(&mut f, BinOp::Shl, normal, c52);
+    let (m, bias) = (bin(&mut f, BinOp::Or, m, first), k(&mut f, 1074));
+    f.push(Bin(BinOp::Sub, e, e, normal));
+    f.push(Bin(BinOp::Sub, e, e, bias));
+    // An exact decimal number, and behind it room for the text, written from its end: 1 + 309 + 1 + 15 bytes at most.
+    let size = k(&mut f, 8 * LIMBS + 328);
+    let (d, base, r, q) = (call(&mut f, "rt_mem_alloc", vec![size]), k(&mut f, LIMB), f.vreg(), f.vreg()); // zeroed
+    f.push(Rem(r, m, base));
+    f.push(Div(q, m, base));
+    f.push(Store(d, 8 * (WHOLE as i32 - 1), r));
+    f.push(Store(d, 8 * (WHOLE as i32 - 2), q));
+    let most = k(&mut f, 29);
+    for (step, up) in [("rt_dec_double", true), ("rt_dec_halve", false)] {
+        let (head, body, cut, go, done, s) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.vreg());
+        f.push(Jump(head));
+        f.switch_to(head);
+        let (a, b) = if up { (e, zero) } else { (zero, e) };
+        f.push(Bin(BinOp::Sub, s, a, b));
+        let more = cmp(&mut f, Cond::G, s, zero);
+        f.push(Branch(more, body, done));
+        f.switch_to(body);
+        let far = cmp(&mut f, Cond::G, s, most);
+        f.push(Branch(far, cut, go));
+        f.switch_to(cut);
+        f.push(Copy(s, most));
+        f.push(Jump(go));
+        f.switch_to(go);
+        f.push(Call(None, step.into(), vec![d, s]));
+        f.push(Bin(if up { BinOp::Sub } else { BinOp::Add }, e, e, s));
+        f.push(Jump(head));
+        f.switch_to(done);
+    }
+    // Word `at` keeps its first `count` digits; they go up by one if the rest of the number is above one half of their
+    // last place, or equal to it and that last digit is odd.
+    let (at, count, unit, never, whole) = (f.vreg(), f.vreg(), f.vreg(), f.block(), k(&mut f, WHOLE));
+    f.push(Div(at, n, nine));
+    f.push(Bin(BinOp::Add, at, at, whole));
+    f.push(Rem(count, n, nine));
+    let left = bin(&mut f, BinOp::Sub, nine, count);
+    let pow = pow10(&mut f, left);
+    f.push(FToInt(unit, pow, never)); // 10..=10^9
+    let (p, v, tail) = (limb(&mut f, d, at), f.vreg(), f.vreg());
+    let word = load(&mut f, p, 0);
+    f.push(Rem(tail, word, unit));
+    f.push(Div(v, word, unit));
+    let (before, none) = (load(&mut f, p, -8), cmp(&mut f, Cond::E, count, zero));
+    let before = bin(&mut f, BinOp::And, before, none);
+    let odd = bin(&mut f, BinOp::Or, v, before);
+    let (rest, last) = (bin(&mut f, BinOp::And, odd, one), k(&mut f, LIMBS - 1));
+    let words = bin(&mut f, BinOp::Sub, last, at);
+    count_loop(&mut f, words, 1, |f, i| {
+        let q = limb(f, p, i);
+        let w = load(f, q, 8);
+        f.push(Bin(BinOp::Or, rest, rest, w));
+    });
+    let half = bin(&mut f, BinOp::Shr, unit, one);
+    let (above, equal) = (cmp(&mut f, Cond::G, tail, half), cmp(&mut f, Cond::E, tail, half));
+    let rest = cmp(&mut f, Cond::Ne, rest, zero);
+    let tie_up = bin(&mut f, BinOp::And, equal, rest);
+    let up = bin(&mut f, BinOp::Or, above, tie_up);
+    f.push(Bin(BinOp::Add, v, v, up));
+    let w = bin(&mut f, BinOp::Mul, v, unit);
+    f.push(Store(p, 0, w));
+    let (carry, over, sum) = (f.block(), f.block(), f.block());
+    f.push(Jump(carry));
+    f.switch_to(carry);
+    let w = load(&mut f, p, 0);
+    let full = cmp(&mut f, Cond::Ge, w, base);
+    f.push(Branch(full, over, sum));
+    f.switch_to(over);
+    let w = bin(&mut f, BinOp::Sub, w, base);
+    f.push(Store(p, 0, w));
+    let w = load(&mut f, p, -8);
+    let w = bin(&mut f, BinOp::Add, w, one);
+    f.push(Store(p, -8, w));
+    let eight = k(&mut f, 8);
+    f.push(Bin(BinOp::Sub, p, p, eight));
+    f.push(Jump(carry));
+    f.switch_to(sum);
+    // The first word that is not 0, or the last one before the point.
+    let (top, units, skip, next, write) = (k(&mut f, 0), k(&mut f, WHOLE - 1), f.block(), f.block(), f.block());
+    f.push(Jump(skip));
+    f.switch_to(skip);
+    let p = limb(&mut f, d, top);
+    let (w, end) = (load(&mut f, p, 0), cmp(&mut f, Cond::E, top, units));
+    let stop = bin(&mut f, BinOp::Or, w, end);
+    f.push(Branch(stop, write, next));
+    f.switch_to(next);
+    f.push(Bin(BinOp::Add, top, top, one));
+    f.push(Jump(skip));
+    // The digits from the last one: v has the next `count` of them, word `at` had them; `n - i` digits are written.
+    f.switch_to(write);
+    let p = limb(&mut f, d, at);
+    let w = load(&mut f, p, 0);
+    f.push(Div(v, w, unit));
+    let (end, i, any) = (bin(&mut f, BinOp::Add, d, size), f.vreg(), k(&mut f, 0));
+    let w = f.vreg();
+    f.push(Copy(w, end));
+    f.push(Copy(i, n));
+    let (head, refill, have, point, digit, more, minus, out) =
+        (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    f.push(Jump(head));
+    f.switch_to(head);
+    f.push(Branch(count, have, refill));
+    f.switch_to(refill);
+    f.push(Bin(BinOp::Sub, at, at, one));
+    let p = limb(&mut f, d, at);
+    f.push(Load(v, p, 0));
+    f.push(Copy(count, nine));
+    f.push(Jump(have));
+    f.switch_to(have);
+    let (here, some) = (cmp(&mut f, Cond::E, i, zero), cmp(&mut f, Cond::Ne, n, zero));
+    let here = bin(&mut f, BinOp::And, here, some);
+    f.push(Branch(here, point, digit));
+    let put = |f: &mut FnBuilder, c: V| {
+        f.push(Bin(BinOp::Sub, w, w, one));
+        f.push(Store8(w, 0, c));
+    };
+    f.switch_to(point);
+    let dot = k(&mut f, b'.' as i64);
+    put(&mut f, dot);
+    f.push(Jump(digit));
+    f.switch_to(digit);
+    let (c, c0) = (f.vreg(), k(&mut f, b'0' as i64));
+    f.push(Rem(c, v, ten));
+    f.push(Div(v, v, ten));
+    f.push(Bin(BinOp::Or, any, any, c));
+    let c = bin(&mut f, BinOp::Add, c, c0);
+    put(&mut f, c);
+    f.push(Bin(BinOp::Sub, count, count, one));
+    f.push(Bin(BinOp::Sub, i, i, one));
+    let (frac, higher) = (cmp(&mut f, Cond::Ge, i, zero), cmp(&mut f, Cond::G, at, top));
+    let go = bin(&mut f, BinOp::Or, frac, higher);
+    let go = bin(&mut f, BinOp::Or, go, v);
+    f.push(Branch(go, head, more));
+    f.switch_to(more);
+    let (nonzero, negative) = (cmp(&mut f, Cond::Ne, any, zero), cmp(&mut f, Cond::Ne, sign, zero));
+    let signed = bin(&mut f, BinOp::And, nonzero, negative);
+    f.push(Branch(signed, minus, out));
+    f.switch_to(minus);
+    let c = k(&mut f, b'-' as i64);
+    put(&mut f, c);
+    f.push(Jump(out));
+    f.switch_to(out);
+    let len = bin(&mut f, BinOp::Sub, end, w);
+    let s = str_new(&mut f, len);
+    let to = bytes(&mut f, s);
+    f.push(Call(None, "rt_memcpy".into(), vec![to, w, len]));
+    f.push(Call(None, "rt_mem_free".into(), vec![d]));
+    f.push(Ret(Some(s)));
+    f.switch_to(never);
+    f.push(Trap);
+    f.finish()
+}
+
 // ---- lists ----
 
 /// Whether the elements of list l are refs: its drop function tells.
@@ -865,7 +1043,7 @@ fn rt_list_sort() -> Func {
 pub fn add_everyday_runtime(m: &mut Module) {
     m.funcs.extend([
         str_case("rt_str_upper", "case_upper"), str_case("rt_str_lower", "case_lower"), rt_str_trim(), rt_str_replace(),
-        rt_str_has_at(), rt_str_cmp(), rt_str_byte(), rt_str_to_float(), rt_float_nearest(), rt_dec_double(), rt_dec_halve(), rt_dec_whole(),
+        rt_str_has_at(), rt_str_cmp(), rt_str_byte(), rt_str_to_float(), rt_float_nearest(), rt_dec_double(), rt_dec_halve(), rt_dec_whole(), rt_float_to_fixed(),
         rt_list_insert(), rt_list_remove(), rt_list_reverse(), rt_list_sort(),
         rt_str_repeat(), rt_str_count(), rt_list_extend(), rt_list_concat(), rt_list_clear(), rt_list_sum("rt_list_sum", false), rt_list_sum("rt_list_sum_float", true),
     ]);
@@ -881,6 +1059,7 @@ pub fn add_rodata(m: &mut Module) {
     add("rt_str_lower", "case_lower", || case_table(false));
     add("rt_str_replace", "msg_replace_empty", || lp(b"cannot replace an empty str"));
     add("rt_str_count", "msg_count_empty", || lp(b"cannot count an empty str"));
+    add("rt_float_to_fixed", "msg_digits", || lp(b"digits must be 0 to 15"));
     add("rt_show_open", "show_dots", || crate::fs::str_object("..."));
     add("rt_fs_list", "fs_msg_notdir", || crate::fs::str_object(": not a directory"));
     add("rt_fs_fail_dir", "fs_msg_no_folder", || crate::fs::str_object(": not a directory"));

@@ -1,0 +1,5 @@
+# error: 5:16: error: cannot use a void value
+fn g():
+    return
+fn main():
+    print(f"a {g()}")

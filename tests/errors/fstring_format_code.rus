@@ -1,0 +1,3 @@
+# error: 3:17: error: expected `}`, found `:` (there are no format codes; for 2 digits after the point write 'x.to_fixed(2)')
+fn main():
+    print(f"{1.5:.2f}")

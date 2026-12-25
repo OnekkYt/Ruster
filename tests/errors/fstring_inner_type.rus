@@ -1,0 +1,4 @@
+# error: 4:18: error: cannot add int and float
+fn main():
+    let n = 1
+    print(f"{n} {n + 1.5}")

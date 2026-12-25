@@ -29,44 +29,15 @@ fn two_digits(n: int) -> str:
 fn as_text(ms: int) -> str:              # minutes:seconds.tenths
     return two_digits(ms / 60000) + ":" + two_digits(ms / 1000 % 60) + "." + (ms / 100 % 10).to_str()
 
-# Which of the 7 bars of a digit are on, like on an old alarm clock:
-# a top, b top right, c bottom right, d bottom, e bottom left, f top left, g middle.
-fn bars(digit: str) -> str:
-    match digit:
-        "0": return "abcdef"
-        "1": return "bc"
-        "2": return "abged"
-        "3": return "abgcd"
-        "4": return "fgbc"
-        "5": return "afgcd"
-        "6": return "afgedc"
-        "7": return "abc"
-        "8": return "abcdefg"
-        _: return "abcdfg"
-
-# Text on a canvas is always small, so the big digits are made of rectangles.
+# The text as big as the canvas allows, in the middle.
 fn draw_time(cv: ui.Canvas, text: str):
-    let t = max(1, cv.width() / 43)      # how thick a bar is; everything else follows from it
-    let w = 6 * t
-    var x = (cv.width() - 38 * t) / 2
-    let y = (cv.height() - 11 * t) / 2
-    for c in text:
-        if c == ":" or c == ".":
-            if c == ":": cv.fill_rect(x, y + 3 * t, t, t)
-            if c == ":": cv.fill_rect(x, y + 7 * t, t, t)
-            else: cv.fill_rect(x, y + 10 * t, t, t)
-            x += 2 * t
-        else:
-            for bar in bars(c):
-                match bar:
-                    "a": cv.fill_rect(x, y, w, t)
-                    "b": cv.fill_rect(x + w - t, y, t, 6 * t)
-                    "c": cv.fill_rect(x + w - t, y + 5 * t, t, 6 * t)
-                    "d": cv.fill_rect(x, y + 10 * t, w, t)
-                    "e": cv.fill_rect(x, y + 5 * t, t, 6 * t)
-                    "f": cv.fill_rect(x, y, t, 6 * t)
-                    _: cv.fill_rect(x, y + 5 * t, w, t)
-            x += w + t
+    cv.text_size(100)
+    # 100 is only for measuring. "0" for every digit: else the size would change with the time.
+    let width = max(1, cv.text_width("00:00.0"))
+    let size = min(cv.width() * 90 / width, cv.height() * 7 / 10)
+    cv.text_size(size)
+    let left = (cv.width() - width * size / 100) / 2
+    cv.text(left, (cv.height() - size * 5 / 4) / 2, text)            # a line of text is a bit higher than its size
 
 fn main():
     let win = ui.window("Clock", 620, 240)

@@ -19,7 +19,7 @@ struct P<'a> {
     inline: bool,
     /// Where the current statement (or declaration) starts.
     stmt: usize,
-    /// Locals in scope, innermost last; and the file's own fns, structs and enums.
+    /// Locals in scope, innermost last; and the file's own fns, structs, enums and constants.
     binds: Vec<String>,
     decls: HashSet<String>,
     autofix: bool,
@@ -104,7 +104,8 @@ impl<'a> P<'a> {
     fn new(t: &'a mut [Token], module_enums: &[String], autofix: bool) -> Self {
         let mut enums = enum_names(t);
         enums.extend_from_slice(module_enums);
-        let decls = declared(t, &["fn", "struct", "enum"]).into_iter().collect();
+        let mut decls: HashSet<String> = declared(t, &["fn", "struct", "enum"]).into_iter().collect();
+        decls.extend(t.windows(2).filter(|w| w[0].col == 1).flat_map(|w| declared(w, &["let"])));
         P {
             t, i: 0, enums, modules: vec![], inline: false, stmt: 0, binds: vec![], decls, autofix, fixes: vec![],
             restart: false, stop: false, depth: 0, height: 0, hint: None,
@@ -113,7 +114,7 @@ impl<'a> P<'a> {
 
     fn program(&mut self) -> R<Program> {
         self.modules = self.use_header()?.into_iter().map(|(n, _)| n).collect();
-        let mut prog = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![self.modules.clone()] };
+        let mut prog = Program { consts: vec![], structs: vec![], enums: vec![], fns: vec![], uses: vec![self.modules.clone()] };
         while *self.peek() != Tok::Eof {
             let s = self.i;
             while let Err(e) = self.decl_at(s, &mut prog) {
@@ -154,6 +155,16 @@ impl<'a> P<'a> {
             Tok::Kw("struct") => prog.structs.push(self.struct_decl()?),
             Tok::Kw("enum") => prog.enums.push(self.enum_decl()?),
             Tok::Kw("fn") => prog.fns.push(self.fn_decl()?),
+            Tok::Kw("let") => prog.consts.push(self.const_decl()?),
+            Tok::Kw("var") => {
+                self.stop = true;
+                let (l, c) = self.pos();
+                return err(l, c, "var is not allowed outside functions; pass the value or use a struct");
+            }
+            Tok::Ident(n) if self.op_at(self.i + 1, &["="]) => {
+                let (l, c) = self.pos();
+                return err(l, c, format!("expected `fn`, `struct` or `enum`, found `{n}` (a constant is written 'let {n} = ...')"));
+            }
             _ => return self.unexpected("`fn`, `struct` or `enum`"),
         }
         Ok(())
@@ -312,7 +323,7 @@ impl<'a> P<'a> {
         let (mut far, mut good) = (0, vec![]);
         for (w, to) in tries {
             self.set(w, &to);
-            let mut scratch = Program { structs: vec![], enums: vec![], fns: vec![], uses: vec![] };
+            let mut scratch = Program { consts: vec![], structs: vec![], enums: vec![], fns: vec![], uses: vec![] };
             let reach = if self.decl_at(s, &mut scratch).is_ok() { usize::MAX } else { self.i };
             for (k, from) in self.fixes.drain(done..).rev() {
                 self.t[k].tok = Tok::Ident(from);
@@ -521,6 +532,25 @@ impl<'a> P<'a> {
         Ok(StructDecl { name, fields, line, col, file: 0 })
     }
 
+    fn const_decl(&mut self) -> R<ConstDecl> {
+        let (line, col) = self.pos();
+        self.expect_kw("let")?;
+        let name = self.ident()?;
+        let ty = if self.eat_op(":") { Some(self.type_expr()?) } else { None };
+        self.expect_op("=")?;
+        let (l, c) = self.pos();
+        let sign = self.is_op("-") as usize;
+        let value = match self.t[self.i + sign].tok {
+            Tok::Int(_) | Tok::Float(_) => Some(self.literal()?),
+            Tok::Str(_) | Tok::Kw("true" | "false") if sign == 0 => Some(self.literal()?),
+            _ => None,
+        };
+        match value.filter(|_| self.newline().is_ok()) {
+            Some(value) => Ok(ConstDecl { name, ty, value, line, col, file: 0 }),
+            None => err(l, c, "a top-level let needs a plain value"),
+        }
+    }
+
     fn enum_decl(&mut self) -> R<EnumDecl> {
         let (line, col) = self.pos();
         self.expect_kw("enum")?;
@@ -702,6 +732,9 @@ impl<'a> P<'a> {
                         Pattern::Err(self.ident()?)
                     } else if matches!(self.peek(), Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Kw("true" | "false") | Tok::Op("-")) {
                         Pattern::Lit(self.literal()?)
+                    } else if matches!(self.peek(), Tok::FStr(..)) {
+                        let (l, c) = self.pos();
+                        return err(l, c, "an f-string cannot be a match arm (write a plain string, or use `if`)");
                     } else if self.is_kw("else") {
                         let (l, c) = self.pos();
                         return err(l, c, "expected a name, found `else` (write '_:' for all other values)");
@@ -968,6 +1001,27 @@ impl<'a> P<'a> {
             }
             Tok::Float(x) => { self.i += 1; Ok(mk(ExprKind::Float(x), line, col)) }
             Tok::Str(s) => { self.i += 1; Ok(mk(ExprKind::Str(s), line, col)) }
+            Tok::FStr(s, false) => { self.i += 1; Ok(mk(ExprKind::Str(s), line, col)) }
+            Tok::FStr(..) => {
+                let mut v = vec![];
+                loop {
+                    let (l, c) = self.pos();
+                    let Tok::FStr(s, more) = self.next() else { unreachable!("the lexer puts a text after each part") };
+                    if !s.is_empty() {
+                        v.push(mk(ExprKind::Str(s), l, c));
+                    }
+                    if !more {
+                        return Ok(mk(ExprKind::FStr(v), line, col));
+                    }
+                    self.i += 1; // the `{`
+                    v.push(self.expr()?);
+                    if self.is_op(":") {
+                        let (l, c) = self.pos();
+                        return err(l, c, "expected `}`, found `:` (there are no format codes; for 2 digits after the point write 'x.to_fixed(2)')");
+                    }
+                    self.expect_op("}")?;
+                }
+            }
             Tok::Kw("true") => { self.i += 1; Ok(mk(ExprKind::Bool(true), line, col)) }
             Tok::Kw("false") => { self.i += 1; Ok(mk(ExprKind::Bool(false), line, col)) }
             Tok::Kw("none") => { self.i += 1; Ok(mk(ExprKind::None, line, col)) }
@@ -1075,6 +1129,7 @@ fn show(t: &Tok) -> String {
         Tok::Int(n) => format!("`{}`", n),
         Tok::Float(x) => format!("`{}`", x),
         Tok::Str(_) => "a string".into(),
+        Tok::FStr(..) => "an f-string".into(),
         Tok::Ident(s) => format!("`{}`", s),
         Tok::Kw(k) | Tok::Op(k) => format!("`{}`", k),
         Tok::Newline => "end of line".into(),

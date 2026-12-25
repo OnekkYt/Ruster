@@ -15,8 +15,8 @@ their own PC. Read this whole file before changing anything.
 | `README.md` | User-facing usage: everyday library, std modules, UI, threads, typo fixer, limits. |
 | `docs/ai/working-on-ruster.md` | Guide for changing the compiler: pipeline, layouts, ownership, recipes, debugging, past bugs. |
 | `docs/ai/writing-ruster.md` | Self-contained guide for writing Ruster programs. `cargo test` compiles its examples and checks that every built-in name is in it: update it with the language. |
-| `src/lexer.rs` → `parser.rs` → `ast.rs` | Source → tokens (INDENT/DEDENT, bracket depth) → AST. Parser pre-scans `enum <Name>` so `Name.Variant` is an enum literal only for declared enums. |
-| `src/modules.rs` | `use x` loading (entry folder), qualified names `x.item`; `use fs`/`io`/`ui`/`time`/`random`/`os`/`math` are compiler-built std modules; a file `time.rus`, `random.rus`, `os.rus` or `math.rus` in the folder replaces the last four (`sys::is_std`). Never give a test program one of these names: it would replace the module for the whole folder. |
+| `src/lexer.rs` → `parser.rs` → `ast.rs` | Source → tokens (INDENT/DEDENT, bracket depth) → AST. An f-string is `FStr` tokens (its texts) with the ordinary tokens of each expression, at their real places, between a `{` and a `}`. Parser pre-scans `enum <Name>` so `Name.Variant` is an enum literal only for declared enums. |
+| `src/modules.rs` | `use x` loading (entry folder), qualified names `x.item`; `use fs`/`io`/`ui`/`time`/`random`/`os`/`math` are compiler-built std modules; a file `time.rus`, `random.rus`, `os.rus` or `math.rus` in the folder replaces the last four (`sys::is_std`). Constants (`Program.consts`) are renamed like functions and stored nowhere: `types.rs` and `lower.rs` take the literal at each use. Never give a test program one of these names: it would replace the module for the whole folder. |
 | `src/types.rs` | Type checker; fills `Expr.ty` and records implicit wraps (`Expr.wrap`: some/ok/err). All error messages live here. |
 | `src/autofix.rs` | Typo matcher: edit distance, alias tables of other languages, which matches are safe to fix (`Match::Fix`) and which only suggested (`Match::Suggest`), message texts. `parser.rs` repairs keywords in the tokens, `types.rs` names in the AST (one per pass), `modules.rs` module names and the positions of the fixes. |
 | `src/ui.rs` | `ui` types/methods table (checker side). |
@@ -34,6 +34,7 @@ their own PC. Read this whole file before changing anything.
 | `src/ui_windows.rs`, `src/ui_windows_widgets.rs` | Win32 UI runtime: window, message loop, layout, EDIT/BUTTON, canvas + GDI, window procedures (Win64-entered IR functions); the second file has the parts of milestone 9 (labels, inputs, lists, menus, timers, dialogs, mouse, keys). |
 | `src/ui_linux.rs` | The same over GTK 3 (System V calls and callbacks). |
 | `src/ui_linux_widgets.rs` | Its second part: boxes, labels, inputs, checkboxes, lists, drop-downs, menus, timers, dialogs, mouse and keys. Object layout and box layout are described at the top of `ui_linux.rs`. |
+| `src/ui_linux_apps.rs` | Its third part (milestone 10): `set_width`, text sizes and colours, line widths, pictures. |
 | `src/x86.rs`, `src/codegen.rs` | Own instruction encoder (every encoding has an objdump-verified byte test) and IR → machine code. |
 | `src/opt.rs` | Per function, before codegen: constant folding, dropping `rt_inc`/`rt_dec` pairs that cancel out, block order, liveness, and a register or stack slot for every vreg. The IR is not SSA and nothing can take a vreg's address; keep it that way. |
 | `src/elf.rs`, `src/pe.rs` | Executable writers. PE image base is **0x400000** (must stay below 4 GiB, see below). `.rsrc` manifest for GUI builds. |

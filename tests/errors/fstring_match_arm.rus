@@ -1,0 +1,5 @@
+# error: 4:9: error: an f-string cannot be a match arm
+fn main():
+    match "a":
+        f"a": print(1)
+        _: print(2)

@@ -90,7 +90,7 @@ drops every function `_start` cannot reach. Our function in IR:
 **Executable**: `elf.rs::write_static` (console programs: two segments, no sections, no symbols), `elf.rs::write_dynamic` (programs with `use ui`: dynamic linking of GTK), or `pe.rs::write` for Windows.
 Code starts at 0x401000 in all three.
 
-Files not named above: `everyday.rs`, `map.rs`, `fs.rs`, `sys.rs`, `thread.rs` (runtime by topic), `show.rs` (`print` and `to_str` of whole values), `equal.rs` (`==` by content, `in`), `autofix.rs` (typo matching), `os_linux.rs`, `os_windows.rs` (section 8), `ui.rs`, `ui_linux.rs`, `ui_linux_widgets.rs`,
+Files not named above: `everyday.rs`, `map.rs`, `fs.rs`, `sys.rs`, `thread.rs` (runtime by topic), `show.rs` (`print` and `to_str` of whole values), `equal.rs` (`==` by content, `in`), `autofix.rs` (typo matching), `os_linux.rs`, `os_windows.rs` (section 8), `ui.rs`, `ui_linux.rs`, `ui_linux_widgets.rs`, `ui_linux_apps.rs`,
 `ui_windows.rs` (section 9). Outside `src`: `tools/wine.sh` runs Windows programs here, `tools/winpack.sh` builds the owner's test pack, `tools/vscode/` is the VS Code extension: plain JavaScript that calls `ruster check` and `ruster run` and reads the error lines, so their format is an interface (rule 8). Its tests:
 `node tools/vscode/test.js`.
 
@@ -277,7 +277,7 @@ SRWLocks behind `os_mutex_lock` and `os_cond_wait`. `lower.rs::uses_threads` dec
 `ui.rs` is the contract: `ui.rs::signature`, `type_of`, `method` for the checker, and `ui.rs::RT` with every runtime function, its number of parameters (with `loc`) and whether it returns a value. `lower.rs::ui_call` calls `rt_ui_<name>(recv, args.., loc)`. Each backend
 implements all of `RT`; the unit test `every_ui_function_is_implemented` in both files checks it.
 
-Linux: `ui_linux.rs` has the window, text box, button, canvas and the life cycle; `ui_linux_widgets.rs` everything else (boxes, labels, inputs, lists, menus, timers, dialogs, mouse, keys). Windows: `ui_windows.rs`. The object layouts and how rows and columns share space are in their head comments.
+Linux: `ui_linux.rs` has the window, text box, button, canvas and the life cycle; `ui_linux_widgets.rs` everything else (boxes, labels, inputs, lists, menus, timers, dialogs, mouse, keys); `ui_linux_apps.rs` widths set by the program (a copy of the widget's GTK class, see its head comment), text attributes, pictures. Windows: `ui_windows.rs`. The object layouts and how rows and columns share space are in their head comments.
 
 The life of a widget: the window object owns a flat list of everything in it, nested parts, boxes, menu items and timers too. A widget owns its handler closures (up to three slots on Linux: `HANDLER`, `HANDLER2`, `HANDLER3`), the window its `on_key` and `on_close`. Closures often capture the window: a cycle on purpose. Closing the window
 breaks it (`ui_linux.rs::ui_on_destroy`, the `WM_NCDESTROY` part of `ui_windows.rs::ui_wndproc`) in a fixed order: first mark the window and every widget closed, then take the handlers out and release them and stop the timers, because a release can run code that uses the widgets. `ui_check_open` at the start of every method
@@ -337,7 +337,7 @@ fn rt_os_pid() -> Func {                                  // os_windows.rs
 As done for `ui.Button.text() -> str`:
 
 1. `ui.rs::method`: `(UiKind::Button, "text") => (vec![], Str, "rt_ui_button_text"),`; `ui.rs::RT`: `("rt_ui_button_text", 2, true)`; a name no widget had before also goes into `ui.rs::METHODS`. A new widget type: `types.rs::UiKind`, `ui.rs::TYPES`, `type_of`, `type_name`.
-2. `ui_linux_widgets.rs`: one line in `ui_linux_widgets.rs::add_widgets`: `text_getter("rt_ui_button_text", "gtk_button_get_label"),`. There are such builders for the common shapes: `text_getter`, `text_setter`, `bool_setter`, `set_handler`, `canvas_handler`. By hand: `ui_linux_widgets.rs::method` (it checks for a closed window),
+2. `ui_linux_widgets.rs`: one line in `ui_linux_widgets.rs::add_widgets`: `text_getter("rt_ui_button_text", "gtk_button_get_label"),`. There are such builders for the common shapes: `text_getter`, `bool_setter`, `set_handler`. By hand: `ui_linux_widgets.rs::method` (it checks for a closed window),
    load the GTK widget from the object, `sysv(..)`, `ui_str` to copy a C string into a `str`, `g_free` only for what GTK says you own.
 3. `ui_windows.rs`: the same in `ui_windows.rs::add_ui_windows`. Strings go through `ui_wstr` (UTF-16) and come back like in `ui_windows.rs::rt_ui_text`.
 4. Lowering needs nothing. A handler (`fn(..)` parameter) moves in: store it, release the one it replaces, and release it when the window closes (both `ui_on_destroy` and `WM_NCDESTROY`, if it has its own slot).

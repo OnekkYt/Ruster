@@ -68,7 +68,7 @@ fn expr_threads(e: &Expr) -> bool {
                 || ret.as_ref().is_some_and(te_threads)
                 || body.iter().any(stmt_threads)
         }
-        ExprKind::List(xs) => xs.iter().any(expr_threads),
+        ExprKind::List(xs) | ExprKind::FStr(xs) => xs.iter().any(expr_threads),
         ExprKind::MapLit(kvs) => kvs.iter().any(|(k, v)| expr_threads(k) || expr_threads(v)),
         ExprKind::StructLit { fields, .. } | ExprKind::EnumLit { fields, .. } => {
             fields.iter().any(|(_, v)| expr_threads(v))
@@ -273,7 +273,7 @@ impl Scan {
                     self.captured.insert(n);
                 }
             }
-            ExprKind::List(xs) => for x in xs { self.expr(x) },
+            ExprKind::List(xs) | ExprKind::FStr(xs) => for x in xs { self.expr(x) },
             ExprKind::MapLit(kvs) => for (k, v) in kvs { self.expr(k); self.expr(v) },
             ExprKind::StructLit { fields, .. } | ExprKind::EnumLit { fields, .. } => for (_, v) in fields { self.expr(v) },
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Try(x) => self.expr(x),
@@ -1481,6 +1481,21 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// The texts of `es`, each taken when it is its turn, with `sep` between them.
+    fn join(&mut self, es: &[Expr], sep: &str) -> V {
+        let (n, refs) = (self.konst(es.len() as i64), self.konst(1));
+        let l = self.call("rt_list_new", vec![n, refs]);
+        let mark = self.mark();
+        self.hold(l);
+        for e in es {
+            let t = self.text(e);
+            self.push(Call(None, "rt_list_push".into(), vec![l, t]));
+        }
+        self.unhold(mark);
+        let sep = self.strlit(sep);
+        self.call_rt("rt_list_join", vec![l, sep])
+    }
+
     fn expr_unwrapped(&mut self, e: &Expr) -> Option<V> {
         Some(match &e.kind {
             ExprKind::Int(n) => self.konst(*n),
@@ -1493,6 +1508,7 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Name(n) => match self.local(n) {
                 Some(slot) => self.read_var(slot, ty(e).is_ref()), // a ref read is a new owner
+                None if let Some(c) = self.prog.constant(n) => return self.expr_unwrapped(&c.value),
                 None => {
                     let v = self.f.vreg(); // a top-level fn as a value: its immortal closure
                     self.push(AddrData(v, format!("clo#{n}")));
@@ -1609,17 +1625,7 @@ impl<'a> Cx<'a> {
                 return dst;
             }
             ExprKind::Call { name, args } if name == "print" && args.len() != 1 => {
-                let (n, refs) = (self.konst(args.len() as i64), self.konst(1));
-                let l = self.call("rt_list_new", vec![n, refs]);
-                let mark = self.mark();
-                self.hold(l);
-                for a in args {
-                    let t = self.text(a);
-                    self.push(Call(None, "rt_list_push".into(), vec![l, t]));
-                }
-                self.unhold(mark);
-                let sep = self.strlit(" ");
-                let line = self.call_rt("rt_list_join", vec![l, sep]);
+                let line = self.join(args, " ");
                 self.push(Call(None, "rt_print_str".into(), vec![line]));
                 self.dec(line);
                 return None;
@@ -1732,6 +1738,7 @@ impl<'a> Cx<'a> {
                 return dst;
             }
             ExprKind::Str(t) => self.strlit(t),
+            ExprKind::FStr(parts) => self.join(parts, ""),
             ExprKind::Method { recv, name, .. } if ty(recv) == Type::Str && name == "len" => {
                 let s = self.val(recv);
                 self.call_rt("rt_str_len", vec![s])
@@ -1745,6 +1752,10 @@ impl<'a> Cx<'a> {
                 let (x, r, bad) = (self.val(recv), self.f.vreg(), self.panic_block("msg_float_range", e.line));
                 self.push(FToInt(r, x, bad));
                 r
+            }
+            ExprKind::Method { recv, name, args } if ty(recv) == Type::Float && name == "to_fixed" => {
+                let (x, n, line) = (self.val(recv), self.val(&args[0]), self.loc(e.line));
+                self.call("rt_float_to_fixed", vec![x, n, line])
             }
             ExprKind::Method { recv, name, .. } if name == "unwrap" => {
                 let (o, ok, tag) = (self.val(recv), self.f.block(), self.f.vreg());

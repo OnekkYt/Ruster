@@ -1,0 +1,4 @@
+# error: 4:1: error: duplicate constant 'A'
+let A = 1
+fn main(): print(1)
+let A = 2

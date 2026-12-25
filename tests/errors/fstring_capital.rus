@@ -1,0 +1,3 @@
+# error: 3:11: error: unknown name 'F' (did you mean f"..."?)
+fn main():
+    print(F"a")

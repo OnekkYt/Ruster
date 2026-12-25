@@ -1,0 +1,3 @@
+# error: 2:16: error: expected float, found int
+let A: float = 1
+fn main(): print(1)

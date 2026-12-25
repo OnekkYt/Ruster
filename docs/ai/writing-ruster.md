@@ -11,16 +11,16 @@ of a program that fails while running. A test of the compiler builds every one o
 
 ## 1. The rules that prevent most mistakes
 
-1. Only `use` lines (first), `struct`, `enum` and `fn` may stand at the left edge. No global variables, constants or
-   statements. The program starts in `fn main():`, which takes no parameters and returns nothing.
+1. Only `use` lines (first), `struct`, `enum`, `fn` and constants may stand at the left edge. A constant is `let MAX_SIZE = 100` with a plain number, text, `true` or
+   `false`: no calculation, no list. No global variables (`var`) or statements. The program starts in `fn main():`, which takes no parameters and returns nothing.
 2. A new variable needs `let` (never assigned again) or `var` (may be assigned again): `let a = 1`, `var n = 0`, then
    `n = 5` or `n += 1`. `x = 5` alone does not create `x`. There is no `n++`.
 3. Parameters, loop variables and names bound by `match` or `if let` cannot be assigned. Copy them: `var m = n`.
 4. `let` only protects the name. `let xs = [1]` may still do `xs.push(2)`, `xs[0] = 5`, `p.age = 3`.
 5. `int` and `float` never mix, not even in `==`: write `n.to_float() / 2.0`, `2.0 * x`, not `n / 2.0` or `2 * x`.
 6. `/` on two `int` gives an `int`, cut toward zero: `7 / 2` is `3`, `-7 / 2` is `-3`, `-7 % 2` is `-1`. There is no `//` or `**`.
-7. Text joins only with text: `"n = " + n.to_str()`. No f-strings, no `%` formatting, no `str(n)`: use `n.to_str()`, or
-   `print("n =", n)`, which puts one space between its values.
+7. Text joins only with text: `"n = " + n.to_str()`. Shorter: an f-string, `f"n = {n}, next {n + 1}"`, takes any expression between `{` and `}`, but no
+   format codes: for `{x:.2f}` write `{x.to_fixed(2)}`. No `%` formatting, no `str(n)`. `print("n =", n)` puts one space between its values.
 8. Strings use double quotes only. No `'x'`, no `"""`, no raw strings.
 9. `print` takes any values and always ends the line. Text inside a list or struct is shown in quotes: `print(["a"])` writes `["a"]`; for bare text
    use `xs.join(", ")`. `x.to_str()` gives the same text as a `str`.
@@ -66,7 +66,7 @@ struct User:
 
 fn describe(u: User) -> str:
     if u.age >= 18: return u.name + " is an adult"
-    return u.name + " is " + u.age.to_str()
+    return f"{u.name} is {u.age}"
 
 fn main():
     for u in [User(name: "Ada", age: 36), User(name: "Tom", age: 7)]:
@@ -126,7 +126,7 @@ ruster build app.rus --target windows -o my.exe # a Windows program, also from L
 There are no type parameters of your own, no tuples, no sets, no `any`, no unions (use an `enum`), no type names for other types.
 
 Conversions are always written: `n.to_float()`, `x.to_int()` (cuts toward zero, panics `float out of range` for `inf` and `nan`),
-`x.to_str()` (on every value), `s.to_int()` (gives `int?`), `s.to_float()` (gives `float?`).
+`x.to_fixed(2)` (a `float` as text with exactly 2 digits after the point), `x.to_str()` (on every value), `s.to_int()` (gives `int?`), `s.to_float()` (gives `float?`).
 
 <!-- check: values -->
 ```ruster
@@ -139,6 +139,10 @@ Conversions are always written: `n.to_float()`, `x.to_int()` (cuts toward zero, 
 3.to_float()                           # -> 3.0
 [1, 2] == [1, 2] and 3 not in [1, 2]   # -> true
 (-3.7).to_int()                        # -> -3
+3.14159.to_fixed(2)                    # -> 3.14
+"$" + 1234.5.to_fixed(2)               # -> $1234.50
+2.5.to_fixed(0)                        # -> 2
+1.5.to_fixed(16)                       # -> panic: digits must be 0 to 15
 (-5).to_str() + "!"                    # -> -5!
 true.to_str()                          # -> true
 "42".to_int()                          # -> 42
@@ -208,6 +212,25 @@ fn main():
 - A name you declare hides a built-in function of that name (`min`, `max`, `abs`; a variable also `print`). You cannot declare a function named `print`,
   `error`, `copy`, `channel` or `spawn`.
 - Very deep recursion (hundreds of thousands of calls) ends in `panic: stack overflow`; use a loop with a list as a stack there.
+
+Constants, visible in every function of the file and as `file.NAME` in others:
+
+```ruster
+let MAX_SIZE = 100
+let TITLE: str = "Snake"                 # the type may be left out
+let GRAVITY = -9.81
+
+fn area(side: int) -> int: return min(side, MAX_SIZE) * MAX_SIZE
+
+fn main():
+    print(f"{TITLE}: {area(7)}")         # -> Snake: 700
+    print(GRAVITY * 2.0)                 # -> -19.62
+    let MAX_SIZE = 5                     # a variable or parameter of the same name hides the constant
+    print(MAX_SIZE)                      # -> 5
+```
+
+The value is one `int`, `float`, `bool` or `str` literal, with `-` for a negative number. For a list, a struct or a calculated value write a function without parameters. A constant cannot be
+assigned, cannot have the name of a function, struct, enum, module or built-in function of the file, and cannot stand as a `match` arm: use `if`.
 
 ## 6. Statements
 
@@ -380,6 +403,7 @@ fn main():
 | `for i in range(0, n, 2)` | `var i = 0`, `while i < n:`, and `i += 2` at the end of the body |
 | `for i, x in enumerate(xs)` | `for i in 0..xs.len():` and `let x = xs[i]` |
 | `for k, v in d.items()`, `list(d.values())` | `for k in d:` and `let v = d[k]`, `d.values()` |
+| `f"{x}: {p.name!r}"`, `"{} {}".format(a, b)` | `f"{x}: {[p.name]}"` (in a list a text has quotes), `f"{a} {b}"` |
 | `d.get(k, 0)` | `if let v = d.get(k): n = v` after `var n = 0` |
 | `d[k] = d.get(k, 0) + 1` | `if k in d: d[k] += 1` and `else: d[k] = 1` |
 | `k in d`, `x not in xs`, `"a" in s`, `p == q`, `print(p)` | the same |
@@ -390,6 +414,7 @@ fn main():
 | `[f(x) for x in xs if c]` | `let out: list[T] = []`, a loop with `out.push(...)` |
 | `s.split()`, `s.strip()`, `s.lower()`, `", ".join(xs)` | `s.split(" ")` and skip empty parts, `s.trim()`, `s.lower()`, `xs.join(", ")` |
 | `"-" * 20`, `s[::-1]`, `chr`, `ord` | `"-".repeat(20)`, a loop; no `chr` or `ord`, see below |
+| `f"{x:.2f}"`, `"%.2f" % x`, `str(round(x, 2))` | `x.to_fixed(2)` |
 | `a if c else b` | `var x = b` then `if c: x = a` |
 | `try/except`, `raise ValueError("m")` | `match f():` with `ok`/`err`, `return error("m")` |
 | `(a, b)` as a result, `a, b = b, a` | a `struct`; `let t = a`, `a = b`, `b = t` |
@@ -410,8 +435,8 @@ fn main():
 | `Shape::Circle { r: 2 }`, `mod::f()` | `Shape.Circle(r: 2)`, `mod.f()` |
 | `&x`, `clone()`, lifetimes, `impl`, traits, macros | nothing, `copy(x)`, nothing, functions |
 
-Things without a counterpart: a constant is a function, `fn max_size() -> int: return 100`. "One of several kinds" is an `enum`, a set is a `map[T, bool]`, bit operations are arithmetic (`x * 8`, `x / 8`, `x % 8`). For
-data files use simple lines such as `name;value` with `split`. There are no regular expressions, JSON, dates, HTTP, other programs, databases, images, sound, second windows, or
+Things without a counterpart: "One of several kinds" is an `enum`, a set is a `map[T, bool]`, bit operations are arithmetic (`x * 8`, `x / 8`, `x % 8`). For
+data files use simple lines such as `name;value` with `split`. There are no regular expressions, JSON, dates, HTTP, other programs, databases, sound, second windows, or
 input without Enter in the console.
 
 Small helpers to copy into a program:
@@ -519,7 +544,7 @@ fn run(args: list[str]) -> !:
         items.push(args.slice(1, args.len()).join(" "))
     elif args[0] == "done" and args.len() == 2:
         if let n = args[1].to_int():
-            if n < 1 or n > items.len(): return error("no item " + n.to_str())
+            if n < 1 or n > items.len(): return error(f"no item {n}")
             print("done:", items.remove(n - 1))
         else:
             return error("not a number: " + args[1])
@@ -568,7 +593,7 @@ fn number(p: Parser) -> Expr!:
         digits += p.chars[p.pos]
         p.pos += 1
     if let n = digits.to_int(): return Expr.Num(value: n)
-    return error("expected a number at " + p.pos.to_str())
+    return error(f"expected a number at {p.pos}")
 
 fn product(p: Parser) -> Expr!:
     var left = try number(p)
@@ -647,7 +672,7 @@ fn main():
         for line in box.text().split("\n"):
             for w in line.split(" "):
                 if w.trim() != "": n += 1
-        ui.alert(n.to_str() + " words")
+        ui.alert(f"{n} words")
     )
     win.run()
 ```
@@ -705,7 +730,7 @@ fn main():
     )
     win.every(1000, fn():
         g.seconds = max(0, g.seconds - 1)
-        info.set_text("Gold: " + g.found.to_str() + "   seconds left: " + g.seconds.to_str())
+        info.set_text(f"Gold: {g.found}   seconds left: {g.seconds}")
     )
     win.run()
 ```
@@ -799,7 +824,7 @@ Operators, strongest first. All two-sided ones group to the left, except that le
 | 1 | `x.f` `x.m()` `x[i]` | |
 | 2 | `-x`, `try x` | `int`, `float`; `T!` |
 | 3 | `*` `/` `%` | two `int`, or two `float` (not `%`) |
-| 4 | `+` `-` | two `int`, two `float`; `+` also two `str` |
+| 4 | `+` `-` | two `int`, two `float`; `+` also two `str` or two lists of the same type |
 | 5 | `==` `!=` `<` `<=` `>` `>=` `in` `not in` | `<` and the like: two `int`, `float` or `str`; `==` `!=`: two values of the same type; `x in xs`: see below |
 | 6 | `not x` | `bool` |
 | 7 | `and` | `bool`; the right side runs only if needed |
@@ -817,6 +842,20 @@ Traps that follow from it: `-5.to_str()` means `-(5.to_str())`, write `(-5).to_s
   `and` `or` `not` `true` `false` `none` `some` `try` `ok` `err`. Everything else is free: `type`, `end`, `class` and `list` are normal names.
 - `int` literals: digits only (`1000`, no `1_000`, no `0xff`). `float` literals: `1.5`, `2.0`, `1e5`, `2.5e-3`; not `1.` or `.5`.
 - `str` literals: `"..."` on one line with the escapes `\n` `\t` `\r` `\\` `\"` and no others. Any Unicode text may stand in them.
+- f-strings: `f"..."`, with the `f` right before the quote, has the same escapes; `{expression}` puts in the text that `print` writes for the value, `{{` and `}}` are
+  braces. The expression may contain quotes, brackets and other f-strings, stands on one line and is worked out from left to right. The result is a `str`; an f-string cannot
+  be a `match` arm. A plain `"{x}"` stays as it is.
+
+<!-- check: values -->
+```ruster
+let n = 3
+let ages = {"Ada": 36}
+f"{n} items, {n * 2} parts"            # -> 3 items, 6 parts
+f"{ages["Ada"]} {ages.get("Tom")}"     # -> 36 none
+f"{{n}} is {n}, half is {n.to_float() / 2.0}"        # -> {n} is 3, half is 1.5
+f"{["a", "b"]} {"a"}"                  # -> ["a", "b"] a
+f"<{f"{n}".len()}>" + "{n}"            # -> <1>{n}
+```
 
 ## 12. Built-in functions and methods
 
@@ -964,8 +1003,10 @@ stock["bag"]                           # -> panic: key not found
 stock["bag"] += 1                      # -> panic: key not found
 ```
 
-`int` also has `to_float()`, `float` has `to_int()`, optionals and results have `unwrap()`. No other methods.
-`round`, `sqrt`, `pow`, `sin` and the like are in `math` (section 13); two decimals: `math.round(x * 100.0) / 100.0`.
+`int` also has `to_float()`, `float` has `to_int()` and `to_fixed(n)`, optionals and results have `unwrap()`. No other methods.
+`x.to_fixed(n)` is a `str` with exactly `n` digits after the point (0 to 15, else it panics; 0: no point), rounded from the exact value: `2.5.to_fixed(0)` is `2`, a tie goes to the even digit;
+`nan` and `inf` as `print` shows them; never `-0.00`.
+`round`, `sqrt`, `pow`, `sin` and the like are in `math` (section 13); a rounded number: `math.round(x * 100.0) / 100.0`.
 
 ## 13. Modules of the standard library
 
@@ -1115,24 +1156,29 @@ Complete programs: Notes window, Treasure hunt and Paint window in section 10.
 
 | Type | Made by | Methods |
 |---|---|---|
-| `ui.Window`, `ui.Box` | `ui.window(title: str, w: int, h: int) -> ui.Window`; `row()`, `column()` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `label(text: str) -> ui.Label`, `input() -> ui.Input`, `checkbox(label: str) -> ui.CheckBox`, `listbox() -> ui.ListBox`, `dropdown(items: list[str]) -> ui.DropDown`, `row() -> ui.Box`, `column() -> ui.Box` |
-| `ui.Window` also | | `run()`, `close()`, `set_title(s: str)`, `menu(title: str) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))`, `on_close(f: fn() -> bool)` |
-| `ui.TextBox` | `textbox()`: many lines | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `focus()` |
-| `ui.Input` | `input()`: one line | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `on_enter(f: fn())`, `focus()` |
-| `ui.Label` | `label(text)` | `text() -> str`, `set_text(s: str)` |
-| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()`, `set_text(s: str)`, `set_enabled(on: bool)`, `focus()` |
+| `ui.Window`, `ui.Box` | `ui.window(title: str, w: int, h: int) -> ui.Window`; `row()`, `column()` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `label(text: str) -> ui.Label`, `input() -> ui.Input`, `checkbox(label: str) -> ui.CheckBox`, `listbox() -> ui.ListBox`, `dropdown(items: list[str]) -> ui.DropDown`, `row() -> ui.Box`, `column() -> ui.Box`; `ui.Box` also `set_width(w: int)` |
+| `ui.Window` also | | `run()`, `close()`, `set_title(s: str)`, `menu(title: str) -> ui.Menu`, `every(ms: int, f: fn()) -> ui.Timer`, `on_key(f: fn(str))`, `on_close(f: fn() -> bool)` |
+| `ui.TextBox` | `textbox()`: many lines | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `focus()`, `set_width(w: int)` |
+| `ui.Input` | `input()`: one line | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `on_enter(f: fn())`, `focus()`, `set_width(w: int)` |
+| `ui.Label` | `label(text)` | `text() -> str`, `set_text(s: str)`, `set_color(r: int, g: int, b: int)`, `set_size(px: int)` |
+| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()`, `set_text(s: str)`, `set_enabled(on: bool)`, `focus()`, `set_width(w: int)` |
 | `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(on: bool)`, `on_change(f: fn())`, `focus()` |
-| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())`, `focus()` |
-| `ui.DropDown` | `dropdown(items)` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `focus()` |
+| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())`, `focus()`, `set_width(w: int)` |
+| `ui.DropDown` | `dropdown(items)` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `focus()`, `set_width(w: int)` |
 | `ui.Menu` | `win.menu(title)` | `item(label: str, f: fn())`, `separator()` |
-| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r: int, g: int, b: int)`, `line(x1: int, y1: int, x2: int, y2: int)`, `rect(x: int, y: int, w: int, h: int)`, `fill_rect(x: int, y: int, w: int, h: int)`, `circle(x: int, y: int, r: int)`, `fill_circle(x: int, y: int, r: int)`, `text(x: int, y: int, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))` |
+| `ui.Timer` | `win.every(ms, f)` | `stop()`, `set_ms(ms: int)` |
+| `ui.Image` | `ui.load_image(path)` | `width() -> int`, `height() -> int` |
+| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r: int, g: int, b: int)`, `line(x1: int, y1: int, x2: int, y2: int)`, `rect(x: int, y: int, w: int, h: int)`, `fill_rect(x: int, y: int, w: int, h: int)`, `circle(x: int, y: int, r: int)`, `fill_circle(x: int, y: int, r: int)`, `text(x: int, y: int, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))`, `on_release(f: fn(int, int))`, `text_size(px: int)`, `text_width(s: str) -> int`, `line_width(px: int)`, `image(img: ui.Image, x: int, y: int)`, `image_scaled(img: ui.Image, x: int, y: int, w: int, h: int)`, `set_width(w: int)` |
 
-Functions: `ui.alert(msg: str)` shows a message with OK; `ui.ask(msg: str) -> bool` asks Yes/No; `ui.open_file() -> str?` and `ui.save_file(name: str) -> str?` let the user
-choose a file (`none` = cancelled). They wait for the answer.
+Functions: `ui.alert(msg: str)` shows a message with OK; `ui.ask(msg: str) -> bool` asks Yes/No; `ui.choose(msg: str, options: list[str]) -> int?` has one button for
+each option and gives the index of the pressed one (`none` = closed; Enter presses the first; an empty list panics); `ui.open_file() -> str?` and `ui.save_file(name: str) -> str?` let the user
+choose a file (`none` = cancelled). They wait for the answer. `ui.load_image(path: str) -> ui.Image!` loads a PNG, JPEG, BMP or GIF (its first picture); the errors are
+`cat.png: file not found` and `cat.png: not a picture`. Load a picture once, before `on_draw`, and keep it in a variable.
 
 - Layout: widgets of a window or `column()` stand below each other in the order they are made, at full width; text boxes, canvases and list boxes share the
-  free height. In a `row()` they stand side by side: buttons, labels and checkboxes as wide as their text, the others share the rest. Boxes can hold boxes. There is no way
-  to set positions, sizes, colours or fonts of widgets. A label may have several lines (`\n`).
+  free height. In a `row()` they stand side by side: buttons, labels and checkboxes as wide as their text, the others share the rest. Boxes can hold boxes. `set_width(200)`
+  makes a part of a row exactly that wide, for example a list beside a text box; `set_width(0)` goes back to the rule. In a column it does nothing. A label may have several
+  lines (`\n`), a colour and a size. There is no way to set positions or fonts, or colours of other widgets.
 - Handlers may use and change the variables of `main`, close the window or make new widgets. Show errors with `ui.alert`.
 - `set_text`, `set_checked`, `select` and `set_items` called by the program do not run handlers. `button.click()` does.
 - `selected()` is `none` if nothing is selected. `select(i)` out of range panics `index out of bounds`. A drop-down starts at item 0, also after `set_items`; a list box
@@ -1144,9 +1190,12 @@ choose a file (`none` = cancelled). They wait for the answer.
 - `focus()` gives a widget the keyboard. Before `run()` it chooses the widget that has it first; without it that is the first text box or input. A click on a canvas takes the
   keyboard from the widget that had it, so that `on_key` gets the keys. `set_text` puts the cursor at the end of an input and at the start of a text box.
 - `every(ms, f)` calls `f` again and again until the window closes: for animation and clocks, with `cv.redraw()`, and to ask a channel for news from a thread with `try_recv()`. `ms` must be at least 1.
+  Keep its result to change it: `let t = win.every(500, f)`, then `t.stop()` (for good) or `t.set_ms(100)` (a new interval, starting now), also inside `f`.
 - Drawing works only inside `on_draw` (else panic `draw outside on_draw`). `on_draw` paints everything new each time on white, starting with black. To change
-  the picture change your variables and call `cv.redraw()`. `width()`, `height()` and coordinates are `int`, from the top left corner; colours 0 to 255. `on_drag` may give
-  coordinates outside the canvas.
+  the picture change your variables and call `cv.redraw()`. `width()`, `height()` and coordinates are `int`, from the top left corner; colours 0 to 255. `on_drag` and
+  `on_release` (the button goes up after a click on the canvas) may give coordinates outside the canvas.
+- `text_size(px)` and `line_width(px)` (for `line`, `rect` and `circle`, with round ends) hold until the end of this `on_draw`. Center a text with
+  `cv.text((cv.width() - cv.text_width(s)) / 2, y, s)`. `image` draws one pixel per unit; `image_scaled` stretches the picture to `w` x `h`, so keep its proportions yourself.
 - After the window is closed every widget method panics `the window is closed`. A second `ui.window` panics `only one window is supported`. Only the main thread may use `ui`.
 - On Windows such a program has no console: `print` shows nothing. Use a label, a text box or `ui.alert`.
 
@@ -1175,6 +1224,8 @@ let s = Shape.Empty
 count = 1  # error: unknown name 'count'  # fix: let count = 1
 xs = [3]  # error: cannot assign to let variable 'xs'
 print("n: " + 5)  # error: expected str, found int (use '.to_str()' to make it text)  # fix: print("n: " + 5.to_str())
+print(f"n: {5.0:.2f}")  # error: expected `}`, found `:` (there are no format codes; for 2 digits after the point write 'x.to_fixed(2)')  # fix: print(f"n: {5.0.to_fixed(2)}")
+print(f"a } b")  # error: a single `}` in an f-string (write `}}` for a brace)  # fix: print(f"a }} b")
 print(p.x / 2.0)  # error: cannot divide int and float  # fix: print(p.x.to_float() / 2.0)
 let a: float = 1  # error: expected float, found int  # fix: let a: float = 1.0
 print(o + 1)  # error: cannot add int? and int  # fix: if let n = o: print(n + 1)
@@ -1241,7 +1292,8 @@ fn main():
         print(1))  # error: expected end of line, found `)`
 ```
 
-Others: ``expected `fn`, `struct` or `enum`, found ...`` (a statement or variable at the left edge); `main must take no parameters and return nothing`; `inconsistent indentation`;
+Others: ``expected `fn`, `struct` or `enum`, found ...`` (a statement at the left edge); `a top-level let needs a plain value`; `var is not allowed outside functions; pass the value or use a struct`;
+`cannot assign to the constant 'X'`; `main must take no parameters and return nothing`; `inconsistent indentation`;
 `tabs are not allowed for indentation`; `expected an indented block, found ...` (an empty block); `use must be at the top of the file`; `cannot find module 'x' (looked for x.rus)`;
 `struct 'A' contains itself` (make the field `A?` or a list); `map key must be int or str`; `cannot sort list[P] (use sort_by)`; `cannot search list[fn()]` (functions cannot be compared);
 `sort_by needs a function with a bool result (write ...)`; `'x' is a module name`, `'X' is an enum name` (rename the variable);
@@ -1261,11 +1313,12 @@ A panic prints `panic at app.rus:12: index out of bounds` to stderr and ends the
 | `integer overflow` | `+ - * / abs`, unary `-`, results outside 64 bits | smaller numbers, `%`, `float` |
 | `division by zero` | `/` or `%` on `int` | test the divisor |
 | `float out of range` | `to_int()` of `inf`, `nan` or a huge number | test the divisor first |
+| `digits must be 0 to 15` | `x.to_fixed(n)` | a fixed number of digits |
 | `empty separator`, `cannot replace an empty str` | `split("")`, `replace("", x)` | `for c in s:` for characters |
 | `random.int needs lo <= hi` | `random.int(0, xs.len() - 1)` with an empty list | test the length |
 | `channel is closed` | `send` after `close()` | close after the last sender has finished |
 | `stack overflow` (without a line) | endless or very deep recursion | a loop with a list as a stack |
-| `the window is closed`, `draw outside on_draw`, `only one window is supported`, `ui can only be used on the main thread`, `timer needs at least 1 ms` | see Windows | |
+| `the window is closed`, `draw outside on_draw`, `only one window is supported`, `ui can only be used on the main thread`, `timer needs at least 1 ms`, `choose needs at least one option` | see Windows | |
 
 ## 19. The typo fixer
 

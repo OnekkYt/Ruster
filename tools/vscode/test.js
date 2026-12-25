@@ -53,7 +53,42 @@ const mark = d => [d.severity, d.range.start.line + 1, d.range.start.character, 
 const save = async p => { state.shown = []; await on.save(doc(p)); return (marks.get(p) ?? []).map(mark); };
 const command = async (name, p) => { state.shown = []; state.tasks = []; state.editor = { document: doc(p) }; await commands[name](); };
 
+// The colours of one line: [text, scopes] of each piece, as VS Code finds them for this grammar.
+function colours(line) {
+  const g = require('./syntaxes/ruster.tmLanguage.json');
+  const flat = ps => ps.flatMap(p => p.include ? flat([g.repository[p.include.slice(1)]]) : p.begin || p.match ? [p] : flat(p.patterns));
+  const at = (re, i) => { const r = new RegExp(re, 'g'); r.lastIndex = i; return r.exec(line); };
+  const out = [];
+  const stack = [{ patterns: g.patterns }];
+  const add = (text, ...names) => { if (text) out.push([text, stack.map(r => r.name).concat(names).filter(Boolean).join(' ')]); };
+  for (let i = 0; ;) {
+    const top = stack[stack.length - 1];
+    const tries = flat(top.patterns).map(p => [at(p.begin ?? p.match, i), p]);
+    if (top.end) tries.unshift([at(top.end, i), undefined]);
+    const [m, rule] = tries.filter(t => t[0]).reduce((a, b) => b[0].index < a[0].index ? b : a, [{ index: line.length, 0: '' }]);
+    add(line.slice(i, m.index));
+    if (m.index === line.length) return out;
+    i = m.index + m[0].length;
+    if (!rule) { add(m[0], top.captures?.[0].name); stack.pop(); }
+    else if (rule.begin) { stack.push(rule); add(m[0], rule.captures?.[0].name); }
+    else add(m[0], rule.name ?? 'captures');
+  }
+}
+
 async function main() {
+  // f-strings: the code between the braces has the colours of code, also with quotes and braces in it
+  const string = 'string.quoted.double.interpolated.ruster', code = `${string} meta.embedded.line.ruster`;
+  const edge = `${code} punctuation.section.embedded.ruster`, escape = `${string} constant.character.escape.ruster`;
+  assert.deepStrictEqual(colours('f"a{{b {n + 1}\\n"'), [
+    ['f"', string], ['a', string], ['{{', escape], ['b ', string], ['{', edge], ['n', `${code} variable.other.ruster`], [' ', code],
+    ['+', `${code} keyword.operator.arithmetic.ruster`], [' ', code], ['1', `${code} constant.numeric.integer.ruster`], ['}', edge], ['\\n', escape], ['"', string],
+  ]);
+  const inner = colours('print(f"{ {"}": f"{m["a"]}"} }!", x)');
+  assert.deepStrictEqual(inner.filter(p => p[1] === string).map(p => p[0]), ['f"', '!', '"']);
+  assert.deepStrictEqual(inner.filter(p => p[0] === 'a').map(p => p[1]), [`${code} ${code} string.quoted.double.ruster`]);
+  assert.deepStrictEqual(inner[inner.length - 2], ['x', 'variable.other.ruster']);
+  assert.ok(colours('if"a"').every(p => !p[1].includes('interpolated')) && colours('af"a"')[0][1] === 'variable.other.ruster');
+
   const grammar = JSON.stringify(require('./syntaxes/ruster.tmLanguage.json')).match(/[a-z]+/g);
   const keywords = /KEYWORDS: &\[&str\] = &\[([^\]]*)\]/.exec(fs.readFileSync(path.join(root, 'src', 'lexer.rs'), 'utf8'))[1].match(/\w+/g);
   assert.deepStrictEqual(keywords.filter(k => !grammar.includes(k)), []);

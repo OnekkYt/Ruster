@@ -1,0 +1,4 @@
+# error: 4:11: error: 'LIMIT' is not a function
+let LIMIT = 1
+fn main():
+    print(LIMIT(2))

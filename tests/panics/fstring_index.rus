@@ -1,0 +1,8 @@
+# panic: index out of bounds
+fn at(xs: list[str], i: int) -> str:
+    return xs[i]
+
+fn main():
+    let xs = ["a" + 1.to_str()]
+    print(f"{xs}{at(xs, 0)}")
+    print(f"{xs} {f"{at(xs, 0)}{at(xs, 1)}"} {xs}")

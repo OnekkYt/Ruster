@@ -1,0 +1,5 @@
+# error: 4:1: error: 'P' is a struct name
+struct P:
+    x: int
+let P = 1
+fn main(): print(1)

@@ -1,0 +1,4 @@
+# error: 2:1: error: 'size' is a function name
+let size = 1
+fn size() -> int: return 1
+fn main(): print(1)

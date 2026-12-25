@@ -1,0 +1,3 @@
+# error: 3:13: error: expected `)`, found a string
+fn main():
+    print(f "a")

@@ -1,0 +1,8 @@
+# panic: choose needs at least one option
+use ui
+
+# Built with --leak-check: a question without an answer.
+fn main():
+    let win = ui.window("ui_panic_choose", 200, 100)
+    ui.choose("Which?", [])
+    win.run()
