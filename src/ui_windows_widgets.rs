@@ -1167,6 +1167,8 @@ fn rt_ui_choose(threaded: bool) -> Func {
         let (text, id, len) = (amp_wide(f, s), bin(f, BinOp::Add, i, first), f.vreg());
         f.push(CallImport(Some(len), "kernel32.dll", "lstrlenW", vec![text]));
         let len = dword(f, len);
+        let (blank, space) = (is(f, Cond::E, len, 0), k(f, 0x20));
+        when(f, blank, |f| f.push(Store8(text, 0, space))); // Windows shows no dialog at all with an empty button
         count_loop(f, len, 1, |f, j| {
             let off = bin(f, BinOp::Mul, j, two);
             let (at, low, high) = (bin(f, BinOp::Add, text, off), f.vreg(), f.vreg());
@@ -1174,7 +1176,6 @@ fn rt_ui_choose(threaded: bool) -> Func {
             f.push(Load8(high, at, 1));
             let below = is(f, Cond::L, low, 0x20);
             let control = cmp(f, Cond::G, below, high); // high 0 (any other is at least 1)
-            let space = k(f, 0x20);
             when(f, control, |f| f.push(Store8(at, 0, space)));
         });
         f.push(Store32(b, 0, id));
@@ -1182,9 +1183,13 @@ fn rt_ui_choose(threaded: bool) -> Func {
     });
     let (text, size, eight, (owner, title)) = (call(&mut f, "ui_wstr", vec![msg, zero]), k(&mut f, TD_SIZE), k(&mut f, 8), owner_and_title(&mut f));
     let (config, pressed, r) = (call(&mut f, "rt_mem_alloc", vec![size]), call(&mut f, "rt_mem_alloc", vec![eight]), f.vreg());
+    // TaskDialogIndirect wants no hidden parent: a window before run()
+    let visible = user(&mut f, "IsWindowVisible", vec![owner]); // 0 for no window
+    let visible = dword(&mut f, visible);
+    let parent = pick(&mut f, visible, owner, zero);
     let flags = k(&mut f, 0x1008); // TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW
     for (off, v) in [(0, size), (TD_FLAGS, flags), (TD_BUTTONS, n), (TD_DEFAULT, first)] { f.push(Store32(config, off, v)); }
-    for (off, v) in [(TD_PARENT, owner), (TD_TITLE, title), (TD_CONTENT, text), (TD_BUTTON_LIST, buttons)] { f.push(Store(config, off, v)); }
+    for (off, v) in [(TD_PARENT, parent), (TD_TITLE, title), (TD_CONTENT, text), (TD_BUTTON_LIST, buttons)] { f.push(Store(config, off, v)); }
     f.push(CallImport(None, "comctl32.dll", "TaskDialogIndirect", vec![config, pressed, zero, zero]));
     f.push(Load32(r, pressed, 0)); // IDCANCEL when closed; 0 when the window took the dialog with it, or it failed
     let i = bin(&mut f, BinOp::Sub, r, first);
@@ -1697,6 +1702,18 @@ mod tests {
         let used = [TD_PARENT, TD_FLAGS, TD_TITLE, TD_CONTENT, TD_BUTTONS, TD_BUTTON_LIST, TD_DEFAULT].map(|o| o as usize);
         assert_eq!((TD_SIZE as usize, &used[..]), (size_of::<T>(), &offs[..7]));
         assert_eq!((TD_BUTTON_SIZE as usize, TD_BUTTON_TEXT as usize), (size_of::<TASKDIALOG_BUTTON>(), offset_of!(TASKDIALOG_BUTTON, text)));
+    }
+
+    /// What Wine allows but Windows does not: an empty button text and a hidden parent.
+    #[test]
+    fn choose_keeps_to_the_rules_of_task_dialogs() {
+        let f = rt_ui_choose(false);
+        let at = |p: &dyn Fn(&crate::ir::Inst) -> bool| f.blocks.iter().flatten().position(|i| p(i)).unwrap();
+        let shown = at(&|i| matches!(i, CallImport(_, _, "TaskDialogIndirect", _)));
+        assert!(at(&|i| matches!(i, CallImport(_, _, "IsWindowVisible", _))) < shown);
+        assert!(at(&|i| matches!(i, Store8(_, 0, _))) < shown);
+        let owner = f.blocks.iter().flatten().find_map(|i| match i { CallImport(_, _, "IsWindowVisible", a) => Some(a[0]), _ => None }).unwrap();
+        assert!(!f.blocks.iter().flatten().any(|i| matches!(i, Store(_, TD_PARENT, v) if *v == owner)));
     }
 
     /// Every key code leads to its own name, a str object that is never freed.
