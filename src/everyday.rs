@@ -566,7 +566,8 @@ fn rt_str_repeat() -> Func {
     let (s, n, zero, size) = (f.param(0), f.param(1), k(&mut f, 0), f.vreg());
     let len = load(&mut f, s, 16);
     let (none, some, large, go) = (f.block(), f.block(), f.block(), f.block());
-    let c = cmp(&mut f, Cond::L, n, zero);
+    let (c, empty) = (cmp(&mut f, Cond::L, n, zero), cmp(&mut f, Cond::E, len, zero)); // "" must not loop n times
+    let c = bin(&mut f, BinOp::Or, c, empty);
     f.push(Branch(c, none, some));
     f.switch_to(none);
     f.push(Copy(n, zero));

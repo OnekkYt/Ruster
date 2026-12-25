@@ -98,6 +98,6 @@ fn main():
     print(ages.len())
 
     # str: repeat, count
-    print("ab".repeat(3) + "|" + "-".repeat(1) + "|" + "x".repeat(0) + "|" + "x".repeat(-5) + "|" + "".repeat(1000000) + "|")
+    print("ab".repeat(3) + "|" + "-".repeat(1) + "|" + "x".repeat(0) + "|" + "x".repeat(-5) + "|" + "".repeat(9223372036854775807) + "|")
     print("ż".repeat(20).len(), "0123456789".repeat(100000).len())
     print("aaaa".count("aa"), "one two".count("o"), "".count("x"), "abc".count("abcd"), "żółw żółw".count("żółw"))
