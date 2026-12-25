@@ -64,8 +64,10 @@ fn main():
     last.on_draw(fn():
         step += 1
         if step == 1:
-            bad = bad + near("width of a canvas in a column", wide.width(), 584)
-            bad = bad + near("width of a", a.width(), (584 - 16) / 3)
+            # The window may open maximized (it did on a real PC), so the expected sizes come from its real width.
+            let w = wide.width()
+            if w < 582: bad = bad + "the window is too narrow: " + w.to_str() + "; "
+            bad = bad + near("width of a", a.width(), (w - 16) / 3)
             bad = bad + near("width of b", b.width(), a.width())
             bad = bad + near("width of c", c.width(), a.width())
             bad = bad + near("width of d", d.width(), a.width())
@@ -77,13 +79,13 @@ fn main():
             bad = bad + near("height of the fourth row", t.height(), wide.height())
             bad = bad + near("height of the last canvas", last.height(), wide.height())
             # 6 gaps and 2 margins of 8, one line with an input, one with a checkbox
-            bad = bad + between("height of the one-line rows", 500 - 16 - 48 - 5 * wide.height(), 25, 90)
+            if w < 600: bad = bad + between("height of the one-line rows", 500 - 16 - 48 - 5 * wide.height(), 25, 90)
             bad = bad + near("canvas beside empty boxes", q.height(), p.height())
             bad = bad + near("width beside empty boxes", q.width(), p.width())
-            bad = bad + near("four columns", p.width(), (584 - 24) / 4)
+            bad = bad + near("four columns", p.width(), (w - 24) / 4)
             bad = bad + between("one line", p.height() - r.height() - 8, 10, 40)
             bad = bad + between("two more lines", r.height() - s.height(), 20, 60)
-            bad = bad + between("a canvas beside a short button", t.width(), 584 - 8 - 110, 584 - 8 - 75)
+            bad = bad + between("a canvas beside a short button", t.width(), w - 8 - 110, w - 8 - 75)
             one.set_text("1\n2\n3")
             last.redraw()
         elif step == 2:

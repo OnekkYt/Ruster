@@ -66,22 +66,25 @@ fn main():
 
     var step = 0
     var bad = ""
+    var w = 0
     whole.on_draw(fn():
         step += 1
         if step == 1:
+            # The window may open maximized (it did on a real PC), so the expected sizes come from its real width.
+            w = whole.width()
+            if w < 782: bad = bad + "the window is too narrow: " + w.to_str() + "; "
             bad = bad + near("a", a.width(), 200)
-            bad = bad + near("b", b.width(), (784 - 200 - 60 - 24) / 2)
+            bad = bad + near("b", b.width(), (w - 200 - 60 - 24) / 2)
             bad = bad + near("d", d.width(), b.width())
-            bad = bad + near("rest", rest.width(), 784 - 100 - 110 - 120 - 130 - 32)
+            bad = bad + near("rest", rest.width(), w - 100 - 110 - 120 - 130 - 32)
             bad = bad + near("in_left", in_left.width(), 150)
             bad = bad + near("in_right", in_right.width(), 170)
             bad = bad + near("in_last", in_last.width(), 90)
-            bad = bad + near("middle", middle.width(), 784 - 150 - 170 - 90 - 24)
+            bad = bad + near("middle", middle.width(), w - 150 - 170 - 90 - 24)
             bad = bad + near("w1", w1.width(), 700)
             bad = bad + near("w2", w2.width(), 500)
-            bad = bad + near("whole", whole.width(), 784)
             if tiny.width() != 1: bad = bad + "tiny is " + tiny.width().to_str() + "; "
-            bad = bad + near("beside", beside.width(), 784 - 1 - 8)
+            bad = bad + near("beside", beside.width(), w - 1 - 8)
             # back to the normal rule, and new widths
             a.set_width(0)
             button.set_width(100)
@@ -94,13 +97,13 @@ fn main():
             whole.redraw()
         elif step == 2:
             bad = bad + near("b with a new width", b.width(), 120)
-            bad = bad + near("a after 0", a.width(), (784 - 100 - 120 - 24) / 2)
+            bad = bad + near("a after 0", a.width(), (w - 100 - 120 - 24) / 2)
             bad = bad + near("d beside it", d.width(), a.width())
-            bad = bad + near("in_left after 0", in_left.width(), (784 - 170 - 24) / 3)
+            bad = bad + near("in_left after 0", in_left.width(), (w - 170 - 24) / 3)
             bad = bad + near("in_last after 0", in_last.width(), in_left.width())
             bad = bad + near("middle beside them", middle.width(), in_left.width())
             bad = bad + near("in_right as before", in_right.width(), 170)
-            bad = bad + near("tiny after 0", tiny.width(), (784 - 8) / 2)
+            bad = bad + near("tiny after 0", tiny.width(), (w - 8) / 2)
             win.close()
     )
     win.run()
