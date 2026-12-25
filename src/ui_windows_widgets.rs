@@ -50,6 +50,17 @@ const OFN_FILE: i32 = 48;
 const OFN_MAX_FILE: i32 = 56;
 const OFN_INITIAL_DIR: i32 = 80;
 const OFN_FLAGS: i32 = 96;
+/// TASKDIALOGCONFIG and TASKDIALOG_BUTTON, packed to 1 byte and checked against the C declarations in the tests.
+const TD_SIZE: i64 = 160;
+const TD_PARENT: i32 = 4;
+const TD_FLAGS: i32 = 20;
+const TD_TITLE: i32 = 28;
+const TD_CONTENT: i32 = 52;
+const TD_BUTTONS: i32 = 60;
+const TD_BUTTON_LIST: i32 = 64;
+const TD_DEFAULT: i32 = 72;
+const TD_BUTTON_SIZE: i64 = 12; // the id at 0
+const TD_BUTTON_TEXT: i32 = 4;
 /// Room for a chosen path, in UTF-16 units.
 const PATH_UNITS: i64 = 32768;
 
@@ -1089,6 +1100,72 @@ fn ui_dialog_owner() -> Func {
     f.finish()
 }
 
+/// ui_dialog_owner() and the title for its dialog, that of the window (to be freed) or "Ruster" without one.
+fn owner_and_title(f: &mut FnBuilder) -> (V, V) {
+    let (owner, title) = (call(f, "ui_dialog_owner", vec![]), data(f, "ui_alert_title"));
+    when(f, owner, |f| {
+        let n = user(f, "GetWindowTextLengthW", vec![owner]);
+        let (n, one) = (dword(f, n), k(f, 1));
+        let room = bin(f, BinOp::Add, n, one);
+        let size = bin(f, BinOp::Add, room, room);
+        f.push(Call(Some(title), "rt_mem_alloc".into(), vec![size]));
+        f.push(CallImport(None, USER32, "GetWindowTextW", vec![owner, title, room]));
+    });
+    (owner, title)
+}
+
+/// rt_ui_choose(msg, options, loc) -> int?: a task dialog with a button for each option, the first one the default. A line break
+/// in an option becomes a space: a button has one line.
+fn rt_ui_choose(threaded: bool) -> Func {
+    let mut f = FnBuilder::new("rt_ui_choose", 3);
+    let (msg, options, loc) = (f.param(0), f.param(1), f.param(2));
+    main_thread_only(&mut f, threaded, loc);
+    let (n, zero) = (load(&mut f, options, 16), k(&mut f, 0));
+    let empty = is(&mut f, Cond::E, n, 0);
+    panic_if(&mut f, empty, "msg_ui_choose", loc);
+    let (each, first, two) = (k(&mut f, TD_BUTTON_SIZE), k(&mut f, FIRST_ID), k(&mut f, 2)); // ids above IDCANCEL
+    let size = bin(&mut f, BinOp::Mul, n, each);
+    let buttons = call(&mut f, "rt_mem_alloc", vec![size]);
+    let button = |f: &mut FnBuilder, i: V| { let off = bin(f, BinOp::Mul, i, each); bin(f, BinOp::Add, buttons, off) };
+    count_loop(&mut f, n, 1, |f, i| {
+        let (a, b) = (elem_at(f, options, i), button(f, i));
+        let s = load(f, a, 0);
+        let (text, id, len) = (amp_wide(f, s), bin(f, BinOp::Add, i, first), f.vreg());
+        f.push(CallImport(Some(len), "kernel32.dll", "lstrlenW", vec![text]));
+        let len = dword(f, len);
+        count_loop(f, len, 1, |f, j| {
+            let off = bin(f, BinOp::Mul, j, two);
+            let (at, low, high) = (bin(f, BinOp::Add, text, off), f.vreg(), f.vreg());
+            f.push(Load8(low, at, 0));
+            f.push(Load8(high, at, 1));
+            let below = is(f, Cond::L, low, 0x20);
+            let control = cmp(f, Cond::G, below, high); // high 0 (any other is at least 1)
+            let space = k(f, 0x20);
+            when(f, control, |f| f.push(Store8(at, 0, space)));
+        });
+        f.push(Store32(b, 0, id));
+        f.push(Store(b, TD_BUTTON_TEXT, text));
+    });
+    let (text, size, eight, (owner, title)) = (call(&mut f, "ui_wstr", vec![msg, zero]), k(&mut f, TD_SIZE), k(&mut f, 8), owner_and_title(&mut f));
+    let (config, pressed, r) = (call(&mut f, "rt_mem_alloc", vec![size]), call(&mut f, "rt_mem_alloc", vec![eight]), f.vreg());
+    let flags = k(&mut f, 0x1008); // TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW
+    for (off, v) in [(0, size), (TD_FLAGS, flags), (TD_BUTTONS, n), (TD_DEFAULT, first)] { f.push(Store32(config, off, v)); }
+    for (off, v) in [(TD_PARENT, owner), (TD_TITLE, title), (TD_CONTENT, text), (TD_BUTTON_LIST, buttons)] { f.push(Store(config, off, v)); }
+    f.push(CallImport(None, "comctl32.dll", "TaskDialogIndirect", vec![config, pressed, zero, zero]));
+    f.push(Load32(r, pressed, 0)); // IDCANCEL when closed; 0 when the window took the dialog with it, or it failed
+    let i = bin(&mut f, BinOp::Sub, r, first);
+    count_loop(&mut f, n, 1, |f, i| {
+        let b = button(f, i);
+        let text = load(f, b, TD_BUTTON_TEXT);
+        f.push(Call(None, "rt_mem_free".into(), vec![text]));
+    });
+    when(&mut f, owner, |f| f.push(Call(None, "rt_mem_free".into(), vec![title])));
+    for p in [buttons, text, config, pressed] { f.push(Call(None, "rt_mem_free".into(), vec![p])); }
+    let some = cmp(&mut f, Cond::B, i, n); // unsigned
+    crate::runtime::ret_int_opt(&mut f, i, some);
+    f.finish()
+}
+
 /// rt_ui_alert(msg, loc): an OK box. rt_ui_ask(msg, loc) -> bool: a Yes/No box. Modal to the window while it is open,
 /// and with its title.
 fn rt_ui_message(name: &str, flags: i64, answer: bool, threaded: bool) -> Func {
@@ -1097,15 +1174,7 @@ fn rt_ui_message(name: &str, flags: i64, answer: bool, threaded: bool) -> Func {
     main_thread_only(&mut f, threaded, loc);
     let zero = k(&mut f, 0);
     let t = call(&mut f, "ui_wstr", vec![msg, zero]);
-    let (owner, title, flags) = (call(&mut f, "ui_dialog_owner", vec![]), data(&mut f, "ui_alert_title"), k(&mut f, flags));
-    when(&mut f, owner, |f| {
-        let n = user(f, "GetWindowTextLengthW", vec![owner]);
-        let (n, one) = (dword(f, n), k(f, 1));
-        let room = bin(f, BinOp::Add, n, one);
-        let size = bin(f, BinOp::Add, room, room);
-        f.push(Call(Some(title), "rt_mem_alloc".into(), vec![size]));
-        f.push(CallImport(None, USER32, "GetWindowTextW", vec![owner, title, room]));
-    });
+    let ((owner, title), flags) = (owner_and_title(&mut f), k(&mut f, flags));
     let r = user(&mut f, "MessageBoxW", vec![owner, t, title, flags]);
     when(&mut f, owner, |f| f.push(Call(None, "rt_mem_free".into(), vec![title])));
     f.push(Call(None, "rt_mem_free".into(), vec![t]));
@@ -1537,13 +1606,14 @@ pub(super) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_select("rt_ui_list_select", LB), rt_ui_select("rt_ui_drop_select", CB),
         rt_ui_set_width(), rt_ui_every(), rt_ui_timer_stop(), rt_ui_timer_set_ms(), rt_ui_menu(), rt_ui_menu_item(), rt_ui_menu_separator(),
         rt_ui_message("rt_ui_alert", 0, false, threaded), rt_ui_message("rt_ui_ask", 4, true, threaded), // MB_OK, MB_YESNO
-        rt_ui_file("rt_ui_open_file", false, threaded), rt_ui_file("rt_ui_save_file", true, threaded),
+        rt_ui_choose(threaded), rt_ui_file("rt_ui_open_file", false, threaded), rt_ui_file("rt_ui_save_file", true, threaded),
         rt_ui_circle("rt_ui_circle", false), rt_ui_circle("rt_ui_fill_circle", true)]);
     m.funcs.extend([("rt_ui_on_click", HANDLER), ("rt_ui_input_on_change", HANDLER), ("rt_ui_textbox_on_change", HANDLER), ("rt_ui_input_on_enter", HANDLER2),
         ("rt_ui_check_on_change", HANDLER), ("rt_ui_list_on_select", HANDLER), ("rt_ui_list_on_open", HANDLER2),
         ("rt_ui_drop_on_select", HANDLER), ("rt_ui_canvas_on_click", HANDLER2), ("rt_ui_on_drag", HANDLER3), ("rt_ui_on_release", HANDLER4),
         ("rt_ui_on_key", ON_KEY), ("rt_ui_on_close", ON_CLOSE)].map(|(name, off)| set_handler(name, off)));
     m.rodata.push(("msg_ui_timer".into(), lp(b"timer needs at least 1 ms")));
+    m.rodata.push(("msg_ui_choose".into(), lp(b"choose needs at least one option")));
     for (n, s) in [("ui_static_class", "STATIC"), ("ui_listbox_class", "LISTBOX"), ("ui_combobox_class", "COMBOBOX")] {
         m.rodata.push((n.into(), wide(s)));
     }
@@ -1572,6 +1642,27 @@ mod tests {
         assert_eq!((size_of::<O>(), offs), (152, [8, 48, 56, 80, 96, 104, 148]));
         assert_eq!((OFN_SIZE as usize, offs[0], offs[1]), (size_of::<O>(), OFN_OWNER as usize, OFN_FILE as usize));
         assert_eq!((offs[2], offs[3], offs[4]), (OFN_MAX_FILE as usize, OFN_INITIAL_DIR as usize, OFN_FLAGS as usize));
+    }
+
+    /// commctrl.h (between pshpack1.h and poppack.h), for x64
+    #[repr(C, packed)]
+    struct TASKDIALOGCONFIG { cb_size: u32, parent: usize, instance: usize, flags: i32, common_buttons: i32, window_title: usize,
+        main_icon: usize, main_instruction: usize, content: usize, n_buttons: u32, buttons: usize, default_button: i32,
+        n_radio_buttons: u32, radio_buttons: usize, default_radio_button: i32, verification: usize, expanded_info: usize,
+        expanded_control: usize, collapsed_control: usize, footer_icon: usize, footer: usize, callback: usize, callback_data: isize,
+        width: u32 }
+    #[repr(C, packed)]
+    struct TASKDIALOG_BUTTON { id: i32, text: usize }
+
+    #[test]
+    fn taskdialogconfig_layout() {
+        type T = TASKDIALOGCONFIG;
+        let offs = [offset_of!(T, parent), offset_of!(T, flags), offset_of!(T, window_title), offset_of!(T, content), offset_of!(T, n_buttons),
+            offset_of!(T, buttons), offset_of!(T, default_button), offset_of!(T, width)];
+        assert_eq!((size_of::<T>(), offs), (160, [4, 20, 28, 52, 60, 64, 72, 156]));
+        let used = [TD_PARENT, TD_FLAGS, TD_TITLE, TD_CONTENT, TD_BUTTONS, TD_BUTTON_LIST, TD_DEFAULT].map(|o| o as usize);
+        assert_eq!((TD_SIZE as usize, &used[..]), (size_of::<T>(), &offs[..7]));
+        assert_eq!((TD_BUTTON_SIZE as usize, TD_BUTTON_TEXT as usize), (size_of::<TASKDIALOG_BUTTON>(), offset_of!(TASKDIALOG_BUTTON, text)));
     }
 
     /// Every key code leads to its own name, a str object that is never freed.
