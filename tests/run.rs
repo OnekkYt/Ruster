@@ -2670,6 +2670,9 @@ mod linux_ui_tests {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack").join(format!("{name}.rus"));
         let bin = build_linux_ui(&src, true);
         let dir = temp_dir(name);
+        if name == "ui_images" {
+            for file in ["ui_images.png", "ui_images.jpg"] { std::fs::copy(src.with_file_name(file), dir.join(file)).unwrap(); }
+        }
         let out = run_xvfb(&bin, &dir);
         let txt = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2717,7 +2720,7 @@ mod linux_ui_tests {
     /// The self-tests of the milestone 9 widgets, layout and timers.
     #[test]
     fn linux_ui_widget_self_tests() {
-        for name in ["ui_layout", "ui_widgets", "ui_timer", "ui_close_focus"] {
+        for name in ["ui_layout", "ui_widgets", "ui_timer", "ui_close_focus", "ui_sizes", "ui_timers2", "ui_text_canvas", "ui_images"] {
             let (out, txt) = run_winpack_self_test(name);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!((out.status.code(), &*err, &*txt), (Some(0), "", "ok"), "{name}");
@@ -2726,6 +2729,8 @@ mod linux_ui_tests {
             ("ui_closed_row", "the window is closed"),
             ("ui_panic_select", "index out of bounds"),
             ("ui_panic_timer", "timer needs at least 1 ms"),
+            ("ui_panic_set_ms", "timer needs at least 1 ms"),
+            ("ui_panic_choose", "choose needs at least one option"),
         ] {
             let (out, _) = run_winpack_self_test(name);
             let err = String::from_utf8_lossy(&out.stderr);
@@ -2747,11 +2752,12 @@ mod linux_ui_tests {
         // The canvas starts 8 px from the corner of the window. No window manager runs here to give the window the focus.
         let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_input$' | tail -1)
             sleep 0.5; xdotool windowfocus --sync $w; sleep 0.3
-            xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
+            xdotool mousemove 28 28 sleep 0.1 mousedown 1 sleep 0.1 mousemove 38 48 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1 click 3 sleep 0.1
+            xdotool mousemove 58 58 sleep 0.1 mousedown 1 sleep 0.1 mousemove 458 28 sleep 0.1 mouseup 1 sleep 0.1 mousemove 50 50 sleep 0.1
             xdotool key --delay 80 w Down mousemove 200 118 click 1 sleep 0.1 key --delay 80 a Return F5 ctrl+s ctrl+c ctrl+Left Tab Down Return x Tab space Return Tab space Return Left Tab y Tab space Escape");
         let txt = std::fs::read_to_string(dir.join("ui_input.txt")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        let want = "click 20 20; drag 30 40; key w; key Down; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
+        let want = "click 20 20; drag 30 40; release 30 40; click 50 50; drag 450 20; release 450 20; key w; key Down; change a; enter a; key F5; key Ctrl+S; key Ctrl+Left; key Down; select 0; key Enter; open 0; key x; \
             key  ; check true; key Enter; button; button; key Left; beside; key Escape; ";
         assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
     }
@@ -2778,6 +2784,59 @@ mod linux_ui_tests {
         assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", want));
     }
 
+    /// The answers of ui.choose: Enter takes the first button, Tab goes on, a click, and `none` for Escape.
+    #[test]
+    fn linux_ui_choose() {
+        if Command::new("xdotool").arg("version").output().is_err() {
+            eprintln!("skipped: no xdotool");
+            return;
+        }
+        let bin = build_linux_ui(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui/choose.rus"), true);
+        let dir = temp_dir("choose");
+        // ask <xdotool commands for the dialog, which has the title of the window>
+        let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^ui_choose$' | tail -1)
+            ask() {
+                xdotool windowfocus --sync $w sleep 0.2 key F1
+                q=; while [ -z \"$q\" ]; do q=$(xdotool search --onlyvisible --name '^ui_choose$' | grep -v $w | tail -1); done
+                xdotool windowfocus $q sleep 0.3 \"$@\" sleep 0.3
+            }
+            sleep 0.5; ask key Return; ask key Tab key Return; ask key Escape; ask mousemove 250 138 click 1
+            xdotool windowfocus --sync $w sleep 0.2 key Escape");
+        let txt = std::fs::read_to_string(dir.join("ui_choose.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), &*txt), (Some(0), "", "0 1 none 2 "));
+    }
+
+    /// A picture in the right place and colours, its transparent part shows what is below, and the pen keeps its colour.
+    #[test]
+    fn linux_ui_image_pixels() {
+        if Command::new("import").arg("-version").output().is_err() || Command::new("xdotool").arg("version").output().is_err() {
+            eprintln!("skipped: no import (ImageMagick) or xdotool");
+            return;
+        }
+        let dir = temp_dir("image_pixels");
+        let src = dir.join("pixels.rus");
+        std::fs::write(&src, "use ui\n\nfn show(img: ui.Image):\n    let win = ui.window(\"pixels\", 316, 116)\n    let cv = win.canvas()\n    cv.on_draw(fn():\n        \
+            cv.color(0, 200, 0)\n        cv.fill_rect(0, 0, 300, 100)\n        cv.image(img, 10, 20)\n        cv.image_scaled(img, 100, 0, 150, 100)\n        \
+            cv.fill_rect(260, 0, 40, 100)\n    )\n    win.on_key(fn(key: str): win.close())\n    win.run()\n\n\
+            fn main():\n    match ui.load_image(\"ui_images.png\"):\n        ok img: show(img)\n        err e: print(e)\n").unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/winpack/ui_images.png"), dir.join("ui_images.png")).unwrap();
+        let bin = build_linux_ui(&src, true);
+        let out = run_xvfb_with(&bin, &dir, "w=$(xdotool search --sync --onlyvisible --name '^pixels$' | tail -1)
+            sleep 0.5; import -window root -crop 316x116+0+0 +repage -depth 8 rgb:screen; xdotool windowfocus --sync $w key x");
+        let pixels = std::fs::read(dir.join("screen")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stderr), pixels.len()), (Some(0), "", 316 * 116 * 3));
+        let at = |x: usize, y: usize| { let i = ((y + 8) * 316 + x + 8) * 3; [pixels[i], pixels[i + 1], pixels[i + 2]] }; // the canvas starts at 8, 8
+        let (red, green) = ([220, 30, 30], [0, 200, 0]);
+        for (x, y, want) in [
+            (9, 30, green), (17, 21, red), (39, 39, red), (40, 39, green), (25, 30, green), // 1 pixel = 1 unit
+            (99, 50, green), (140, 5, red), (175, 50, green), (249, 99, red), (251, 50, green), (280, 50, green), // 5 times as large
+        ] {
+            assert_eq!(at(x, y), want, "at {x}, {y}");
+        }
+    }
+
     /// Without a text box or input nothing has the focus at first, as on Windows: Space goes to on_key, not to the button.
     #[test]
     fn linux_ui_no_focus_at_first() {
@@ -2801,10 +2860,11 @@ mod linux_ui_tests {
     /// A timer closes the window while a dialog waits: the dialog goes away and gives the answer of a closed one.
     #[test]
     fn linux_ui_dialogs_end_with_the_window() {
-        for ask in ["ui.ask(\"?\").to_str()", "show(ui.open_file())", "show(ui.save_file(\"x\"))"] {
+        for ask in ["ui.ask(\"?\").to_str()", "picked(ui.choose(\"?\", [\"a\", \"b\"]))", "show(ui.open_file())", "show(ui.save_file(\"x\"))"] {
             let dir = temp_dir("dialog_closed");
             let src = dir.join("dialog.rus");
             std::fs::write(&src, format!("use ui\n\nfn show(p: str?) -> str:\n    if let s = p:\n        return s\n    return \"false\"\n\n\
+                fn picked(i: int?) -> str:\n    if let n = i:\n        return n.to_str()\n    return \"false\"\n\n\
                 fn main():\n    let win = ui.window(\"a\", 300, 200)\n    let b = win.button(\"b\")\n    var n = 0\n    \
                 win.every(1000, fn(): win.close())\n    b.on_click(fn():\n        n += 1\n        print({ask})\n    )\n    \
                 win.every(50, fn():\n        if n == 0:\n            b.click()\n    )\n    win.run()\n    print(\"end\")\n")).unwrap();
@@ -2975,11 +3035,11 @@ mod linux_ui_tests {
                 assert!(libs.iter().any(|l| l == req), "{name}: missing {req} in {libs:?}");
             }
             if matches!(name, "canvas_demo.rus" | "notes.rus") {
-                for req in ["libcairo.so.2", "libpangocairo-1.0.so.0"] {
+                for req in ["libcairo.so.2", "libpango-1.0.so.0", "libpangocairo-1.0.so.0"] {
                     assert!(libs.iter().any(|l| l == req), "{name}: missing {req} in {libs:?}");
                 }
             } else {
-                for un in ["libcairo.so.2", "libpangocairo-1.0.so.0"] {
+                for un in ["libcairo.so.2", "libpango-1.0.so.0", "libpangocairo-1.0.so.0"] {
                     assert!(!libs.iter().any(|l| l == un), "{name}: unexpected {un} in {libs:?}");
                 }
             }
@@ -4578,7 +4638,7 @@ mod ai_guides {
         let list = src.split_once("\nfn methods(").unwrap().1.split_once("\n}").unwrap().0;
         for m in list.split('"').skip(1).step_by(2) { assert!(text.contains(&format!("`{m}(")), "method {m}"); }
         use UiKind::*;
-        for k in [Window, TextBox, Button, Canvas, Box, Label, Input, CheckBox, ListBox, DropDown, Menu] {
+        for k in [Window, TextBox, Button, Canvas, Box, Label, Input, CheckBox, ListBox, DropDown, Menu, Timer, Image] {
             let name = format!("`{}`", ruster::ui::type_name(k));
             let rows: String = bare.lines().filter(|l| l.starts_with("| `ui.") && l[2..].split(" | ").next().unwrap().contains(&name)).collect();
             for m in ruster::ui::METHODS {

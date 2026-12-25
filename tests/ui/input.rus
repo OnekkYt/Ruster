@@ -18,6 +18,7 @@ fn main():
         log = log + s + "; "
     canvas.on_click(fn(x: int, y: int): add("click " + x.to_str() + " " + y.to_str()))
     canvas.on_drag(fn(x: int, y: int): add("drag " + x.to_str() + " " + y.to_str()))
+    canvas.on_release(fn(x: int, y: int): add("release " + x.to_str() + " " + y.to_str()))
     input.on_change(fn(): add("change " + input.text()))
     input.on_enter(fn(): add("enter " + input.text()))
     list.on_select(fn(): add("select " + list.selected().unwrap().to_str()))

@@ -1,0 +1,75 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check: pictures. Needs ui_images.png (30 x 20, transparent in the middle) and
+# ui_images.jpg (40 x 25), beside the program or, in the test pack, in the folder tests. They are loaded without a window, drawn in
+# 50 paints, dropped and loaded again, and are still there when the window is closed.
+# Result in ui_images.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_images.txt", msg):
+        ok: return
+        err e: return
+
+fn folder() -> str:
+    if fs.exists("ui_images.png"): return ""
+    return "../tests/"
+
+fn size(path: str) -> str:
+    match ui.load_image(path):
+        ok img: return img.width().to_str() + " x " + img.height().to_str()
+        err e: return e.message
+
+fn check(what: str, got: str, want: str) -> str:
+    if got == want: return ""
+    return what + ": `" + got + "`, not `" + want + "`; "
+
+fn test(png: ui.Image, jpg: ui.Image) -> str:
+    let win = ui.window("ui_images", 400, 300)
+    let cv = win.canvas()
+    var paints = 0
+    var bad = ""
+    cv.on_draw(fn():
+        paints += 1
+        cv.color(0, 200, 0)
+        cv.fill_rect(0, 0, cv.width(), cv.height())
+        cv.image(png, 10, 10)
+        cv.image(jpg, -20, 100)                 # partly outside
+        cv.image_scaled(png, 100, 10, 150, 100)
+        cv.image_scaled(jpg, 100, 150, 20, 200)
+        cv.image_scaled(png, 0, 0, 0, 10)       # nothing
+        cv.image_scaled(png, 0, 0, 10, -1)
+        cv.image(png, 100000, -100000)
+        cv.line(0, 0, 50, 50)                   # in the colour from above
+        match ui.load_image(folder() + "ui_images.png"):
+            ok again: cv.image(again, 60, 10)
+            err e: bad = bad + e.message + "; "
+        if paints < 50: cv.redraw()
+        else: win.close()
+    )
+    win.run()
+    if paints < 50: bad = bad + "only " + paints.to_str() + " paints; "
+    return bad
+
+fn main():
+    let dir = folder()
+    var bad = check("png", size(dir + "ui_images.png"), "30 x 20")
+    bad = bad + check("jpg", size(dir + "ui_images.jpg"), "40 x 25")
+    bad = bad + check("a missing file", size("no such file.png"), "no such file.png: file not found")
+    match fs.write("ui_images_ż.tmp", "this is only text"):
+        ok:
+            bad = bad + check("a text file", size("ui_images_ż.tmp"), "ui_images_ż.tmp: not a picture")
+            match fs.delete("ui_images_ż.tmp"):
+                ok: bad = bad + ""
+                err e: bad = bad + e.message + "; "
+        err e: bad = bad + e.message + "; "
+    match ui.load_image(dir + "ui_images.png"):
+        ok png:
+            match ui.load_image(dir + "ui_images.jpg"):
+                ok jpg:
+                    bad = bad + test(png, jpg)
+                    # the window is closed
+                    if png.width() + jpg.height() != 55: bad = bad + "the sizes changed; "
+                err e: bad = bad + e.message + "; "
+        err e: bad = bad + e.message + "; "
+    if bad == "": report("ok")
+    else: report(bad)

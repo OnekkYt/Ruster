@@ -7,7 +7,8 @@ Open them, run them, change them. Every program is one file, with comments that 
 | `notes.rus` | Notes: a list, a text box, search, Ctrl+S. Every note is a text file. |
 | `todo.rus` | Tasks you can mark as done, with a filter. Saved by itself in `todo.txt`. |
 | `paint.rus` | Drawing with the mouse: colours, brush sizes, undo, save and open. |
-| `snake.rus` | The game, with the arrow keys. The best score is kept in `snake-best.txt`. |
+| `snake.rus` | The game, with the arrow keys. Every apple makes it faster. The best score is kept in `snake-best.txt`. |
+| `pictures.rus` | A picture viewer: open one, then the arrow keys go through its folder. |
 | `calculator.rus` | A calculator with buttons, keyboard, brackets and a paper roll. |
 | `clock.rus` | A stopwatch and a countdown with big digits. |
 | `guess.rus` | Guess the number (console). |
@@ -41,7 +42,8 @@ On Linux: `./ruster run examples/notes.rus`. The window programs need GTK 3.
 
 **`snake.rus`**
 
-1. Make the game faster or slower: change the 130 in `step_time`.
+1. Make the game faster or slower: change the numbers in `step_time`. 150 is the start, 4 is how much faster it gets with
+   every apple, 60 is the fastest.
 2. Make the board bigger: change `columns` and `rows`.
 3. Let the snake go through the walls and come out on the other side: in `step`, take away the three lines from
    `if head.x < 0 ...` to `return`, and calculate the head like this:

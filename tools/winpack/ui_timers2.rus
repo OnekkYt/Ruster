@@ -1,0 +1,81 @@
+use ui
+use fs
+use time
+
+# GUI self-test, built with --leak-check: stop() and set_ms() of the ui.Timer that win.every gives, from its own handler,
+# from another one, again after stop(), and after the window closed. Result in ui_timers2.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_timers2.txt", msg):
+        ok: return
+        err e: return
+
+struct Box:
+    timer: ui.Timer?
+
+fn main():
+    let win = ui.window("ui_timers2", 300, 200)
+    let label = win.label("")
+    var bad = ""
+    let start = time.ticks()
+
+    # stops itself in its third call; the text shows that the handler goes on after stop()
+    let own = Box(timer: none)
+    var own_calls = 0
+    own.timer = win.every(10, fn():
+        own_calls += 1
+        if own_calls == 3:
+            if let t = own.timer:
+                t.stop()
+                t.stop()
+                t.set_ms(10)            # stopped for good
+            label.set_text("after stop")
+    )
+    # gets slower by itself: the fourth call comes 200 ms after the third
+    let slower = Box(timer: none)
+    var slower_calls = 0
+    var changed = 0
+    slower.timer = win.every(10, fn():
+        slower_calls += 1
+        if slower_calls == 3:
+            if let t = slower.timer: t.set_ms(200)
+            changed = time.ticks()
+        if slower_calls == 4 and time.ticks() - changed < 180:
+            bad = bad + "after set_ms(200) a call came after " + (time.ticks() - changed).to_str() + " ms; "
+    )
+    # would run in an hour, but gets faster
+    var faster_calls = 0
+    let faster = win.every(3600000, fn(): faster_calls += 1)
+    faster.set_ms(20)
+    # is stopped before its first call
+    var never = 0
+    let stopped = win.every(1, fn(): never += 1)
+    stopped.stop()
+    stopped.set_ms(1)
+    # set_ms starts a new interval each time, so this one never gets to its end
+    var put_off = 0
+    let later = win.every(400, fn(): put_off += 1)
+    win.every(20, fn(): later.set_ms(400))
+    # nobody keeps this one: it goes on
+    var kept = 0
+    win.every(20, fn(): kept += 1)
+
+    var closed = false
+    let end = win.every(50, fn():
+        let passed = time.ticks() - start
+        if passed > 10000: bad = bad + "nothing happens any more; "
+        if passed > 10000 or passed > 700 and own_calls >= 3 and slower_calls >= 4 and faster_calls >= 5 and kept >= 5:
+            closed = true
+            win.close()
+    )
+    win.run()
+    if own_calls != 3: bad = bad + "the timer that stops itself ran " + own_calls.to_str() + " times; "
+    if never != 0: bad = bad + "a stopped timer ran; "
+    if put_off != 0: bad = bad + "set_ms did not start a new interval; "
+    if not closed: bad = bad + "run() returned too early; "
+    # the window is closed: nothing happens, and nothing panics
+    end.stop()
+    faster.set_ms(5)
+    faster.set_ms(0)
+    faster.stop()
+    if bad == "": report("ok")
+    else: report(bad)

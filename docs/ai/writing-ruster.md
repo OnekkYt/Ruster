@@ -433,7 +433,7 @@ fn main():
 | `&x`, `clone()`, lifetimes, `impl`, traits, macros | nothing, `copy(x)`, nothing, functions |
 
 Things without a counterpart: "One of several kinds" is an `enum`, a set is a `map[T, bool]`, bit operations are arithmetic (`x * 8`, `x / 8`, `x % 8`). For
-data files use simple lines such as `name;value` with `split`. There are no regular expressions, JSON, dates, HTTP, other programs, databases, images, sound, second windows, or
+data files use simple lines such as `name;value` with `split`. There are no regular expressions, JSON, dates, HTTP, other programs, databases, sound, second windows, or
 input without Enter in the console.
 
 Small helpers to copy into a program:
@@ -1164,24 +1164,29 @@ Complete programs: Notes window, Treasure hunt and Paint window in section 10.
 
 | Type | Made by | Methods |
 |---|---|---|
-| `ui.Window`, `ui.Box` | `ui.window(title: str, w: int, h: int) -> ui.Window`; `row()`, `column()` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `label(text: str) -> ui.Label`, `input() -> ui.Input`, `checkbox(label: str) -> ui.CheckBox`, `listbox() -> ui.ListBox`, `dropdown(items: list[str]) -> ui.DropDown`, `row() -> ui.Box`, `column() -> ui.Box` |
-| `ui.Window` also | | `run()`, `close()`, `set_title(s: str)`, `menu(title: str) -> ui.Menu`, `every(ms: int, f: fn())`, `on_key(f: fn(str))`, `on_close(f: fn() -> bool)` |
-| `ui.TextBox` | `textbox()`: many lines | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `focus()` |
-| `ui.Input` | `input()`: one line | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `on_enter(f: fn())`, `focus()` |
-| `ui.Label` | `label(text)` | `text() -> str`, `set_text(s: str)` |
-| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()`, `set_text(s: str)`, `set_enabled(on: bool)`, `focus()` |
+| `ui.Window`, `ui.Box` | `ui.window(title: str, w: int, h: int) -> ui.Window`; `row()`, `column()` | `textbox() -> ui.TextBox`, `button(label: str) -> ui.Button`, `canvas() -> ui.Canvas`, `label(text: str) -> ui.Label`, `input() -> ui.Input`, `checkbox(label: str) -> ui.CheckBox`, `listbox() -> ui.ListBox`, `dropdown(items: list[str]) -> ui.DropDown`, `row() -> ui.Box`, `column() -> ui.Box`; `ui.Box` also `set_width(w: int)` |
+| `ui.Window` also | | `run()`, `close()`, `set_title(s: str)`, `menu(title: str) -> ui.Menu`, `every(ms: int, f: fn()) -> ui.Timer`, `on_key(f: fn(str))`, `on_close(f: fn() -> bool)` |
+| `ui.TextBox` | `textbox()`: many lines | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `focus()`, `set_width(w: int)` |
+| `ui.Input` | `input()`: one line | `text() -> str`, `set_text(s: str)`, `on_change(f: fn())`, `on_enter(f: fn())`, `focus()`, `set_width(w: int)` |
+| `ui.Label` | `label(text)` | `text() -> str`, `set_text(s: str)`, `set_color(r: int, g: int, b: int)`, `set_size(px: int)` |
+| `ui.Button` | `button(label)` | `on_click(f: fn())`, `click()`, `set_text(s: str)`, `set_enabled(on: bool)`, `focus()`, `set_width(w: int)` |
 | `ui.CheckBox` | `checkbox(label)` | `checked() -> bool`, `set_checked(on: bool)`, `on_change(f: fn())`, `focus()` |
-| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())`, `focus()` |
-| `ui.DropDown` | `dropdown(items)` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `focus()` |
+| `ui.ListBox` | `listbox()` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `on_open(f: fn())`, `focus()`, `set_width(w: int)` |
+| `ui.DropDown` | `dropdown(items)` | `set_items(items: list[str])`, `selected() -> int?`, `select(i: int)`, `on_select(f: fn())`, `focus()`, `set_width(w: int)` |
 | `ui.Menu` | `win.menu(title)` | `item(label: str, f: fn())`, `separator()` |
-| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r: int, g: int, b: int)`, `line(x1: int, y1: int, x2: int, y2: int)`, `rect(x: int, y: int, w: int, h: int)`, `fill_rect(x: int, y: int, w: int, h: int)`, `circle(x: int, y: int, r: int)`, `fill_circle(x: int, y: int, r: int)`, `text(x: int, y: int, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))` |
+| `ui.Timer` | `win.every(ms, f)` | `stop()`, `set_ms(ms: int)` |
+| `ui.Image` | `ui.load_image(path)` | `width() -> int`, `height() -> int` |
+| `ui.Canvas` | `canvas()` | `on_draw(f: fn())`, `redraw()`, `width() -> int`, `height() -> int`, `color(r: int, g: int, b: int)`, `line(x1: int, y1: int, x2: int, y2: int)`, `rect(x: int, y: int, w: int, h: int)`, `fill_rect(x: int, y: int, w: int, h: int)`, `circle(x: int, y: int, r: int)`, `fill_circle(x: int, y: int, r: int)`, `text(x: int, y: int, s: str)`, `on_click(f: fn(int, int))`, `on_drag(f: fn(int, int))`, `on_release(f: fn(int, int))`, `text_size(px: int)`, `text_width(s: str) -> int`, `line_width(px: int)`, `image(img: ui.Image, x: int, y: int)`, `image_scaled(img: ui.Image, x: int, y: int, w: int, h: int)`, `set_width(w: int)` |
 
-Functions: `ui.alert(msg: str)` shows a message with OK; `ui.ask(msg: str) -> bool` asks Yes/No; `ui.open_file() -> str?` and `ui.save_file(name: str) -> str?` let the user
-choose a file (`none` = cancelled). They wait for the answer.
+Functions: `ui.alert(msg: str)` shows a message with OK; `ui.ask(msg: str) -> bool` asks Yes/No; `ui.choose(msg: str, options: list[str]) -> int?` has one button for
+each option and gives the index of the pressed one (`none` = closed; Enter presses the first; an empty list panics); `ui.open_file() -> str?` and `ui.save_file(name: str) -> str?` let the user
+choose a file (`none` = cancelled). They wait for the answer. `ui.load_image(path: str) -> ui.Image!` loads a PNG, JPEG, BMP or GIF (its first picture); the errors are
+`cat.png: file not found` and `cat.png: not a picture`. Load a picture once, before `on_draw`, and keep it in a variable.
 
 - Layout: widgets of a window or `column()` stand below each other in the order they are made, at full width; text boxes, canvases and list boxes share the
-  free height. In a `row()` they stand side by side: buttons, labels and checkboxes as wide as their text, the others share the rest. Boxes can hold boxes. There is no way
-  to set positions, sizes, colours or fonts of widgets. A label may have several lines (`\n`).
+  free height. In a `row()` they stand side by side: buttons, labels and checkboxes as wide as their text, the others share the rest. Boxes can hold boxes. `set_width(200)`
+  makes a part of a row exactly that wide, for example a list beside a text box; `set_width(0)` goes back to the rule. In a column it does nothing. A label may have several
+  lines (`\n`), a colour and a size. There is no way to set positions or fonts, or colours of other widgets.
 - Handlers may use and change the variables of `main`, close the window or make new widgets. Show errors with `ui.alert`.
 - `set_text`, `set_checked`, `select` and `set_items` called by the program do not run handlers. `button.click()` does.
 - `selected()` is `none` if nothing is selected. `select(i)` out of range panics `index out of bounds`. A drop-down starts at item 0, also after `set_items`; a list box
@@ -1193,9 +1198,12 @@ choose a file (`none` = cancelled). They wait for the answer.
 - `focus()` gives a widget the keyboard. Before `run()` it chooses the widget that has it first; without it that is the first text box or input. A click on a canvas takes the
   keyboard from the widget that had it, so that `on_key` gets the keys. `set_text` puts the cursor at the end of an input and at the start of a text box.
 - `every(ms, f)` calls `f` again and again until the window closes: for animation and clocks, with `cv.redraw()`, and to ask a channel for news from a thread with `try_recv()`. `ms` must be at least 1.
+  Keep its result to change it: `let t = win.every(500, f)`, then `t.stop()` (for good) or `t.set_ms(100)` (a new interval, starting now), also inside `f`.
 - Drawing works only inside `on_draw` (else panic `draw outside on_draw`). `on_draw` paints everything new each time on white, starting with black. To change
-  the picture change your variables and call `cv.redraw()`. `width()`, `height()` and coordinates are `int`, from the top left corner; colours 0 to 255. `on_drag` may give
-  coordinates outside the canvas.
+  the picture change your variables and call `cv.redraw()`. `width()`, `height()` and coordinates are `int`, from the top left corner; colours 0 to 255. `on_drag` and
+  `on_release` (the button goes up after a click on the canvas) may give coordinates outside the canvas.
+- `text_size(px)` and `line_width(px)` (for `line`, `rect` and `circle`, with round ends) hold until the end of this `on_draw`. Center a text with
+  `cv.text((cv.width() - cv.text_width(s)) / 2, y, s)`. `image` draws one pixel per unit; `image_scaled` stretches the picture to `w` x `h`, so keep its proportions yourself.
 - After the window is closed every widget method panics `the window is closed`. A second `ui.window` panics `only one window is supported`. Only the main thread may use `ui`.
 - On Windows such a program has no console: `print` shows nothing. Use a label, a text box or `ui.alert`.
 
@@ -1318,7 +1326,7 @@ A panic prints `panic at app.rus:12: index out of bounds` to stderr and ends the
 | `random.int needs lo <= hi` | `random.int(0, xs.len() - 1)` with an empty list | test the length |
 | `channel is closed` | `send` after `close()` | close after the last sender has finished |
 | `stack overflow` (without a line) | endless or very deep recursion | a loop with a list as a stack |
-| `the window is closed`, `draw outside on_draw`, `only one window is supported`, `ui can only be used on the main thread`, `timer needs at least 1 ms` | see Windows | |
+| `the window is closed`, `draw outside on_draw`, `only one window is supported`, `ui can only be used on the main thread`, `timer needs at least 1 ms`, `choose needs at least one option` | see Windows | |
 
 ## 19. The typo fixer
 

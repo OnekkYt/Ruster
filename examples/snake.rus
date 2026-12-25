@@ -24,7 +24,8 @@ struct Game:
 # Change these to change the game.
 fn columns() -> int: return 20
 fn rows() -> int: return 15
-fn step_time() -> int: return 130        # milliseconds from one step to the next
+# Milliseconds from one step to the next: less with every apple, so the game gets faster.
+fn step_time(score: int) -> int: return max(60, 150 - 4 * score)
 fn best_file() -> str: return "snake-best.txt"
 
 fn load_best() -> int:
@@ -129,11 +130,13 @@ fn main():
             _: return
         show()
     )
-    win.every(step_time(), fn():
+    var timer: ui.Timer? = none
+    timer = win.every(step_time(0), fn():
         match g.state:
             Playing:
                 step(g)
                 show()
+                if let t = timer: t.set_ms(step_time(g.score))       # the next step comes a bit sooner after an apple
             _: return
     )
     win.run()

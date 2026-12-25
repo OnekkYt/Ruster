@@ -1,0 +1,109 @@
+use ui
+use fs
+
+# GUI self-test, built with --leak-check: set_width on every kind of part that has it. In a row such a part is as wide as
+# it was told, also when its content needs more, and the others share the rest; 0 goes back to the normal rule; a row that is
+# too wide neither widens the window nor squeezes its parts; in a column nothing happens. Sizes are measured with
+# canvases, two units of rounding are allowed. Result in ui_sizes.txt: `ok` or what went wrong.
+fn report(msg: str):
+    match fs.write("ui_sizes.txt", msg):
+        ok: return
+        err e: return
+
+fn near(what: str, got: int, want: int) -> str:
+    if got >= want - 2 and got <= want + 2: return ""
+    return what + " is " + got.to_str() + ", not " + want.to_str() + "; "
+
+fn main():
+    let win = ui.window("ui_sizes", 800, 520)
+    # a canvas and a button (its text needs more) with a width, two canvases share the rest
+    let top = win.row()
+    let a = top.canvas()
+    let b = top.canvas()
+    let button = top.button("A label that needs much more")
+    let d = top.canvas()
+    a.set_width(200)
+    button.set_width(60)
+    # every other kind; the rest is for one canvas
+    let kinds = win.row()
+    let input = kinds.input()
+    let drop = kinds.dropdown(["a long, long, long, long item", "b"])
+    let text = kinds.textbox()
+    let list = kinds.listbox()
+    let rest = kinds.canvas()
+    input.set_width(100)
+    drop.set_width(110)
+    text.set_width(120)
+    list.set_width(130)
+    # boxes, before and after they get their parts
+    let boxes = win.row()
+    let left = boxes.column()
+    left.set_width(150)
+    let in_left = left.canvas()
+    let right = boxes.column()
+    let in_right = right.canvas()
+    let middle = boxes.canvas()
+    let long = left.label("a label that is much longer than the column it stands in, which must stay as it is")
+    right.set_width(170)
+    let last = boxes.row()
+    last.set_width(90)
+    let in_last = last.canvas()
+    # too wide: clipped at the right
+    let wide = win.row()
+    let w1 = wide.canvas()
+    let w2 = wide.canvas()
+    let w3 = wide.button("far away")
+    w1.set_width(700)
+    w2.set_width(500)
+    w3.set_width(300)
+    # no effect in a column; a negative width is 1
+    let whole = win.canvas()
+    whole.set_width(50)
+    let tiny_row = win.row()
+    let tiny = tiny_row.canvas()
+    let beside = tiny_row.canvas()
+    tiny.set_width(-5)
+
+    var step = 0
+    var bad = ""
+    whole.on_draw(fn():
+        step += 1
+        if step == 1:
+            bad = bad + near("a", a.width(), 200)
+            bad = bad + near("b", b.width(), (784 - 200 - 60 - 24) / 2)
+            bad = bad + near("d", d.width(), b.width())
+            bad = bad + near("rest", rest.width(), 784 - 100 - 110 - 120 - 130 - 32)
+            bad = bad + near("in_left", in_left.width(), 150)
+            bad = bad + near("in_right", in_right.width(), 170)
+            bad = bad + near("in_last", in_last.width(), 90)
+            bad = bad + near("middle", middle.width(), 784 - 150 - 170 - 90 - 24)
+            bad = bad + near("w1", w1.width(), 700)
+            bad = bad + near("w2", w2.width(), 500)
+            bad = bad + near("whole", whole.width(), 784)
+            if tiny.width() != 1: bad = bad + "tiny is " + tiny.width().to_str() + "; "
+            bad = bad + near("beside", beside.width(), 784 - 1 - 8)
+            # back to the normal rule, and new widths
+            a.set_width(0)
+            button.set_width(100)
+            button.set_text("Another label that needs much more")
+            b.set_width(120)
+            left.set_width(0)
+            last.set_width(0)
+            tiny.set_width(0)
+            tiny.set_width(0)
+            whole.redraw()
+        elif step == 2:
+            bad = bad + near("b with a new width", b.width(), 120)
+            bad = bad + near("a after 0", a.width(), (784 - 100 - 120 - 24) / 2)
+            bad = bad + near("d beside it", d.width(), a.width())
+            bad = bad + near("in_left after 0", in_left.width(), (784 - 170 - 24) / 3)
+            bad = bad + near("in_last after 0", in_last.width(), in_left.width())
+            bad = bad + near("middle beside them", middle.width(), in_left.width())
+            bad = bad + near("in_right as before", in_right.width(), 170)
+            bad = bad + near("tiny after 0", tiny.width(), (784 - 8) / 2)
+            win.close()
+    )
+    win.run()
+    if step < 2: bad = bad + "only " + step.to_str() + " paints; "
+    if bad == "": report("ok")
+    else: report(bad)
