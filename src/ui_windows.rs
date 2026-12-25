@@ -89,7 +89,9 @@ const OWN_W: i32 = 240; // set_width in pixels, 0: none; its width in a row then
 const HANDLER4: i32 = 248;
 const LIMIT: i32 = 256; // boxes: what is in it shows only up to this x
 const VISIBLE: i32 = 256; // canvas: the pixels of its width that show + 1, 0 for all of it
-const WIDGET_SIZE: i64 = 264;
+const OWN_FONT: i32 = 264; // label: from set_size, 0 for the window's; deleted with the object, when the control is gone
+const TEXT_COLOR: i32 = 152; // label: 1 << 32 | COLORREF, 0: the usual one
+const WIDGET_SIZE: i64 = 272;
 /// --leak-check: this many paints in a row that leave GDI objects behind are a leak (see `ui_canvas_proc`).
 const GDI_GROWN: i64 = 40;
 const NO_SELECTION: i64 = 0xffff_ffff;
@@ -150,6 +152,7 @@ const WM_NCDESTROY: i64 = 0x82;
 const WM_KEYDOWN: i64 = 0x100;
 const WM_COMMAND: i64 = 0x111;
 const WM_TIMER: i64 = 0x113;
+const WM_CTLCOLORSTATIC: i64 = 0x138;
 const WM_APP: i64 = 0x8000;
 const EM_SETSEL: i64 = 0xb1;
 const EM_SCROLLCARET: i64 = 0xb7;
@@ -269,7 +272,7 @@ fn rt_ui_window(threaded: bool) -> Func {
     let cur = data(&mut f, "ui_window");
     f.push(Store(cur, 0, win));
     let letter = data(&mut f, "ui_one_letter");
-    let line = call(&mut f, "ui_measure", vec![letter]);
+    let line = call(&mut f, "ui_measure", vec![letter, font]);
     let line = bin(&mut f, BinOp::Shr, line, c32);
     f.push(Store(win, LINE, line));
     f.push(Ret(Some(win)));
@@ -687,8 +690,8 @@ fn clamp0(f: &mut FnBuilder, v: V) -> V {
     r
 }
 
-/// ui_widget_drop(w): releases its handler closures (normally already released on WM_NCDESTROY). The native control
-/// dies with its parent window.
+/// ui_widget_drop(w): releases its handler closures (normally already released on WM_NCDESTROY) and its font. The native
+/// control is gone: it dies with its parent window, whose list holds this object until then.
 fn ui_widget_drop() -> Func {
     let mut f = FnBuilder::new("ui_widget_drop", 1);
     let w = f.param(0);
@@ -696,6 +699,8 @@ fn ui_widget_drop() -> Func {
         let cb = load(&mut f, w, off);
         f.push(Call(None, "rt_dec".into(), vec![cb]));
     }
+    let font = load(&mut f, w, OWN_FONT);
+    f.push(CallImport(None, GDI32, "DeleteObject", vec![font])); // nothing for 0
     f.push(Ret(None));
     f.finish()
 }
@@ -926,21 +931,26 @@ fn ui_set_color() -> Func {
     f.finish()
 }
 
-/// rt_ui_color(cv, r, g, b, loc): each part clamped to 0..=255; lines, outlines, fills and text use it.
+/// The COLORREF of the parameters 1 to 3 (red, green, blue), each clamped to 0..=255.
+fn color_ref(f: &mut FnBuilder) -> V {
+    let (c, zero) = (f.vreg(), k(f, 0));
+    f.push(Copy(c, zero));
+    for (i, shift) in [(1, 0), (2, 8), (3, 16)] {
+        let part = f.param(i);
+        let part = clamp_byte(f, part);
+        let shift = k(f, shift);
+        let part = bin(f, BinOp::Shl, part, shift);
+        f.push(Bin(BinOp::Or, c, c, part));
+    }
+    c
+}
+
+/// rt_ui_color(cv, r, g, b, loc): lines, outlines, fills and text use it.
 fn rt_ui_color() -> Func {
     let mut f = FnBuilder::new("rt_ui_color", 5);
     let (cv, loc) = (f.param(0), f.param(4));
     let dc = call(&mut f, "ui_canvas_dc", vec![cv, loc]);
-    let c = f.vreg();
-    let zero = k(&mut f, 0);
-    f.push(Copy(c, zero));
-    for (i, shift) in [(1, 0), (2, 8), (3, 16)] {
-        let part = f.param(i);
-        let part = clamp_byte(&mut f, part);
-        let shift = k(&mut f, shift);
-        let part = bin(&mut f, BinOp::Shl, part, shift);
-        f.push(Bin(BinOp::Or, c, c, part));
-    }
+    let c = color_ref(&mut f);
     f.push(Call(None, "ui_set_color".into(), vec![cv, dc, c])); // the pen it had is the one it deleted
     f.push(Ret(None));
     f.finish()
@@ -1229,7 +1239,7 @@ fn ui_wndproc() -> Func {
     let mut f = FnBuilder::new("ui_wndproc", 4);
     let (hwnd, msg, wp, lp) = (f.param(0), f.param(1), f.param(2), f.param(3));
     let (size, command, destroy, ncdestroy, ret0, def) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
-    let (activate, timer, posted, close) = (f.block(), f.block(), f.block(), f.block());
+    let (activate, timer, posted, close, paint_text) = (f.block(), f.block(), f.block(), f.block(), f.block());
     let (zero, one, idx) = (k(&mut f, 0), k(&mut f, 1), k(&mut f, GWLP_USERDATA));
     let (panicking, live) = (data(&mut f, "ui_panicking"), f.block());
     let p = load(&mut f, panicking, 0);
@@ -1237,7 +1247,7 @@ fn ui_wndproc() -> Func {
     f.switch_to(live);
     let m = dword(&mut f, msg); // a UINT: rdx's upper half is undefined
     for (code, b) in [(WM_SIZE, size), (WM_COMMAND, command), (WM_DESTROY, destroy), (WM_NCDESTROY, ncdestroy),
-        (WM_ACTIVATE, activate), (WM_TIMER, timer), (WM_APP, posted), (WM_CLOSE, close)] {
+        (WM_ACTIVATE, activate), (WM_TIMER, timer), (WM_APP, posted), (WM_CLOSE, close), (WM_CTLCOLORSTATIC, paint_text)] {
         let (next, c) = (f.block(), k(&mut f, code));
         let hit = cmp(&mut f, Cond::E, m, c);
         f.push(Branch(hit, b, next));
@@ -1280,6 +1290,22 @@ fn ui_wndproc() -> Func {
     f.switch_to(posted);
     f.push(Call(None, "ui_notified".into(), vec![wp, lp]));
     f.push(Jump(ret0));
+
+    // A static control is about to draw on the device context wparam (checkboxes and disabled edits ask too). DefWindowProcW
+    // sets the usual colours and gives the brush for the background; a label may want another text colour.
+    f.switch_to(paint_text);
+    let brush = user(&mut f, "DefWindowProcW", vec![hwnd, msg, wp, lp]);
+    let w = user(&mut f, "GetWindowLongPtrW", vec![lp, idx]);
+    when(&mut f, w, |f| {
+        let (kind, c32) = (load(f, w, KIND), k(f, 32));
+        let label = widgets::is(f, Cond::E, kind, LABEL);
+        when(f, label, |f| {
+            let color = load(f, w, TEXT_COLOR);
+            let (set, color) = (bin(f, BinOp::Shr, color, c32), dword(f, color));
+            when(f, set, |f| f.push(CallImport(None, GDI32, "SetTextColor", vec![wp, color])));
+        });
+    });
+    f.push(Ret(Some(brush)));
 
     // Deactivated: remember which control has the focus. Activated (LOWORD(wparam) not WA_INACTIVE) and not minimized
     // (HIWORD 0): it gets it back, e.g. after an alert; without one, DefWindowProcW focuses the window.

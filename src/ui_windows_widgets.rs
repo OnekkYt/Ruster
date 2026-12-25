@@ -151,11 +151,11 @@ fn px(f: &mut FnBuilder, v: i64) -> V {
     call(f, "ui_px", vec![v])
 }
 
-/// ui_measure(text) -> width | height << 32 of the NUL-terminated UTF-16 text (several lines) in the window's font.
+/// ui_measure(text, font) -> width | height << 32 of the NUL-terminated UTF-16 text (several lines).
 pub(super) fn ui_measure() -> Func {
-    let mut f = FnBuilder::new("ui_measure", 1);
-    let win = window(&mut f);
-    let (hwnd, font, size) = (load(&mut f, win, HWND), load(&mut f, win, FONT), k(&mut f, RECT_SIZE));
+    let mut f = FnBuilder::new("ui_measure", 2);
+    let (win, font) = (window(&mut f), f.param(1));
+    let (hwnd, size) = (load(&mut f, win, HWND), k(&mut f, RECT_SIZE));
     let r = call(&mut f, "rt_mem_alloc", vec![size]);
     let dc = user(&mut f, "GetDC", vec![hwnd]);
     let old = gdi(&mut f, "SelectObject", vec![dc, font]);
@@ -567,10 +567,16 @@ fn ui_set_label() -> Func {
     let (w, s) = (f.param(0), f.param(1));
     let (h, kind, zero, c32) = (load(&mut f, w, HWND), load(&mut f, w, KIND), k(&mut f, 0), k(&mut f, 32));
     let plain = call(&mut f, "ui_wstr", vec![s, zero]);
-    let size = call(&mut f, "ui_measure", vec![plain]);
-    let (width, height) = (dword(&mut f, size), bin(&mut f, BinOp::Shr, size, c32));
     let win = window(&mut f);
-    let line = load(&mut f, win, LINE);
+    let (own, font, line) = (load(&mut f, w, OWN_FONT), load(&mut f, win, FONT), load(&mut f, win, LINE));
+    let font = pick(&mut f, own, own, font);
+    when(&mut f, own, |f| {
+        let letter = data(f, "ui_one_letter");
+        let size = call(f, "ui_measure", vec![letter, own]);
+        f.push(Bin(BinOp::Shr, line, size, c32));
+    });
+    let size = call(&mut f, "ui_measure", vec![plain, font]);
+    let (width, height) = (dword(&mut f, size), bin(&mut f, BinOp::Shr, size, c32));
     let empty = cmp(&mut f, Cond::L, height, line);
     let height = pick(&mut f, empty, line, height);
     let (label, other, done) = (f.block(), f.block(), f.block());
@@ -627,6 +633,34 @@ fn rt_ui_relabel(name: &str) -> Func {
     let (w, s, loc) = (f.param(0), f.param(1), f.param(2));
     f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
     f.push(Call(None, "ui_set_label".into(), vec![w, s]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_label_size(w, units, loc): the layout follows, as after a new text.
+fn rt_ui_label_size() -> Func {
+    let mut f = FnBuilder::new("rt_ui_label_size", 3);
+    let (w, units, loc) = (f.param(0), f.param(1), f.param(2));
+    let s = call(&mut f, "rt_ui_label_text", vec![w, loc]);
+    let (h, old, font, zero) = (load(&mut f, w, HWND), load(&mut f, w, OWN_FONT), call(&mut f, "ui_font", vec![units]), k(&mut f, 0));
+    send(&mut f, h, WM_SETFONT, font, zero);
+    f.push(Store(w, OWN_FONT, font));
+    f.push(CallImport(None, GDI32, "DeleteObject", vec![old])); // nothing for 0
+    f.push(Call(None, "ui_set_label".into(), vec![w, s]));
+    f.push(Call(None, "rt_dec".into(), vec![s]));
+    f.push(Ret(None));
+    f.finish()
+}
+
+/// rt_ui_label_color(w, r, g, b, loc): see WM_CTLCOLORSTATIC in ui_wndproc.
+fn rt_ui_label_color() -> Func {
+    let mut f = FnBuilder::new("rt_ui_label_color", 5);
+    let (w, loc) = (f.param(0), f.param(4));
+    f.push(Call(None, "ui_check_open".into(), vec![w, loc]));
+    let (c, set, h, zero, one) = (color_ref(&mut f), k(&mut f, 1 << 32), load(&mut f, w, HWND), k(&mut f, 0), k(&mut f, 1));
+    let c = bin(&mut f, BinOp::Or, c, set);
+    f.push(Store(w, TEXT_COLOR, c));
+    f.push(CallImport(None, USER32, "InvalidateRect", vec![h, zero, one]));
     f.push(Ret(None));
     f.finish()
 }
@@ -1599,7 +1633,7 @@ pub(super) fn add_widgets(m: &mut Module, threaded: bool) {
         rt_ui_labelled("rt_ui_label", LABEL, "ui_static_class", LABEL_STYLE),
         rt_ui_labelled("rt_ui_button", BUTTON, "ui_button_class", WS_TABSTOP), // BS_PUSHBUTTON is 0
         rt_ui_labelled("rt_ui_checkbox", CHECKBOX, "ui_button_class", WS_TABSTOP | BS_AUTOCHECKBOX),
-        rt_ui_relabel("rt_ui_label_set_text"), rt_ui_relabel("rt_ui_button_set_text"),
+        rt_ui_label_size(), rt_ui_label_color(), rt_ui_relabel("rt_ui_label_set_text"), rt_ui_relabel("rt_ui_button_set_text"),
         rt_ui_checked(), rt_ui_set_checked(), rt_ui_set_enabled(), rt_ui_input(), rt_ui_listbox(), rt_ui_dropdown(),
         rt_ui_set_items("rt_ui_list_set_items", LB, false), rt_ui_set_items("rt_ui_drop_set_items", CB, true),
         rt_ui_selected("rt_ui_list_selected"), rt_ui_selected("rt_ui_drop_selected"),
